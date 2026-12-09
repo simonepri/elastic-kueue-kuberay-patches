@@ -55,9 +55,10 @@ if [ "$builder" = docker ]; then
   image="$(sed -n "s|^FROM quay.io/pypa/manylinux2014_\${HOSTTYPE}:\(.*\)|quay.io/pypa/manylinux2014_$arch:\1|p" \
     "$src/ci/docker/manylinux.Dockerfile")"
   [ -n "$image" ] || { echo "no manylinux image in $src/ci/docker/manylinux.Dockerfile" >&2; exit 1; }
+  docker build --build-arg "BASE_IMAGE=$image" -f "$here/Wheel-builder.Dockerfile" -t "ray-wheel-builder-$arch" "$here"
   docker run --rm --user "$(id -u):$(id -g)" -e HOME=/tmp/home -e USER=builder \
     -v "$src:/ray" -v "$work/cache-$arch:/cache" -v "$bins:/out" -v "$here:/wheel:ro" \
-    -w /ray "$image" bash /wheel/build-binaries.sh /ray /cache /out
+    -w /ray "ray-wheel-builder-$arch" bash /wheel/build-binaries.sh /ray /cache /out
 elif [ "$builder" = host ]; then
   echo "WARNING: building with the host toolchain; the wheel needs a glibc at least as new as this host's" >&2
   bash "$here/build-binaries.sh" "$src" "$work/cache-$arch" "$bins"

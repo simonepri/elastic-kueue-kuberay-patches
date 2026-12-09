@@ -132,6 +132,18 @@ index 5f076b8..efb7aa9 100644
    FRIEND_TEST(SyncerTest, MessagesAboutDeadNodesAreNeitherStoredNorForwarded);
    FRIEND_TEST(SyncerTest, RemovedNodeIsNotSentToNewPeers);
  };
+diff --git a/src/ray/util/BUILD.bazel b/src/ray/util/BUILD.bazel
+index 21871d3..9b5402f 100644
+--- a/src/ray/util/BUILD.bazel
++++ b/src/ray/util/BUILD.bazel
+@@ -73,6 +73,7 @@ ray_cc_library(
+         "//src/ray/core_worker:__pkg__",
+         "//src/ray/gcs:__pkg__",
+         "//src/ray/gcs/store_client:__pkg__",
++        "//src/ray/ray_syncer:__pkg__",
+         "//src/ray/rpc:__pkg__",
+     ],
+     deps = [
 diff --git a/src/ray/ray_syncer/tests/ray_syncer_test.cc b/src/ray/ray_syncer/tests/ray_syncer_test.cc
 index 8f6d7bb..6f5156f 100644
 --- a/src/ray/ray_syncer/tests/ray_syncer_test.cc

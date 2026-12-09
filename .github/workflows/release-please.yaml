@@ -115,8 +115,22 @@ jobs:
           restore-keys: |
             ray-wheel-${{ matrix.arch }}-${{ steps.ray.outputs.upstream }}-
 
+      - name: Restore Bootstrapped Bazel
+        id: bootstrap-cache
+        uses: actions/cache/restore@v6
+        with:
+          path: ${{ env.CACHE_DIR }}/bootstrap
+          key: ray-bootstrap-${{ matrix.arch }}-${{ steps.ray.outputs.upstream }}-${{ hashFiles('build/ray/bootstrap-bazel.sh') }}
+
       - name: Build Wheel
         run: mise run build:ray-wheel
+
+      - name: Save Bootstrapped Bazel
+        if: ${{ always() && steps.bootstrap-cache.outputs.cache-hit != 'true' }}
+        uses: actions/cache/save@v6
+        with:
+          path: ${{ env.CACHE_DIR }}/bootstrap
+          key: ray-bootstrap-${{ matrix.arch }}-${{ steps.ray.outputs.upstream }}-${{ hashFiles('build/ray/bootstrap-bazel.sh') }}
 
       - name: Save Bazel Cache
         if: ${{ always() && steps.cache.outputs.cache-hit != 'true' }}

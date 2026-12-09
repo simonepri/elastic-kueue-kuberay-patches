@@ -27,6 +27,17 @@ if [ ! -x "$bazel" ]; then
   mv "$bazel.tmp" "$bazel"
 fi
 
+server_javabase=()
+if ! "$bazel" --version >/dev/null 2>&1; then
+  bootstrap="$cache/bootstrap/${version}-${bazel_arch}-jdk-21.0.13.1_2"
+  if [ ! -x "$bootstrap/bazel" ] || [ ! -x "$bootstrap/jdk21/bin/java" ]; then
+    mkdir -p "$cache/bootstrap"
+    bash "$(dirname "$0")/bootstrap-bazel.sh" "$version" "$bazel_arch" "$bootstrap"
+  fi
+  bazel="$bootstrap/bazel"
+  server_javabase=("--server_javabase=$bootstrap/jdk21")
+fi
+
 # Ray's Bazel rules call python3; the manylinux image ships interpreters under /opt/python only.
 if [ -d /opt/python/cp310-cp310/bin ]; then
   export PATH="/opt/python/cp310-cp310/bin:$PATH"
@@ -34,7 +45,7 @@ if [ -d /opt/python/cp310-cp310/bin ]; then
 fi
 
 # The disk and repository caches live apart from the output root so CI can keep only them between runs.
-"$bazel" --output_user_root="$cache/bazel-root" build --config=ci \
+"$bazel" "${server_javabase[@]}" --output_user_root="$cache/bazel-root" build --config=ci \
   --disk_cache="$cache/disk" --repository_cache="$cache/repos" \
   //src/ray/gcs:gcs_server //src/ray/raylet:raylet
 

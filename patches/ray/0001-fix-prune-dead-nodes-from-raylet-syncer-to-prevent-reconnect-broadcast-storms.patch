@@ -149,7 +149,7 @@ index 3f2d019..830fefb 100644
    /// Handle an accepted client connection.
    void HandleAccept(const boost::system::error_code &error);
 diff --git a/src/ray/ray_syncer/tests/ray_syncer_test.cc b/src/ray/ray_syncer/tests/ray_syncer_test.cc
-index 7630335..35e10a5 100644
+index 7630335..95549b4 100644
 --- a/src/ray/ray_syncer/tests/ray_syncer_test.cc
 +++ b/src/ray/ray_syncer/tests/ray_syncer_test.cc
 @@ -943,6 +943,74 @@ TEST_F(SyncerTest, Reconnect) {
@@ -168,14 +168,14 @@ index 7630335..35e10a5 100644
 +  s2.syncer->Connect(s1.syncer->GetLocalNodeID(), MakeChannel("19982"));
 +  ASSERT_TRUE(s2.WaitUntil([&s2]() { return s2.syncer->sync_reactors_.size() == 1; }, 5));
 +
-+  s2.syncer->BroadcastMessages({
++  s1.syncer->BroadcastMessages({
 +      std::make_shared<RaySyncMessage>(
 +          MakeMessage(MessageType::RESOURCE_VIEW, 1, dead_node_id)),
 +      std::make_shared<RaySyncMessage>(
 +          MakeMessage(MessageType::RESOURCE_VIEW, 1, alive_node_id))});
-+  ASSERT_TRUE(s1.WaitUntil(
-+      [&s1, &alive_node_id]() {
-+        return s1.received_versions.count(alive_node_id.Binary()) == 1;
++  ASSERT_TRUE(s2.WaitUntil(
++      [&s2, &alive_node_id]() {
++        return s2.received_versions.count(alive_node_id.Binary()) == 1;
 +      },
 +      5));
 +

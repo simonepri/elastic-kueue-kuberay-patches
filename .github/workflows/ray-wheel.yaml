@@ -55,12 +55,22 @@ jobs:
         uses: actions/cache/restore@v6
         with:
           path: ${{ env.CACHE_DIR }}/bootstrap
-          key: ray-bootstrap-${{ matrix.arch }}-${{ steps.ray.outputs.upstream }}-${{ hashFiles('build/ray/bootstrap-bazel.sh') }}
+          key: ray-bootstrap-v2-${{ matrix.arch }}-${{ steps.ray.outputs.upstream }}-${{ hashFiles('build/ray/bootstrap-bazel.sh') }}
       - name: Build Wheel
         run: mise run build:ray-wheel
+      - name: Check Bootstrapped Bazel
+        id: bootstrap-ready
+        if: ${{ always() }}
+        run: |
+          if [ -d "$CACHE_DIR/bootstrap" ]; then
+            bazel="$(find "$CACHE_DIR/bootstrap" -mindepth 2 -maxdepth 2 -name bazel -type f -print -quit)"
+            if [ -n "$bazel" ] && [ -x "$bazel" ] && [ -x "$(dirname "$bazel")/jdk21/bin/java" ]; then
+              echo 'ready=true' >> "$GITHUB_OUTPUT"
+            fi
+          fi
       - name: Save Bootstrapped Bazel
-        if: ${{ always() && steps.bootstrap-cache.outputs.cache-hit != 'true' }}
+        if: ${{ always() && steps.bootstrap-ready.outputs.ready == 'true' && steps.bootstrap-cache.outputs.cache-hit != 'true' }}
         uses: actions/cache/save@v6
         with:
           path: ${{ env.CACHE_DIR }}/bootstrap
-          key: ray-bootstrap-${{ matrix.arch }}-${{ steps.ray.outputs.upstream }}-${{ hashFiles('build/ray/bootstrap-bazel.sh') }}
+          key: ray-bootstrap-v2-${{ matrix.arch }}-${{ steps.ray.outputs.upstream }}-${{ hashFiles('build/ray/bootstrap-bazel.sh') }}

@@ -6,7 +6,7 @@ Subject: [PATCH] feat: retry preemption with topology-aware victim selection
 
 When Kueue selects preemption candidates purely by priority without considering topology domains, the preemption targets can be spread across different domains. The resulting placement fails topology assignment checks, leaving the preemptor unadmitted and preventing quota from being utilized effectively.
 
-Introduce a topology-aware preemption retry mechanism that searches candidate placements across topology domains when standard preemption fails TAS constraints. Free candidates within coherent topology domains and select the candidate group with the lowest preemption cost. In classical preemption, evict a workload of another ClusterQueue only if that ClusterQueue keeps the nominal quota it borrowed, or if the workload, once evicted, still could not take its quota back by preempting within its own ClusterQueue; otherwise the two ClusterQueues reclaim the same capacity from each other in turn. Enable topology retries with TASPreemptionRetry.
+Introduce a topology-aware preemption retry mechanism that searches candidate placements across topology domains when standard preemption fails TAS constraints. Free candidates within coherent topology domains and select the candidate group with the lowest preemption cost. In classical preemption, evict a workload of another ClusterQueue only if that ClusterQueue keeps the nominal quota it borrowed, or if the workload, once evicted, still could not take its quota back by preempting within its own ClusterQueue; otherwise the two ClusterQueues reclaim the same capacity from each other in turn. Evaluate stability arithmetically and consider each victim's freed resources, reclaim policy, and ability to preempt while borrowing. Enable topology retries with TASPreemptionRetry.
 ---
 diff --git a/pkg/cache/scheduler/snapshot_workload_usage.go b/pkg/cache/scheduler/snapshot_workload_usage.go
 new file mode 100644
@@ -299,7 +299,7 @@ index 1ceac4ffb..696078c10 100644
 +		priorityCandidates:                priorityCandidates,
  	}
 diff --git a/pkg/scheduler/preemption/classical_strategy.go b/pkg/scheduler/preemption/classical_strategy.go
-index 05871068a..d8fbeb947 100644
+index 05871068a..a7cc40ef9 100644
 --- a/pkg/scheduler/preemption/classical_strategy.go
 +++ b/pkg/scheduler/preemption/classical_strategy.go
 @@ -22,2 +22,3 @@ import (
@@ -334,7 +334,7 @@ index 05871068a..d8fbeb947 100644
 +// heuristic and the borrowing options it tries, in order.
 +func classicalPreemptionAttempts(ctx context.Context, preemptor *Preemptor, preemptionCtx *preemptionCtx) (*classical.HierarchicalPreemptionCtx, candidateIterator, []preemptionAttemptOpts) {
  	log := log.FromContext(ctx)
-@@ -83,22 +109,57 @@ func classicalPreemptionStrategy(ctx context.Context, preemptor *Preemptor, pree
+@@ -83,22 +109,58 @@ func classicalPreemptionStrategy(ctx context.Context, preemptor *Preemptor, pree
  	}
 +	return hierarchicalReclaimCtx, candidatesGenerator, attemptPossibleOpts
 +}
@@ -380,7 +380,8 @@ index 05871068a..d8fbeb947 100644
 +		}()
 +		victims := make([]reclaimVictim, 0, len(targets))
 +		for _, target := range targets {
-+			victims = append(victims, reclaimVictim{wl: target.WorkloadInfo, freed: workload.Usage{Quota: target.WorkloadInfo.Usage().Quota}})
++			quota := workload.Usage{Quota: target.WorkloadInfo.Usage().Quota}
++			victims = append(victims, reclaimVictim{wl: target.WorkloadInfo, freed: quota, overlap: quota})
 +		}
 +		if !stable(victims) {
 +			return false, "a victim could reclaim its quota back"
@@ -408,7 +409,7 @@ index 05871068a..d8fbeb947 100644
 +	}
 +	return attempts
  }
-@@ -126 +187,12 @@ func iterateOverCandidates(
+@@ -126 +188,12 @@ func iterateOverCandidates(
  }
 +
 +// eligibleCandidates returns every candidate the iterator offers for the
@@ -1639,10 +1640,10 @@ index 000000000..85d05e127
 +}
 diff --git a/pkg/scheduler/preemption/topology_retry_stability.go b/pkg/scheduler/preemption/topology_retry_stability.go
 new file mode 100644
-index 000000000..ce2b408bb
+index 000000000..02e1cccf0
 --- /dev/null
 +++ b/pkg/scheduler/preemption/topology_retry_stability.go
-@@ -0,0 +1,200 @@
+@@ -0,0 +1,365 @@
 +/*
 +Copyright The Kubernetes Authors.
 +
@@ -1663,12 +1664,20 @@ index 000000000..ce2b408bb
 +package preemption
 +
 +import (
++	"cmp"
++	"slices"
++	"time"
++
 +	"github.com/go-logr/logr"
 +	"k8s.io/apimachinery/pkg/util/sets"
 +
++	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
++
 +	schdcache "sigs.k8s.io/kueue/pkg/cache/scheduler"
++	"sigs.k8s.io/kueue/pkg/features"
 +	"sigs.k8s.io/kueue/pkg/resources"
 +	"sigs.k8s.io/kueue/pkg/scheduler/preemption/policy"
++	"sigs.k8s.io/kueue/pkg/util/priority"
 +	"sigs.k8s.io/kueue/pkg/workload"
 +	workloadevict "sigs.k8s.io/kueue/pkg/workload/evict"
 +)
@@ -1676,8 +1685,9 @@ index 000000000..ce2b408bb
 +// reclaimVictim is a victim of a topology retry with the quota usage its
 +// eviction frees.
 +type reclaimVictim struct {
-+	wl    *workload.Info
-+	freed workload.Usage
++	wl      *workload.Info
++	freed   workload.Usage
++	overlap workload.Usage
 +}
 +
 +// reclaimNode is a ClusterQueue or Cohort on the path from a victim's
@@ -1694,11 +1704,19 @@ index 000000000..ce2b408bb
 +	return n.cohort.ResourceNode.SubtreeQuota[fr], n.cohort.ResourceNode.Usage[fr]
 +}
 +
-+func (n reclaimNode) withinNominal(frs sets.Set[resources.FlavorResource]) bool {
++func (n reclaimNode) localQuota(fr resources.FlavorResource) resources.Amount {
 +	if n.cq != nil {
-+		return schdcache.IsWithinNominalInResources(n.cq, frs)
++		q := n.cq.ResourceNode.Quotas[fr].LendingLimit
++		if q != nil {
++			return resources.MaxAmount(resources.NewAmount(0), n.cq.ResourceNode.SubtreeQuota[fr].Sub(*q))
++		}
++	} else {
++		q := n.cohort.ResourceNode.Quotas[fr].LendingLimit
++		if q != nil {
++			return resources.MaxAmount(resources.NewAmount(0), n.cohort.ResourceNode.SubtreeQuota[fr].Sub(*q))
++		}
 +	}
-+	return schdcache.IsWithinNominalInResources(n.cohort, frs)
++	return resources.NewAmount(0)
 +}
 +
 +// stableReclaim reports whether a topology retry of classical preemption may
@@ -1719,9 +1737,10 @@ index 000000000..ce2b408bb
 +// preemptor, with at least the nominal quota of each resource needing
 +// preemption that the node borrowed; or, once evicted, it must still borrow
 +// on that path after preempting every workload it may preempt within its own
-+// ClusterQueue, which then keeps it from reclaiming. Victims already evicted
-+// are on their way out and always qualify. The snapshot holds every victim
-+// when it is called and is left as it was found.
++// ClusterQueue, which then keeps it from reclaiming. A victim also qualifies when its policy prevents it from preempting the
++// preemptor and no custom preemption rules apply. Victims already evicted are
++// on their way out and always qualify. The snapshot holds every victim when
++// it is called and is left as it was found.
 +func stableReclaim(log logr.Logger, pCtx *preemptionCtx, ordering workload.Ordering, victims []reclaimVictim) bool {
 +	snapshot, frs := pCtx.snapshot, pCtx.frsNeedPreemption
 +	preemptorAncestors := sets.New[*schdcache.CohortSnapshot]()
@@ -1767,34 +1786,177 @@ index 000000000..ce2b408bb
 +		}
 +	}
 +
-+	for _, victim := range reclaimed {
-+		snapshot.RemoveWorkloadUsage(victim.wl, victim.freed)
-+	}
-+	defer func() {
-+		for _, victim := range reclaimed {
-+			snapshot.AddWorkloadUsage(victim.wl, victim.freed)
-+		}
-+	}()
++	projected := projectReclaimedUsage(snapshot, reclaimed, frs, path)
 +
++	victimsByQueue := make(map[*schdcache.ClusterQueueSnapshot][]reclaimVictim)
 +	for _, victim := range reclaimed {
 +		cq := snapshot.ClusterQueue(victim.wl.ClusterQueue)
-+		nodes := path(cq)
-+		if keepsBorrowedNominal(nodes, borrowed) {
++		if !(features.Enabled(features.ConfigurablePreemptions) && cq.PreemptionConfigName != nil) &&
++			!policy.SatisfiesPreemptionPolicy(log, victim.wl.Obj, pCtx.preemptor.Obj, ordering, cq.Preemption.ReclaimWithinCohort) {
 +			continue
 +		}
-+		if returnsWithinNominal(log, snapshot, frs, ordering, cq, nodes, victim, victimKeys) {
++		if victimCanPreemptWhileBorrowing(log, pCtx, ordering, cq, victim) {
 +			return false
++		}
++		if !keepsBorrowedNominal(path(cq), borrowed, projected) {
++			victimsByQueue[cq] = append(victimsByQueue[cq], victim)
++		}
++	}
++	for cq, queueVictims := range victimsByQueue {
++		sum := make(resources.FlavorResourceQuantities)
++		type orderedWorkload struct {
++			info      *workload.Info
++			priority  int64
++			timestamp time.Time
++		}
++		order := func(wl *workload.Info) orderedWorkload {
++			result := orderedWorkload{info: wl, priority: priority.EffectivePriority(log, wl.Obj)}
++			if cq.Preemption.WithinClusterQueue == kueue.PreemptionPolicyLowerOrNewerEqualPriority {
++				result.timestamp = ordering.GetQueueOrderTimestamp(wl.Obj).Time
++			}
++			return result
++		}
++		var candidates []orderedWorkload
++		addUsage := func(wl *workload.Info) {
++			for fr, amount := range wl.Usage().Quota.Assigned {
++				if frs.Has(fr) {
++					sum[fr] = sum[fr].Add(amount)
++				}
++			}
++		}
++		for key, wl := range cq.Workloads {
++			if victimKeys.Has(key) || !cq.WorkloadUsageIsAccounted(wl) {
++				continue
++			}
++			if workloadevict.IsEvicted(wl.Obj) {
++				addUsage(wl)
++			} else {
++				candidates = append(candidates, order(wl))
++			}
++		}
++		compare := func(a, b orderedWorkload) int {
++			return cmp.Or(cmp.Compare(a.priority, b.priority), b.timestamp.Compare(a.timestamp))
++		}
++		slices.SortFunc(candidates, compare)
++		type orderedVictim struct {
++			victim  reclaimVictim
++			ordered orderedWorkload
++		}
++		orderedVictims := make([]orderedVictim, 0, len(queueVictims))
++		for _, victim := range queueVictims {
++			orderedVictims = append(orderedVictims, orderedVictim{victim, order(victim.wl)})
++		}
++		slices.SortFunc(orderedVictims, func(a, b orderedVictim) int { return compare(a.ordered, b.ordered) })
++		candidateIndex := 0
++		for _, orderedVictim := range orderedVictims {
++			victim := orderedVictim.victim
++			for candidateIndex < len(candidates) && policy.SatisfiesPreemptionPolicy(log, victim.wl.Obj, candidates[candidateIndex].info.Obj, ordering, cq.Preemption.WithinClusterQueue) {
++				addUsage(candidates[candidateIndex].info)
++				candidateIndex++
++			}
++			if returnsWithinNominal(frs, cq, path(cq), victim, sum, projected) {
++				return false
++			}
 +		}
 +	}
 +	return true
 +}
 +
++func victimCanPreemptWhileBorrowing(log logr.Logger, pCtx *preemptionCtx, ordering workload.Ordering, cq *schdcache.ClusterQueueSnapshot, victim reclaimVictim) bool {
++	var overlaps bool
++	quota := victim.overlap.Quota.Assigned
++	if quota == nil {
++		quota = victim.freed.Quota.Assigned
++	}
++	for fr, amount := range quota {
++		if amount.Sign() > 0 && pCtx.workloadUsage.Quota.Assigned[fr].Sign() > 0 {
++			overlaps = true
++			break
++		}
++	}
++	if !overlaps {
++		return false
++	}
++	if features.Enabled(features.ConfigurablePreemptions) && cq.PreemptionConfigName != nil {
++		return true
++	}
++	borrowing := cq.Preemption.BorrowWithinCohort
++	if borrowing == nil || borrowing.Policy != kueue.BorrowWithinCohortPolicyLowerPriority {
++		return false
++	}
++	incoming := pCtx.preemptor.Obj
++	if !policy.SatisfiesPreemptionPolicy(log, victim.wl.Obj, incoming, ordering, cq.Preemption.ReclaimWithinCohort) {
++		return false
++	}
++	incomingPriority := priority.EffectivePriority(log, incoming)
++	if incomingPriority >= priority.EffectivePriority(log, victim.wl.Obj) {
++		return false
++	}
++	return borrowing.MaxPriorityThreshold == nil || incomingPriority <= int64(*borrowing.MaxPriorityThreshold)
++}
++
++type projectedReclaimUsage map[reclaimNode]resources.FlavorResourceQuantities
++
++func projectReclaimedUsage(snapshot *schdcache.Snapshot, victims []reclaimVictim, frs sets.Set[resources.FlavorResource], path func(*schdcache.ClusterQueueSnapshot) []reclaimNode) projectedReclaimUsage {
++	removed := make(projectedReclaimUsage)
++	parents := make(map[reclaimNode]reclaimNode)
++	for _, victim := range victims {
++		cq := snapshot.ClusterQueue(victim.wl.ClusterQueue)
++		nodes := path(cq)
++		for i, node := range nodes {
++			if removed[node] == nil {
++				removed[node] = make(resources.FlavorResourceQuantities)
++			}
++			if i+1 < len(nodes) {
++				parents[node] = nodes[i+1]
++			}
++		}
++		if cq.WorkloadUsageIsAccounted(victim.wl) {
++			for fr, amount := range victim.freed.Quota.Assigned {
++				if frs.Has(fr) {
++					removed[nodes[0]][fr] = removed[nodes[0]][fr].Add(amount)
++				}
++			}
++		}
++	}
++	children := make(map[reclaimNode]int)
++	for _, parent := range parents {
++		children[parent]++
++	}
++	var ready []reclaimNode
++	for node := range removed {
++		if children[node] == 0 {
++			ready = append(ready, node)
++		}
++	}
++	for len(ready) > 0 {
++		node := ready[len(ready)-1]
++		ready = ready[:len(ready)-1]
++		parent, hasParent := parents[node]
++		if !hasParent {
++			continue
++		}
++		for fr, amount := range removed[node] {
++			_, usage := node.quotaAndUsage(fr)
++			local := node.localQuota(fr)
++			before := resources.MaxAmount(resources.NewAmount(0), usage.Sub(local))
++			after := resources.MaxAmount(resources.NewAmount(0), usage.Sub(amount).Sub(local))
++			removed[parent][fr] = removed[parent][fr].Add(before.Sub(after))
++		}
++		children[parent]--
++		if children[parent] == 0 {
++			ready = append(ready, parent)
++		}
++	}
++	return removed
++}
++
 +// keepsBorrowedNominal reports whether every node keeps at least its quota of
 +// each resource it borrowed before the eviction.
-+func keepsBorrowedNominal(nodes []reclaimNode, borrowed map[reclaimNode]sets.Set[resources.FlavorResource]) bool {
++func keepsBorrowedNominal(nodes []reclaimNode, borrowed map[reclaimNode]sets.Set[resources.FlavorResource], projected projectedReclaimUsage) bool {
 +	for _, node := range nodes {
 +		for fr := range borrowed[node] {
-+			if quota, usage := node.quotaAndUsage(fr); usage.Cmp(quota) < 0 {
++			if quota, usage := node.quotaAndUsage(fr); usage.Sub(projected[node][fr]).Cmp(quota) < 0 {
 +				return false
 +			}
 +		}
@@ -1805,39 +1967,43 @@ index 000000000..ce2b408bb
 +// returnsWithinNominal reports whether the evicted victim could take its quota
 +// back without borrowing on its path: once the remaining workloads it may
 +// preempt within its ClusterQueue are gone, together with those already
-+// evicted, some node on the path is within its quota with the victim back.
++// evicted, some node on the path is within its quota for the resources the
++// victim must regain.
 +func returnsWithinNominal(
-+	log logr.Logger,
-+	snapshot *schdcache.Snapshot,
 +	frs sets.Set[resources.FlavorResource],
-+	ordering workload.Ordering,
 +	cq *schdcache.ClusterQueueSnapshot,
 +	nodes []reclaimNode,
 +	victim reclaimVictim,
-+	victimKeys sets.Set[workload.Reference],
++	preemptable resources.FlavorResourceQuantities,
++	projected projectedReclaimUsage,
 +) bool {
-+	var preemptable []*workload.Info
-+	for key, wl := range cq.Workloads {
-+		if victimKeys.Has(key) {
++	within := make([]bool, len(nodes))
++	for i := range within {
++		within[i] = true
++	}
++	for fr := range frs {
++		if victim.freed.Quota.Assigned[fr].Sign() <= 0 {
 +			continue
 +		}
-+		if !workloadevict.IsEvicted(wl.Obj) && !policy.SatisfiesPreemptionPolicy(log, victim.wl.Obj, wl.Obj, ordering, cq.Preemption.WithinClusterQueue) {
-+			continue
++		removed := preemptable[fr]
++		if cq.WorkloadUsageIsAccounted(victim.wl) {
++			removed = removed.Sub(victim.freed.Quota.Assigned[fr])
 +		}
-+		preemptable = append(preemptable, wl)
-+	}
-+	for _, wl := range preemptable {
-+		snapshot.RemoveWorkloadUsage(wl, workload.Usage{Quota: wl.Usage().Quota})
-+	}
-+	snapshot.AddWorkloadUsage(victim.wl, victim.freed)
-+	defer func() {
-+		snapshot.RemoveWorkloadUsage(victim.wl, victim.freed)
-+		for _, wl := range preemptable {
-+			snapshot.AddWorkloadUsage(wl, workload.Usage{Quota: wl.Usage().Quota})
++		for i, node := range nodes {
++			quota, originalUsage := node.quotaAndUsage(fr)
++			usage := originalUsage.Sub(projected[node][fr])
++			nextUsage := usage.Sub(removed)
++			if nextUsage.Cmp(quota) > 0 {
++				within[i] = false
++			}
++			local := node.localQuota(fr)
++			before := resources.MaxAmount(resources.NewAmount(0), usage.Sub(local))
++			after := resources.MaxAmount(resources.NewAmount(0), nextUsage.Sub(local))
++			removed = before.Sub(after)
 +		}
-+	}()
-+	for _, node := range nodes {
-+		if node.withinNominal(frs) {
++	}
++	for _, ok := range within {
++		if ok {
 +			return true
 +		}
 +	}
@@ -2308,6 +2474,590 @@ index 000000000..c9d759796
 +	}
 +	return targets
 +}
+diff --git a/pkg/scheduler/preemption/topology_retry_borrow_loop_test.go b/pkg/scheduler/preemption/topology_retry_borrow_loop_test.go
+new file mode 100644
+index 000000000..ae1066be2
+--- /dev/null
++++ b/pkg/scheduler/preemption/topology_retry_borrow_loop_test.go
+@@ -0,0 +1,255 @@
++/*
++Copyright The Kubernetes Authors.
++
++Licensed under the Apache License, Version 2.0 (the "License");
++you may not use this file except in compliance with the License.
++You may obtain a copy of the License at
++
++    http://www.apache.org/licenses/LICENSE-2.0
++
++Unless required by applicable law or agreed to in writing, software
++distributed under the License is distributed on an "AS IS" BASIS,
++WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++See the License for the specific language governing permissions and
++limitations under the License.
++*/
++
++// Tests whether a victim can preempt the preemptor while borrowing.
++package preemption
++
++import (
++	"testing"
++	"time"
++
++	corev1 "k8s.io/api/core/v1"
++	"k8s.io/apimachinery/pkg/util/sets"
++	utilfeature "k8s.io/apiserver/pkg/util/feature"
++	clocktesting "k8s.io/utils/clock/testing"
++	"k8s.io/utils/ptr"
++
++	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
++	"sigs.k8s.io/kueue/pkg/features"
++	"sigs.k8s.io/kueue/pkg/resources"
++	preemptexpectations "sigs.k8s.io/kueue/pkg/scheduler/preemption/expectations"
++	utiltesting "sigs.k8s.io/kueue/pkg/util/testing"
++	"sigs.k8s.io/kueue/pkg/workload"
++)
++
++func TestBorrowingVictimCanPreemptPreemptor(t *testing.T) {
++	enableTopologyRetryForTest(t)
++	features.SetFeatureGateDuringTest(t, features.TopologyAwareScheduling, true)
++	ctx, log := utiltesting.ContextWithLog(t)
++	queues := []overshootQueue{{name: "victim", nominal: "4", cohort: "nested"}, {name: "reclaimer", nominal: "6"}, {name: "other", nominal: "1", cohort: "nested"}, {name: "unused", nominal: "3", cohort: "nested"}}
++	before, incoming, assignment := newOvershootCluster(ctx, t, log, []overshootWorkload{
++		{name: "victim", cq: "victim", priority: 200, podCPU: 4, nodes: []string{"n00"}},
++		{name: "victim-protected", cq: "victim", priority: 300, podCPU: 3, nodes: []string{"n01"}},
++		{name: "reclaimer-base", cq: "reclaimer", priority: 300, podCPU: 2, nodes: []string{"n02"}},
++		{name: "other-low", cq: "other", priority: 0, podCPU: 2, nodes: []string{"n03"}},
++		{name: "other-protected", cq: "other", priority: 300, podCPU: 1, nodes: []string{"n03"}},
++	}, "reclaimer", queues, 1)
++	*incoming.Obj.Spec.Priority = 100
++	victim := before.ClusterQueue("victim").Workloads[workload.Reference("default/victim")]
++	if victim == nil {
++		t.Fatal("missing victim")
++	}
++	preemptor := New(nil, workload.Ordering{}, &utiltesting.EventRecorder{}, nil, false, clocktesting.NewFakeClock(time.Now()), nil, preemptexpectations.New(), nil, nil)
++	pCtx := preemptor.buildContext(ctx, incoming, assignment, before, WithNodeFeasibilityEvaluator(before.NativeNodeEvaluator))
++	if stableReclaim(log, pCtx, workload.Ordering{}, []reclaimVictim{{wl: victim, freed: workload.Usage{Quota: victim.Usage().Quota}}}) {
++		t.Fatal("the victim can preempt the preemptor while borrowing")
++	}
++	for _, tc := range []struct {
++		name      string
++		borrowing *kueue.BorrowWithinCohort
++	}{
++		{name: "borrowing preemption disabled", borrowing: &kueue.BorrowWithinCohort{Policy: kueue.BorrowWithinCohortPolicyNever}},
++		{name: "preemptor above threshold", borrowing: &kueue.BorrowWithinCohort{Policy: kueue.BorrowWithinCohortPolicyLowerPriority, MaxPriorityThreshold: ptr.To[int32](99)}},
++	} {
++		t.Run(tc.name, func(t *testing.T) {
++			cq := before.ClusterQueue("victim")
++			original := cq.Preemption.BorrowWithinCohort
++			cq.Preemption.BorrowWithinCohort = tc.borrowing
++			defer func() { cq.Preemption.BorrowWithinCohort = original }()
++			if !stableReclaim(log, pCtx, workload.Ordering{}, []reclaimVictim{{wl: victim, freed: workload.Usage{Quota: victim.Usage().Quota}}}) {
++				t.Error("the victim cannot preempt the preemptor while borrowing")
++			}
++		})
++	}
++	t.Run("custom preemption remains conservative", func(t *testing.T) {
++		features.SetFeatureGateDuringTest(t, features.ConfigurablePreemptions, true)
++		cq := before.ClusterQueue("victim")
++		cq.PreemptionConfigName = ptr.To("custom-policy")
++		policy := cq.Preemption.ReclaimWithinCohort
++		cq.Preemption.ReclaimWithinCohort = kueue.PreemptionPolicyNever
++		defer func() { cq.PreemptionConfigName = nil; cq.Preemption.ReclaimWithinCohort = policy }()
++		if !victimCanPreemptWhileBorrowing(log, pCtx, workload.Ordering{}, cq, reclaimVictim{wl: victim, freed: workload.Usage{Quota: victim.Usage().Quota}}) {
++			t.Fatal("custom preemption must be treated conservatively")
++		}
++	})
++	t.Run("custom preemption remains conservative without borrow policy", func(t *testing.T) {
++		features.SetFeatureGateDuringTest(t, features.ConfigurablePreemptions, true)
++		cq := before.ClusterQueue("victim")
++		cq.PreemptionConfigName = ptr.To("custom-policy")
++		originalBorrowing := cq.Preemption.BorrowWithinCohort
++		originalReclaim := cq.Preemption.ReclaimWithinCohort
++		cq.Preemption.BorrowWithinCohort = nil
++		cq.Preemption.ReclaimWithinCohort = kueue.PreemptionPolicyNever
++		defer func() {
++			cq.PreemptionConfigName = nil
++			cq.Preemption.BorrowWithinCohort = originalBorrowing
++			cq.Preemption.ReclaimWithinCohort = originalReclaim
++		}()
++		v := reclaimVictim{wl: victim, freed: workload.Usage{Quota: victim.Usage().Quota}, overlap: workload.Usage{Quota: victim.Usage().Quota}}
++		if !victimCanPreemptWhileBorrowing(log, pCtx, workload.Ordering{}, cq, v) {
++			t.Fatal("custom preemption must be treated conservatively without BorrowWithinCohort")
++		}
++		if stableReclaim(log, pCtx, workload.Ordering{}, []reclaimVictim{v}) {
++			t.Fatal("stableReclaim must reject custom-preemption victim without BorrowWithinCohort")
++		}
++	})
++	t.Run("retry gate disabled", func(t *testing.T) {
++		features.SetFeatureGateDuringTest(t, features.TASPreemptionRetry, false)
++		targets, retry := preemptor.GetTargets(ctx, incoming, before, assignment, WithNodeFeasibilityEvaluator(before.NativeNodeEvaluator))
++		if len(targets) != 0 || retry != nil {
++			t.Fatalf("disabled gate returned targets %v or retry %v", targets, retry != nil)
++		}
++	})
++	targets, retry := preemptor.GetTargets(ctx, incoming, before, assignment, WithNodeFeasibilityEvaluator(before.NativeNodeEvaluator))
++	if len(targets) != 0 || retry == nil {
++		t.Fatalf("expected topology retry, got targets %v", targets)
++	}
++	targets = retry(ctx)
++	if len(targets) != 0 {
++		t.Fatalf("topology retry accepted a victim that can preempt the preemptor while borrowing: %v", targets)
++	}
++	after, requeued, requeuedAssignment := newOvershootCluster(ctx, t, log, []overshootWorkload{
++		{name: "preemptor", cq: "reclaimer", priority: 100, podCPU: 4, nodes: []string{"n00"}},
++		{name: "victim-protected", cq: "victim", priority: 300, podCPU: 3, nodes: []string{"n01"}},
++		{name: "reclaimer-base", cq: "reclaimer", priority: 300, podCPU: 2, nodes: []string{"n02"}},
++		{name: "reclaimer-extra", cq: "reclaimer", priority: 300, podCPU: 2, nodes: []string{"n02"}},
++		{name: "other-low", cq: "other", priority: 0, podCPU: 2, nodes: []string{"n03"}},
++		{name: "other-protected", cq: "other", priority: 300, podCPU: 1, nodes: []string{"n03"}},
++	}, "victim", queues, 1)
++	*requeued.Obj.Spec.Priority = 200
++	targets, retry = preemptor.GetTargets(ctx, requeued, after, requeuedAssignment, WithNodeFeasibilityEvaluator(after.NativeNodeEvaluator))
++	if len(targets) == 0 && retry != nil {
++		targets = retry(ctx)
++	}
++	found := false
++	for _, target := range targets {
++		t.Logf("return target: %s (%s)", target.WorkloadInfo.Obj.Name, target.Reason)
++		if target.WorkloadInfo.Obj.Name == "preemptor" {
++			found = true
++		}
++	}
++	if !found {
++		t.Fatalf("return targets = %v", targets)
++	}
++}
++
++func TestVictimReclaimsCPUDespiteOtherBorrowedResource(t *testing.T) {
++	enableTopologyRetryForTest(t)
++	features.SetFeatureGateDuringTest(t, features.TopologyAwareScheduling, true)
++	ctx, log := utiltesting.ContextWithLog(t)
++	queues := []overshootQueue{{name: "victim", nominal: "4"}, {name: "reclaimer", nominal: "6"}}
++	after, incoming, assignment := newOvershootCluster(ctx, t, log, []overshootWorkload{
++		{name: "preemptor", cq: "reclaimer", priority: 100, podCPU: 4, nodes: []string{"n00"}},
++		{name: "victim-low", cq: "victim", priority: 50, podCPU: 3, nodes: []string{"n01"}},
++		{name: "reclaimer-base", cq: "reclaimer", priority: 300, podCPU: 2, nodes: []string{"n02"}},
++		{name: "reclaimer-extra", cq: "reclaimer", priority: 300, podCPU: 2, nodes: []string{"n03"}},
++	}, "victim", queues, 1)
++	*incoming.Obj.Spec.Priority = 200
++	cq := after.ClusterQueue("victim")
++	cq.Preemption.BorrowWithinCohort = nil
++	memory := resources.FlavorResource{Flavor: "tas", Resource: corev1.ResourceMemory}
++	cq.ResourceNode.SubtreeQuota[memory] = resources.NewAmount(4000)
++	cq.ResourceNode.Usage[memory] = resources.NewAmount(9000)
++	preemptor := New(nil, workload.Ordering{}, &utiltesting.EventRecorder{}, nil, false, clocktesting.NewFakeClock(time.Now()), nil, preemptexpectations.New(), nil, nil)
++	targets, retry := preemptor.GetTargets(ctx, incoming, after, assignment, WithNodeFeasibilityEvaluator(after.NativeNodeEvaluator))
++	if len(targets) == 0 && retry != nil {
++		targets = retry(ctx)
++	}
++	names := sets.New[string]()
++	for _, target := range targets {
++		names.Insert(target.WorkloadInfo.Obj.Name)
++	}
++	if !names.Has("preemptor") {
++		t.Fatalf("victim could not reclaim the preemptor: %v", names.UnsortedList())
++	}
++}
++
++func TestTopologyRetryAllowsVictimThatCannotPreemptHigherPriorityPreemptor(t *testing.T) {
++	enableTopologyRetryForTest(t)
++	features.SetFeatureGateDuringTest(t, features.TopologyAwareScheduling, true)
++	ctx, log := utiltesting.ContextWithLog(t)
++	snapshot, incoming, assignment := newOvershootCluster(ctx, t, log, []overshootWorkload{
++		{name: "victim", cq: "victim", priority: 350, podCPU: 4, nodes: []string{"n00", "n01"}},
++		{name: "victim-low", cq: "victim", priority: 325, podCPU: 1, nodes: []string{"n02"}},
++		{name: "other-a", cq: "other", priority: 350, podCPU: 1, nodes: []string{"n02"}},
++		{name: "other-b", cq: "other", priority: 350, podCPU: 1, nodes: []string{"n03"}},
++	}, "reclaimer", nil, 0)
++	*incoming.Obj.Spec.Priority = 400
++	cq := snapshot.ClusterQueue("victim")
++	cq.Preemption.ReclaimWithinCohort = kueue.PreemptionPolicyLowerPriority
++	victim := cq.Workloads[workload.Reference("default/victim")]
++	p := New(nil, workload.Ordering{}, &utiltesting.EventRecorder{}, nil, false, clocktesting.NewFakeClock(time.Now()), nil, preemptexpectations.New(), nil, nil)
++	pCtx := p.buildContext(ctx, incoming, assignment, snapshot, WithNodeFeasibilityEvaluator(snapshot.NativeNodeEvaluator))
++	memory := resources.FlavorResource{Flavor: "tas", Resource: corev1.ResourceMemory}
++	cq.ResourceNode.SubtreeQuota[memory] = resources.NewAmount(4000)
++	cq.ResourceNode.Usage[memory] = resources.NewAmount(9000)
++	pCtx.frsNeedPreemption.Insert(memory)
++	if !newReclaimLimits(pCtx).mayTake(&retryCandidate{wl: victim}) {
++		t.Fatal("ordinary reclaim may take a victim from a queue borrowing the requested resources")
++	}
++	victims := []reclaimVictim{{wl: victim, freed: workload.Usage{Quota: victim.Usage().Quota}}}
++	if !stableReclaim(log, pCtx, workload.Ordering{}, victims) {
++		t.Fatal("lower-priority victim cannot preempt the higher-priority preemptor")
++	}
++	for _, resources := range []struct {
++		name       string
++		withMemory bool
++	}{{"single resource", false}, {"multiple resources", true}} {
++		t.Run(resources.name, func(t *testing.T) {
++			if !resources.withMemory {
++				pCtx.frsNeedPreemption.Delete(memory)
++			}
++			defer pCtx.frsNeedPreemption.Insert(memory)
++			if !stableReclaim(log, pCtx, workload.Ordering{}, victims) {
++				t.Fatal("victim cannot preempt higher-priority preemptor")
++			}
++		})
++	}
++	t.Run("retry gate disabled", func(t *testing.T) {
++		features.SetFeatureGateDuringTest(t, features.TASPreemptionRetry, false)
++		targets, retry := p.GetTargets(ctx, incoming, snapshot, assignment, WithNodeFeasibilityEvaluator(snapshot.NativeNodeEvaluator))
++		if len(targets) != 0 || retry != nil {
++			t.Fatalf("disabled gate returned targets %v or retry %v", targets, retry != nil)
++		}
++	})
++	targets, retry := p.GetTargets(ctx, incoming, snapshot, assignment, WithNodeFeasibilityEvaluator(snapshot.NativeNodeEvaluator))
++	if len(targets) != 0 || retry == nil {
++		t.Fatalf("expected topology retry, got targets %v", targets)
++	}
++	targets = retry(ctx)
++	if len(targets) == 0 {
++		t.Fatal("expected topology retry to find a stable victim")
++	}
++	cq.Preemption.ReclaimWithinCohort = kueue.PreemptionPolicyAny
++	if stableReclaim(log, pCtx, workload.Ordering{}, victims) {
++		t.Fatal("reclaim-any permits the victim to reclaim its CPU from the preemptor")
++	}
++	cq.Preemption.ReclaimWithinCohort = kueue.PreemptionPolicyLowerPriority
++	features.SetFeatureGateDuringTest(t, features.ConfigurablePreemptions, true)
++	cq.PreemptionConfigName = ptr.To("custom-policy")
++	if stableReclaim(log, pCtx, workload.Ordering{}, victims) {
++		t.Fatal("custom preemption rules must remain subject to the stability check")
++	}
++}
++
++func enableTopologyRetryForTest(t *testing.T) {
++	t.Helper()
++	gate := features.TASPreemptionRetry
++	if _, present := utilfeature.DefaultMutableFeatureGate.GetAll()[gate]; !present {
++		t.Fatal("TASPreemptionRetry feature gate is not registered")
++	}
++	features.SetFeatureGateDuringTest(t, gate, true)
++}
+diff --git a/pkg/scheduler/preemption/topology_retry_differential_test.go b/pkg/scheduler/preemption/topology_retry_differential_test.go
+new file mode 100644
+index 000000000..8091b9737
+--- /dev/null
++++ b/pkg/scheduler/preemption/topology_retry_differential_test.go
+@@ -0,0 +1,317 @@
++/*
++Copyright The Kubernetes Authors.
++
++Licensed under the Apache License, Version 2.0 (the "License");
++you may not use this file except in compliance with the License.
++You may obtain a copy of the License at
++
++    http://www.apache.org/licenses/LICENSE-2.0
++
++Unless required by applicable law or agreed to in writing, software
++distributed under the License is distributed on an "AS IS" BASIS,
++WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++See the License for the specific language governing permissions and
++limitations under the License.
++*/
++
++// Tests whether a victim can preempt the preemptor while borrowing.
++// Compares reclaim arithmetic with snapshot simulation.
++package preemption
++
++import (
++	"context"
++	"fmt"
++	"math/rand"
++	"testing"
++	"time"
++
++	"github.com/go-logr/logr"
++	corev1 "k8s.io/api/core/v1"
++	"k8s.io/apimachinery/pkg/types"
++	"k8s.io/apimachinery/pkg/util/sets"
++
++	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
++	schdcache "sigs.k8s.io/kueue/pkg/cache/scheduler"
++	"sigs.k8s.io/kueue/pkg/controller/core/indexer"
++	"sigs.k8s.io/kueue/pkg/resources"
++	"sigs.k8s.io/kueue/pkg/scheduler/preemption/policy"
++	utiltesting "sigs.k8s.io/kueue/pkg/util/testing"
++	utiltestingapi "sigs.k8s.io/kueue/pkg/util/testing/v1beta2"
++	"sigs.k8s.io/kueue/pkg/workload"
++	workloadevict "sigs.k8s.io/kueue/pkg/workload/evict"
++)
++
++func oldWithinNominal(n reclaimNode, frs sets.Set[resources.FlavorResource]) bool {
++	if n.cq != nil {
++		return schdcache.IsWithinNominalInResources(n.cq, frs)
++	}
++	return schdcache.IsWithinNominalInResources(n.cohort, frs)
++}
++
++func oldStableReclaim(log logr.Logger, pCtx *preemptionCtx, ordering workload.Ordering, victims []reclaimVictim) bool {
++	snapshot, frs := pCtx.snapshot, pCtx.frsNeedPreemption
++	preemptorAncestors := sets.New[*schdcache.CohortSnapshot]()
++	for cohort := range pCtx.preemptorCQ.PathParentToRoot() {
++		preemptorAncestors.Insert(cohort)
++	}
++	path := func(cq *schdcache.ClusterQueueSnapshot) []reclaimNode {
++		nodes := []reclaimNode{{cq: cq}}
++		for cohort := range cq.PathParentToRoot() {
++			if preemptorAncestors.Has(cohort) {
++				break
++			}
++			nodes = append(nodes, reclaimNode{cohort: cohort})
++		}
++		return nodes
++	}
++	var reclaimed []reclaimVictim
++	victimKeys := sets.New[workload.Reference]()
++	for _, victim := range victims {
++		if victim.wl.ClusterQueue == pCtx.preemptorCQ.Name || workloadevict.IsEvicted(victim.wl.Obj) {
++			continue
++		}
++		reclaimed = append(reclaimed, victim)
++		victimKeys.Insert(workload.Key(victim.wl.Obj))
++	}
++	if len(reclaimed) == 0 {
++		return true
++	}
++	borrowed := make(map[reclaimNode]sets.Set[resources.FlavorResource])
++	for _, victim := range reclaimed {
++		for _, node := range path(snapshot.ClusterQueue(victim.wl.ClusterQueue)) {
++			if _, seen := borrowed[node]; seen {
++				continue
++			}
++			borrowed[node] = sets.New[resources.FlavorResource]()
++			for fr := range frs {
++				if quota, usage := node.quotaAndUsage(fr); quota.Cmp(usage) < 0 {
++					borrowed[node].Insert(fr)
++				}
++			}
++		}
++	}
++	for _, victim := range reclaimed {
++		snapshot.RemoveWorkloadUsage(victim.wl, victim.freed)
++	}
++	defer func() {
++		for _, victim := range reclaimed {
++			snapshot.AddWorkloadUsage(victim.wl, victim.freed)
++		}
++	}()
++	for _, victim := range reclaimed {
++		cq := snapshot.ClusterQueue(victim.wl.ClusterQueue)
++		if !policy.SatisfiesPreemptionPolicy(log, victim.wl.Obj, pCtx.preemptor.Obj, ordering, cq.Preemption.ReclaimWithinCohort) {
++			continue
++		}
++		nodes := path(cq)
++		ok := true
++		for _, node := range nodes {
++			for fr := range borrowed[node] {
++				if quota, usage := node.quotaAndUsage(fr); usage.Cmp(quota) < 0 {
++					ok = false
++				}
++			}
++		}
++		if ok {
++			continue
++		}
++		var preemptable []*workload.Info
++		for key, wl := range cq.Workloads {
++			if victimKeys.Has(key) {
++				continue
++			}
++			if !workloadevict.IsEvicted(wl.Obj) && !policy.SatisfiesPreemptionPolicy(log, victim.wl.Obj, wl.Obj, ordering, cq.Preemption.WithinClusterQueue) {
++				continue
++			}
++			preemptable = append(preemptable, wl)
++		}
++		for _, wl := range preemptable {
++			snapshot.RemoveWorkloadUsage(wl, workload.Usage{Quota: wl.Usage().Quota})
++		}
++		snapshot.AddWorkloadUsage(victim.wl, victim.freed)
++		ret := false
++		for _, node := range nodes {
++			vfrs := sets.New[resources.FlavorResource]()
++			for fr := range frs {
++				if victim.freed.Quota.Assigned[fr].Sign() > 0 {
++					vfrs.Insert(fr)
++				}
++			}
++			if oldWithinNominal(node, vfrs) {
++				ret = true
++			}
++		}
++		snapshot.RemoveWorkloadUsage(victim.wl, victim.freed)
++		for _, wl := range preemptable {
++			snapshot.AddWorkloadUsage(wl, workload.Usage{Quota: wl.Usage().Quota})
++		}
++		if ret {
++			return false
++		}
++	}
++	return true
++}
++
++func TestReclaimArithmeticMatchesSnapshotSimulation(t *testing.T) {
++	for _, mode := range []string{"single", "multi-full", "multi-any-partial", "multi-any-zero", "free", "single-emptyfreed"} {
++		t.Run(mode, func(t *testing.T) { runDiff(t, mode) })
++	}
++}
++
++func runDiff(t *testing.T, mode string) {
++	ctx := context.Background()
++	log := logr.Discard()
++	rng := rand.New(rand.NewSource(42))
++	now := time.Now().Truncate(time.Second)
++	cpu, mem := corev1.ResourceCPU, corev1.ResourceMemory
++	frCPU := resources.FlavorResource{Flavor: "default", Resource: cpu}
++	frMem := resources.FlavorResource{Flavor: "default", Resource: mem}
++	pols := []kueue.PreemptionPolicy{kueue.PreemptionPolicyNever, kueue.PreemptionPolicyLowerPriority, kueue.PreemptionPolicyLowerOrNewerEqualPriority, kueue.PreemptionPolicyAny}
++	nStable, nUnstable, nDiff, nSkipped, nNewMore := 0, 0, 0, 0, 0
++	for iter := 0; iter < 500; iter++ {
++		nCQ := 2 + rng.Intn(4)
++		cohorts := []string{"c0", "c1", "c2"}[:1+rng.Intn(3)]
++		var objs []kueue.Workload
++		type wlRec struct {
++			name string
++			cq   string
++			cpu  int
++			mem  int
++		}
++		var recs []wlRec
++		cqNames := []string{}
++		cqObjs := []*kueue.ClusterQueue{}
++		for i := 0; i < nCQ; i++ {
++			name := fmt.Sprintf("q%d", i)
++			cqNames = append(cqNames, name)
++			fq := utiltestingapi.MakeFlavorQuotas("default")
++			for _, r := range []corev1.ResourceName{cpu, mem} {
++				nominal := fmt.Sprint(rng.Intn(15))
++				var ll string
++				if rng.Intn(100) < 30 {
++					ll = fmt.Sprint(rng.Intn(1 + atoi(nominal)))
++				}
++				var bl string
++				if rng.Intn(100) < 20 {
++					bl = fmt.Sprint(rng.Intn(10))
++				}
++				fq = fq.Resource(r, nominal, bl, ll)
++			}
++			reclaim := pols[1+rng.Intn(3)]
++			if mode == "multi-full" || mode == "multi-any-partial" || mode == "multi-any-zero" {
++				reclaim = kueue.PreemptionPolicyAny
++			}
++			cqObjs = append(cqObjs, utiltestingapi.MakeClusterQueue(name).Cohort(kueue.CohortReference(cohorts[rng.Intn(len(cohorts))])).
++				ResourceGroup(*fq.Obj()).Preemption(kueue.ClusterQueuePreemption{WithinClusterQueue: pols[rng.Intn(4)], ReclaimWithinCohort: reclaim}).Obj())
++			for j := rng.Intn(6); j > 0; j-- {
++				c, m := 1+rng.Intn(6), 1+rng.Intn(6)
++				wn := fmt.Sprintf("w-%s-%d", name, j)
++				recs = append(recs, wlRec{wn, name, c, m})
++				w := utiltestingapi.MakeWorkload(wn, "default").UID(types.UID(wn)).Priority(int32(rng.Intn(4))).Creation(now.Add(-time.Duration(rng.Intn(5))*time.Minute)).
++					PodSets(*utiltestingapi.MakePodSet("main", 1).Request(cpu, fmt.Sprint(c)).Request(mem, fmt.Sprint(m)).Obj()).
++					ReserveQuotaAt(utiltestingapi.MakeAdmission(kueue.ClusterQueueReference(name)).PodSets(utiltestingapi.MakePodSetAssignment("main").Count(1).Assignment(cpu, "default", fmt.Sprint(c)).Assignment(mem, "default", fmt.Sprint(m)).Obj()).Obj(), now)
++				if rng.Intn(100) < 15 {
++					w = w.EvictedAt(now)
++				}
++				objs = append(objs, *w.Obj())
++			}
++		}
++		cl := utiltesting.NewClientBuilder().WithLists(&kueue.WorkloadList{Items: objs}).WithIndex(&corev1.LimitRange{}, indexer.LimitRangeHasContainerOrPodType, indexer.IndexLimitRangeHasContainerOrPodType).Build()
++		cache := schdcache.New(cl)
++		cache.AddOrUpdateResourceFlavor(log, utiltestingapi.MakeResourceFlavor("default").Obj())
++		for i, c := range cohorts {
++			co := utiltestingapi.MakeCohort(kueue.CohortReference(c))
++			if i > 0 {
++				co = co.Parent(kueue.CohortReference(cohorts[i-1]))
++			}
++			if rng.Intn(100) < 40 {
++				fq := utiltestingapi.MakeFlavorQuotas("default")
++				ll := ""
++				if rng.Intn(100) < 30 {
++					ll = fmt.Sprint(rng.Intn(6))
++				}
++				fq = fq.Resource(cpu, fmt.Sprint(rng.Intn(10)), "", ll).Resource(mem, fmt.Sprint(rng.Intn(10)))
++				co = co.ResourceGroup(*fq.Obj())
++			}
++			if err := cache.AddOrUpdateCohort(co.Obj()); err != nil {
++				t.Fatal(err)
++			}
++		}
++		for _, cq := range cqObjs {
++			if err := cache.AddClusterQueue(ctx, cq); err != nil {
++				t.Fatal(err)
++			}
++		}
++		snap, err := cache.Snapshot(ctx)
++		if err != nil {
++			t.Fatal(err)
++		}
++		pcq := snap.ClusterQueue(kueue.ClusterQueueReference(cqNames[rng.Intn(nCQ)]))
++		frs := sets.New(frCPU)
++		switch mode {
++		case "multi-full", "multi-any-partial", "multi-any-zero":
++			frs = sets.New(frCPU, frMem)
++		case "free":
++			if rng.Intn(2) == 0 {
++				frs = sets.New(frCPU, frMem)
++			}
++		}
++
++		var victims []reclaimVictim
++		for _, r := range recs {
++			if rng.Intn(100) >= 35 {
++				continue
++			}
++			info := snap.ClusterQueue(kueue.ClusterQueueReference(r.cq)).Workloads[workload.Reference("default/"+r.name)]
++			freed := workload.Usage{Quota: info.Usage().Quota}
++			if mode == "single-emptyfreed" && rng.Intn(100) < 40 {
++				freed = workload.Usage{}
++			} else if mode != "multi-full" && mode != "single" && rng.Intn(100) < 40 {
++				freed = workload.Usage{Quota: workload.ResourceUsage{Assigned: scaled(info.Usage().Quota.Assigned, rng, mode == "multi-any-partial")}}
++			}
++			victims = append(victims, reclaimVictim{wl: info, freed: freed})
++		}
++		if len(victims) == 0 {
++			nSkipped++
++			continue
++		}
++		pre := workload.NewInfo(log, utiltestingapi.MakeWorkload("incoming", "default").Priority(int32(rng.Intn(5))).Obj())
++		pCtx := &preemptionCtx{preemptor: *pre, snapshot: snap, preemptorCQ: pcq, frsNeedPreemption: frs, workloadUsage: workload.Usage{Quota: workload.ResourceUsage{Assigned: resources.FlavorResourceQuantities{frCPU: resources.NewAmount(1), frMem: resources.NewAmount(1)}}}}
++		got := stableReclaim(log, pCtx, workload.Ordering{}, victims)
++		want := oldStableReclaim(log, pCtx, workload.Ordering{}, victims)
++		if got {
++			nStable++
++		} else {
++			nUnstable++
++		}
++		if got != want {
++			nDiff++
++			if got {
++				nNewMore++
++			}
++			if nDiff <= 5 {
++				t.Errorf("iter %d mode %s: new=%v old=%v", iter, mode, got, want)
++			}
++		}
++	}
++	t.Logf("mode %s: stable=%d unstable=%d diffs=%d (new accepts more: %d) skipped=%d", mode, nStable, nUnstable, nDiff, nNewMore, nSkipped)
++}
++
++func scaled(in resources.FlavorResourceQuantities, rng *rand.Rand, nonzero bool) resources.FlavorResourceQuantities {
++	out := resources.FlavorResourceQuantities{}
++	for fr, amt := range in {
++		x, _ := amt.Int64()
++		v := int64(rng.Intn(int(x) + 1))
++		if nonzero && v == 0 {
++			v = 1
++		}
++		out[fr] = resources.NewAmount(v)
++	}
++	return out
++}
++
++func atoi(s string) int {
++	var n int
++	fmt.Sscan(s, &n)
++	return n
++}
 diff --git a/pkg/scheduler/preemption/topology_retry_limits_test.go b/pkg/scheduler/preemption/topology_retry_limits_test.go
 new file mode 100644
 index 000000000..edeac5259
@@ -2671,6 +3421,300 @@ index 000000000..edeac5259
 +				}
 +			})
 +		}
++	}
++}
+diff --git a/pkg/scheduler/preemption/topology_retry_stability_bench_test.go b/pkg/scheduler/preemption/topology_retry_stability_bench_test.go
+new file mode 100644
+index 000000000..41eb4bc0e
+--- /dev/null
++++ b/pkg/scheduler/preemption/topology_retry_stability_bench_test.go
+@@ -0,0 +1,99 @@
++/*
++Copyright The Kubernetes Authors.
++
++Licensed under the Apache License, Version 2.0 (the "License");
++you may not use this file except in compliance with the License.
++You may obtain a copy of the License at
++
++    http://www.apache.org/licenses/LICENSE-2.0
++
++Unless required by applicable law or agreed to in writing, software
++distributed under the License is distributed on an "AS IS" BASIS,
++WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++See the License for the specific language governing permissions and
++limitations under the License.
++*/
++
++// Measures reclaim stability for many workloads and victims.
++package preemption
++
++import (
++	"context"
++	"fmt"
++	"testing"
++	"time"
++
++	"github.com/go-logr/logr"
++	corev1 "k8s.io/api/core/v1"
++	"k8s.io/apimachinery/pkg/types"
++	"k8s.io/apimachinery/pkg/util/sets"
++	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
++	schdcache "sigs.k8s.io/kueue/pkg/cache/scheduler"
++	"sigs.k8s.io/kueue/pkg/controller/core/indexer"
++	"sigs.k8s.io/kueue/pkg/resources"
++	utiltesting "sigs.k8s.io/kueue/pkg/util/testing"
++	utiltestingapi "sigs.k8s.io/kueue/pkg/util/testing/v1beta2"
++	"sigs.k8s.io/kueue/pkg/workload"
++)
++
++func BenchmarkStableReclaimLargeQueue(b *testing.B) {
++	ctx := context.Background()
++	log := logr.Discard()
++	now := time.Now()
++	var objects []kueue.Workload
++	add := func(name, cpu string, priority int32) {
++		admission := utiltestingapi.MakeAdmission("victim").PodSets(utiltestingapi.MakePodSetAssignment("main").Count(1).Assignment(corev1.ResourceCPU, "default", cpu).Obj()).Obj()
++		wl := utiltestingapi.MakeWorkload(name, "default").UID(types.UID(name)).Priority(priority).PodSets(*utiltestingapi.MakePodSet("main", 1).Request(corev1.ResourceCPU, cpu).Obj()).ReserveQuotaAt(admission, now).Obj()
++		objects = append(objects, *wl)
++	}
++	for i := range 2000 {
++		add(fmt.Sprintf("low-%04d", i), "1m", 1)
++	}
++	for i := range 30 {
++		add(fmt.Sprintf("victim-%02d", i), "1000", 2)
++	}
++	add("protected", "1000", 3)
++	cl := utiltesting.NewClientBuilder().WithLists(&kueue.WorkloadList{Items: objects}).WithIndex(&corev1.LimitRange{}, indexer.LimitRangeHasContainerOrPodType, indexer.IndexLimitRangeHasContainerOrPodType).Build()
++	cache := schdcache.New(cl)
++	cache.AddOrUpdateResourceFlavor(log, utiltestingapi.MakeResourceFlavor("default").Obj())
++	for _, cohort := range []*kueue.Cohort{
++		utiltestingapi.MakeCohort("inner").Parent("middle").Obj(),
++		utiltestingapi.MakeCohort("middle").Parent("shared").Obj(),
++	} {
++		if err := cache.AddOrUpdateCohort(cohort); err != nil {
++			b.Fatal(err)
++		}
++	}
++	for _, cq := range []*kueue.ClusterQueue{
++		utiltestingapi.MakeClusterQueue("victim").Cohort("inner").ResourceGroup(*utiltestingapi.MakeFlavorQuotas("default").Resource(corev1.ResourceCPU, "1003").Obj()).Preemption(kueue.ClusterQueuePreemption{WithinClusterQueue: kueue.PreemptionPolicyLowerPriority, ReclaimWithinCohort: kueue.PreemptionPolicyAny}).Obj(),
++		utiltestingapi.MakeClusterQueue("incoming").Cohort("shared").ResourceGroup(*utiltestingapi.MakeFlavorQuotas("default").Resource(corev1.ResourceCPU, "100000").Obj()).Obj(),
++	} {
++		if err := cache.AddClusterQueue(ctx, cq); err != nil {
++			b.Fatal(err)
++		}
++	}
++	snapshot, err := cache.Snapshot(ctx)
++	if err != nil {
++		b.Fatal(err)
++	}
++	cq := snapshot.ClusterQueue("victim")
++	victims := make([]reclaimVictim, 0, 30)
++	for i := range 30 {
++		info := cq.Workloads[workload.Reference(fmt.Sprintf("default/victim-%02d", i))]
++		if info == nil {
++			b.Fatal("missing victim", i)
++		}
++		victims = append(victims, reclaimVictim{wl: info, freed: workload.Usage{Quota: info.Usage().Quota}})
++	}
++	incoming := workload.NewInfo(log, utiltestingapi.MakeWorkload("incoming", "default").Priority(4).Obj())
++	pCtx := &preemptionCtx{preemptor: *incoming, snapshot: snapshot, preemptorCQ: snapshot.ClusterQueue("incoming"), frsNeedPreemption: sets.New(resources.FlavorResource{Flavor: "default", Resource: corev1.ResourceCPU})}
++	if !stableReclaim(log, pCtx, workload.Ordering{}, victims) {
++		b.Fatal("expected stable victims")
++	}
++	b.ResetTimer()
++	for b.Loop() {
++		if !stableReclaim(log, pCtx, workload.Ordering{}, victims) {
++			b.Fatal("expected stable victims")
++		}
++	}
++}
+diff --git a/pkg/scheduler/preemption/topology_retry_stability_priority_test.go b/pkg/scheduler/preemption/topology_retry_stability_priority_test.go
+new file mode 100644
+index 000000000..5484b683c
+--- /dev/null
++++ b/pkg/scheduler/preemption/topology_retry_stability_priority_test.go
+@@ -0,0 +1,183 @@
++/*
++Copyright The Kubernetes Authors.
++
++Licensed under the Apache License, Version 2.0 (the "License");
++you may not use this file except in compliance with the License.
++You may obtain a copy of the License at
++
++    http://www.apache.org/licenses/LICENSE-2.0
++
++Unless required by applicable law or agreed to in writing, software
++distributed under the License is distributed on an "AS IS" BASIS,
++WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++See the License for the specific language governing permissions and
++limitations under the License.
++*/
++
++// Checks that stability accounts for each victim's preemption policy.
++package preemption
++
++import (
++	"testing"
++	"time"
++
++	corev1 "k8s.io/api/core/v1"
++	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
++	"k8s.io/apimachinery/pkg/util/sets"
++
++	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
++	"sigs.k8s.io/kueue/pkg/resources"
++	utiltesting "sigs.k8s.io/kueue/pkg/util/testing"
++	"sigs.k8s.io/kueue/pkg/workload"
++)
++
++func TestStableReclaimVictimsHaveDifferentPriorities(t *testing.T) {
++	ctx, log := utiltesting.ContextWithLog(t)
++	snapshot, incoming, _ := newOvershootCluster(ctx, t, log, []overshootWorkload{
++		{name: "victim-low", cq: "victim", priority: 50, podCPU: 2, nodes: []string{"n00"}},
++		{name: "victim-high", cq: "victim", priority: 400, podCPU: 2, nodes: []string{"n01"}},
++		{name: "preemptable", cq: "victim", priority: 100, podCPU: 2, nodes: []string{"n02"}},
++		{name: "protected", cq: "victim", priority: 500, podCPU: 3, nodes: []string{"n03"}},
++	}, "reclaimer", []overshootQueue{{name: "victim", nominal: "6"}, {name: "reclaimer", nominal: "8"}}, 1)
++	cq := snapshot.ClusterQueue("victim")
++	low := cq.Workloads[workload.Reference("default/victim-low")]
++	high := cq.Workloads[workload.Reference("default/victim-high")]
++	if low == nil || high == nil {
++		t.Fatal("missing victims")
++	}
++	pCtx := &preemptionCtx{preemptor: incoming, snapshot: snapshot, preemptorCQ: snapshot.ClusterQueue("reclaimer"), frsNeedPreemption: sets.New(resources.FlavorResource{Flavor: "tas", Resource: corev1.ResourceCPU})}
++	victims := []reclaimVictim{
++		{wl: low, freed: workload.Usage{Quota: low.Usage().Quota}},
++		{wl: high, freed: workload.Usage{Quota: high.Usage().Quota}},
++	}
++	if stableReclaim(log, pCtx, workload.Ordering{}, victims) {
++		t.Error("the higher priority victim can preempt the remaining workload and reclaim its nominal quota")
++	}
++}
++
++func TestStableReclaimEqualPriorityVictimsUseQueueOrder(t *testing.T) {
++	ctx, log := utiltesting.ContextWithLog(t)
++	snapshot, incoming, _ := newOvershootCluster(ctx, t, log, []overshootWorkload{
++		{name: "victim-new", cq: "victim", priority: 100, podCPU: 2, nodes: []string{"n00"}},
++		{name: "victim-old", cq: "victim", priority: 100, podCPU: 2, nodes: []string{"n01"}},
++		{name: "candidate", cq: "victim", priority: 100, podCPU: 2, nodes: []string{"n02"}},
++		{name: "protected", cq: "victim", priority: 500, podCPU: 3, nodes: []string{"n03"}},
++	}, "reclaimer", []overshootQueue{{name: "victim", nominal: "6"}, {name: "reclaimer", nominal: "8"}}, 1)
++	cq := snapshot.ClusterQueue("victim")
++	cq.Preemption.WithinClusterQueue = kueue.PreemptionPolicyLowerOrNewerEqualPriority
++	newer := cq.Workloads[workload.Reference("default/victim-new")]
++	older := cq.Workloads[workload.Reference("default/victim-old")]
++	candidate := cq.Workloads[workload.Reference("default/candidate")]
++	if newer == nil || older == nil || candidate == nil {
++		t.Fatal("missing workloads")
++	}
++	newer.Obj.CreationTimestamp = metav1.NewTime(time.Unix(3, 0))
++	older.Obj.CreationTimestamp = metav1.NewTime(time.Unix(1, 0))
++	candidate.Obj.CreationTimestamp = metav1.NewTime(time.Unix(2, 0))
++	pCtx := &preemptionCtx{preemptor: incoming, snapshot: snapshot, preemptorCQ: snapshot.ClusterQueue("reclaimer"), frsNeedPreemption: sets.New(resources.FlavorResource{Flavor: "tas", Resource: corev1.ResourceCPU})}
++	victims := []reclaimVictim{
++		{wl: newer, freed: workload.Usage{Quota: newer.Usage().Quota}},
++		{wl: older, freed: workload.Usage{Quota: older.Usage().Quota}},
++	}
++	if stableReclaim(log, pCtx, workload.Ordering{}, victims) {
++		t.Error("the older victim can preempt the newer candidate and reclaim its nominal quota")
++	}
++}
++
++func TestStableReclaimProjectsVictimsFromSiblingQueuesTogether(t *testing.T) {
++	ctx, log := utiltesting.ContextWithLog(t)
++	snapshot, incoming, _ := newOvershootCluster(ctx, t, log, []overshootWorkload{
++		{name: "first-victim", cq: "first", priority: 350, podCPU: 4, nodes: []string{"n00"}},
++		{name: "second-victim", cq: "second", priority: 350, podCPU: 4, nodes: []string{"n01"}},
++		{name: "first-low", cq: "first", priority: 325, podCPU: 1, nodes: []string{"n02"}},
++		{name: "second-low", cq: "second", priority: 325, podCPU: 1, nodes: []string{"n03"}},
++	}, "reclaimer", []overshootQueue{
++		{name: "first", nominal: "1", cohort: "nested"},
++		{name: "second", nominal: "1", cohort: "nested"},
++		{name: "sibling", nominal: "6", cohort: "nested"},
++		{name: "reclaimer", nominal: "8"},
++	}, 1)
++	first := snapshot.ClusterQueue("first").Workloads[workload.Reference("default/first-victim")]
++	second := snapshot.ClusterQueue("second").Workloads[workload.Reference("default/second-victim")]
++	if first == nil || second == nil {
++		t.Fatal("missing victims")
++	}
++	pCtx := &preemptionCtx{preemptor: incoming, snapshot: snapshot, preemptorCQ: snapshot.ClusterQueue("reclaimer"), frsNeedPreemption: sets.New(resources.FlavorResource{Flavor: "tas", Resource: corev1.ResourceCPU})}
++	victims := []reclaimVictim{
++		{wl: first, freed: workload.Usage{Quota: first.Usage().Quota}},
++		{wl: second, freed: workload.Usage{Quota: second.Usage().Quota}},
++	}
++	if stableReclaim(log, pCtx, workload.Ordering{}, victims) {
++		t.Error("both removals leave their shared cohort able to reclaim a victim within its nominal quota")
++	}
++}
++
++func TestStableReclaimAcceptsBorrowingInAnotherResource(t *testing.T) {
++	ctx, log := utiltesting.ContextWithLog(t)
++	snapshot, incoming, _ := newOvershootCluster(ctx, t, log, []overshootWorkload{
++		{name: "victim", cq: "victim", priority: 200, podCPU: 4, nodes: []string{"n00"}},
++		{name: "protected", cq: "victim", priority: 300, podCPU: 3, nodes: []string{"n01"}},
++	}, "reclaimer", []overshootQueue{{name: "victim", nominal: "4"}, {name: "reclaimer", nominal: "8"}}, 1)
++	cq := snapshot.ClusterQueue("victim")
++	cq.Preemption.BorrowWithinCohort = nil
++	victim := cq.Workloads[workload.Reference("default/victim")]
++	if victim == nil {
++		t.Fatal("missing victim")
++	}
++	cpu := resources.FlavorResource{Flavor: "tas", Resource: corev1.ResourceCPU}
++	memory := resources.FlavorResource{Flavor: "tas", Resource: corev1.ResourceMemory}
++	cq.ResourceNode.SubtreeQuota[memory] = resources.NewAmount(4000)
++	cq.ResourceNode.Usage[memory] = resources.NewAmount(9000)
++	pCtx := &preemptionCtx{preemptor: incoming, snapshot: snapshot, preemptorCQ: snapshot.ClusterQueue("reclaimer"), frsNeedPreemption: sets.New(cpu, memory)}
++	if !stableReclaim(log, pCtx, workload.Ordering{}, []reclaimVictim{{wl: victim, freed: workload.Usage{Quota: victim.Usage().Quota}}}) {
++		t.Error("the victim remains over nominal in memory and cannot preempt while borrowing")
++	}
++}
++
++func TestStableReclaimVictimCanReclaimOneResourceWhileAnotherIsBorrowed(t *testing.T) {
++	ctx, log := utiltesting.ContextWithLog(t)
++	snapshot, incoming, _ := newOvershootCluster(ctx, t, log, []overshootWorkload{
++		{name: "victim", cq: "victim", priority: 200, podCPU: 4, nodes: []string{"n00"}},
++		{name: "lower-cpu", cq: "victim", priority: 100, podCPU: 3, nodes: []string{"n01"}},
++	}, "reclaimer", []overshootQueue{{name: "victim", nominal: "4"}, {name: "reclaimer", nominal: "8"}}, 1)
++	cq := snapshot.ClusterQueue("victim")
++	cq.Preemption.BorrowWithinCohort = nil
++	victim := cq.Workloads[workload.Reference("default/victim")]
++	cpu := resources.FlavorResource{Flavor: "tas", Resource: corev1.ResourceCPU}
++	memory := resources.FlavorResource{Flavor: "tas", Resource: corev1.ResourceMemory}
++	cq.ResourceNode.SubtreeQuota[memory] = resources.NewAmount(4000)
++	cq.ResourceNode.Usage[memory] = resources.NewAmount(9000)
++	pCtx := &preemptionCtx{preemptor: incoming, snapshot: snapshot, preemptorCQ: snapshot.ClusterQueue("reclaimer"), frsNeedPreemption: sets.New(cpu, memory)}
++	if stableReclaim(log, pCtx, workload.Ordering{}, []reclaimVictim{{wl: victim, freed: workload.Usage{Quota: victim.Usage().Quota}}}) {
++		t.Error("the victim can preempt the lower-priority CPU workload and reclaim its CPU without borrowing")
++	}
++}
++
++func TestSafeVictimStillCountsInOtherVictimReclaimProjection(t *testing.T) {
++	ctx, log := utiltesting.ContextWithLog(t)
++	snapshot, incoming, _ := newOvershootCluster(ctx, t, log, []overshootWorkload{
++		{name: "safe", cq: "victim", priority: 50, podCPU: 2, nodes: []string{"n00"}},
++		{name: "dangerous", cq: "victim", priority: 200, podCPU: 2, nodes: []string{"n01"}},
++		{name: "low", cq: "victim", priority: 1, podCPU: 1, nodes: []string{"n02"}},
++		{name: "protected", cq: "victim", priority: 300, podCPU: 3, nodes: []string{"n03"}},
++	}, "reclaimer", []overshootQueue{{name: "victim", nominal: "6"}, {name: "reclaimer", nominal: "8"}}, 1)
++	*incoming.Obj.Spec.Priority = 100
++	cq := snapshot.ClusterQueue("victim")
++	cq.Preemption.BorrowWithinCohort = nil
++	cq.Preemption.ReclaimWithinCohort = kueue.PreemptionPolicyLowerPriority
++	memory := resources.FlavorResource{Flavor: "tas", Resource: corev1.ResourceMemory}
++	cq.ResourceNode.SubtreeQuota[memory] = resources.NewAmount(4000)
++	cq.ResourceNode.Usage[memory] = resources.NewAmount(9000)
++	pCtx := &preemptionCtx{preemptor: incoming, snapshot: snapshot, preemptorCQ: snapshot.ClusterQueue("reclaimer"), frsNeedPreemption: sets.New(resources.FlavorResource{Flavor: "tas", Resource: corev1.ResourceCPU}, memory)}
++	var victims []reclaimVictim
++	for _, name := range []string{"safe", "dangerous"} {
++		wl := cq.Workloads[workload.Reference("default/"+name)]
++		if wl == nil {
++			t.Fatalf("missing victim %s", name)
++		}
++		victims = append(victims, reclaimVictim{wl: wl, freed: workload.Usage{Quota: wl.Usage().Quota}})
++	}
++	if stableReclaim(log, pCtx, workload.Ordering{}, victims) {
++		t.Error("the dangerous victim can reclaim after both victims leave")
 +	}
 +}
 diff --git a/pkg/scheduler/preemption/topology_retry_stability_test.go b/pkg/scheduler/preemption/topology_retry_stability_test.go

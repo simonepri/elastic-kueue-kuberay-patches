@@ -11,6 +11,8 @@ import hashlib
 import json
 import pathlib
 import re
+import subprocess
+import tempfile
 import urllib.request
 import zipfile
 
@@ -22,6 +24,34 @@ def sha256_hex(data):
 def record_hash(data):
     digest = hashlib.sha256(data).digest()
     return "sha256=" + base64.urlsafe_b64encode(digest).rstrip(b"=").decode()
+
+
+def required_symbol_versions(binary):
+    with tempfile.NamedTemporaryFile() as file:
+        file.write(binary)
+        file.flush()
+        output = subprocess.check_output(["readelf", "--version-info", file.name], text=True)
+    needs = output.split("Version needs section", 1)
+    if len(needs) != 2:
+        raise SystemExit("binary has no ELF version requirements")
+    versions = {}
+    for family, version in re.findall(r"Name: (GLIBC|GLIBCXX)_([0-9]+(?:\.[0-9]+)+)", needs[1]):
+        number = tuple(int(part) for part in version.split("."))
+        versions[family] = max(versions.get(family, ()), number)
+    if set(versions) != {"GLIBC", "GLIBCXX"}:
+        raise SystemExit("binary is missing GLIBC or GLIBCXX version requirements")
+    return versions
+
+
+def check_symbol_versions(name, patched, stock):
+    actual = required_symbol_versions(patched)
+    baseline = required_symbol_versions(stock)
+    for family in ("GLIBC", "GLIBCXX"):
+        patched_version = ".".join(map(str, actual[family]))
+        stock_version = ".".join(map(str, baseline[family]))
+        print(f"{name} {family}: patched {patched_version}, stock {stock_version}", flush=True)
+        if actual[family] > baseline[family]:
+            raise SystemExit(f"{name}: {family} requirement exceeds the stock wheel")
 
 
 def download_stock_wheel(upstream, python_tag, arch, directory):
@@ -76,6 +106,11 @@ def main():
     old_dist_info = f"ray-{args.upstream}.dist-info"
     new_dist_info = f"ray-{args.local_version}.dist-info"
     target = args.out / stock.name.replace(f"ray-{args.upstream}-", f"ray-{args.local_version}-", 1)
+
+    with zipfile.ZipFile(stock) as source:
+        for name, binary in replacements.items():
+            if name.startswith("ray/core/src/ray/"):
+                check_symbol_versions(name, binary, source.read(name))
 
     with zipfile.ZipFile(stock) as source, zipfile.ZipFile(target, "w", zipfile.ZIP_DEFLATED) as wheel:
         names = {info.filename for info in source.infolist()}

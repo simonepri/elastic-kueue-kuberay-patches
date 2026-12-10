@@ -1,0 +1,78 @@
+# Compile the patched Ray binaries on pull requests without publishing a release or image.
+name: Ray Wheel
+
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/ray-wheel.yaml'
+      - 'build/ray/**'
+      - 'mise.toml'
+      - 'patches/ray/**'
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build Ray Wheel (${{ matrix.arch }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 345
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-24.04
+          - arch: aarch64
+            runner: ubuntu-24.04-arm
+    env:
+      RAY_WHEEL_ARCH: ${{ matrix.arch }}
+      CACHE_DIR: .ray-wheel/cache-${{ matrix.arch }}
+    steps:
+      - uses: actions/checkout@v7
+      - name: Free Disk Space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache /usr/local/share/boost
+          docker image prune --all --force
+          df -h /
+      - name: Install Mise
+        uses: jdx/mise-action@v5
+        with:
+          install: false
+          cache: true
+      - name: Read Ray Upstream Version
+        id: ray
+        run: echo "upstream=$(mise env --json | jq -r .RAY_UPSTREAM)" >> "$GITHUB_OUTPUT"
+      - name: Restore Bazel Cache
+        uses: actions/cache/restore@v6
+        with:
+          path: |
+            ${{ env.CACHE_DIR }}/disk
+            ${{ env.CACHE_DIR }}/repos
+          key: ray-wheel-${{ matrix.arch }}-${{ steps.ray.outputs.upstream }}-${{ hashFiles('patches/ray/*.patch') }}
+          restore-keys: |
+            ray-wheel-${{ matrix.arch }}-${{ steps.ray.outputs.upstream }}-
+      - name: Restore Bootstrapped Bazel
+        id: bootstrap-cache
+        uses: actions/cache/restore@v6
+        with:
+          path: ${{ env.CACHE_DIR }}/bootstrap
+          key: ray-bootstrap-v2-${{ matrix.arch }}-${{ steps.ray.outputs.upstream }}-${{ hashFiles('build/ray/bootstrap-bazel.sh') }}
+      - name: Build Wheel
+        run: mise run build:ray-wheel
+      - name: Check Bootstrapped Bazel
+        id: bootstrap-ready
+        if: ${{ always() }}
+        run: |
+          if [ -d "$CACHE_DIR/bootstrap" ]; then
+            bazel="$(find "$CACHE_DIR/bootstrap" -mindepth 2 -maxdepth 2 -name bazel -type f -print -quit)"
+            if [ -n "$bazel" ] && [ -x "$bazel" ] && [ -x "$(dirname "$bazel")/jdk21/bin/java" ]; then
+              echo 'ready=true' >> "$GITHUB_OUTPUT"
+            fi
+          fi
+      - name: Save Bootstrapped Bazel
+        if: ${{ always() && steps.bootstrap-ready.outputs.ready == 'true' && steps.bootstrap-cache.outputs.cache-hit != 'true' }}
+        uses: actions/cache/save@v6
+        with:
+          path: ${{ env.CACHE_DIR }}/bootstrap
+          key: ray-bootstrap-v2-${{ matrix.arch }}-${{ steps.ray.outputs.upstream }}-${{ hashFiles('build/ray/bootstrap-bazel.sh') }}

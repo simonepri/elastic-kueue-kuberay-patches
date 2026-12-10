@@ -15,19 +15,11 @@ RAY_ray_syncer_reconnect_max_delay_ms (60000 ms). The attempt count resets direc
 in the message processor upon receiving a message.
 
 Upstream status: not yet reported to ray-project/ray.
----
- src/ray/common/ray_config_def.h             |  9 ++++++++
- src/ray/ray_syncer/BUILD.bazel              |  2 ++
- src/ray/ray_syncer/ray_syncer.cc            | 21 ++++++++++++++----
- src/ray/ray_syncer/ray_syncer.h             |  9 ++++++++
- src/ray/ray_syncer/tests/ray_syncer_test.cc | 34 +++++++++++++++++++++++++++++
- 5 files changed, 71 insertions(+), 4 deletions(-)
-
 diff --git a/src/ray/common/ray_config_def.h b/src/ray/common/ray_config_def.h
-index ed640d1..c66fcd5 100644
+index 40d49bb..f6cbbc8 100644
 --- a/src/ray/common/ray_config_def.h
 +++ b/src/ray/common/ray_config_def.h
-@@ -596,6 +596,15 @@ RAY_CONFIG(int32_t, grpc_client_check_connection_status_interval_milliseconds, 1
+@@ -633,6 +633,15 @@ RAY_CONFIG(int32_t, grpc_client_check_connection_status_interval_milliseconds, 1
  /// Refer to https://tinyurl.com/n6kvsp87 for more details
  RAY_CONFIG(int64_t, ray_syncer_message_refresh_interval_ms, 3000)
  
@@ -44,10 +36,10 @@ index ed640d1..c66fcd5 100644
  /// Normally each time-series << 1Kb. Batch size of 10_000 means expected payload
  /// will be under 10Mb.
 diff --git a/src/ray/ray_syncer/BUILD.bazel b/src/ray/ray_syncer/BUILD.bazel
-index 0b6f733..336b1ef 100644
+index 433325d..2afaffc 100644
 --- a/src/ray/ray_syncer/BUILD.bazel
 +++ b/src/ray/ray_syncer/BUILD.bazel
-@@ -27,7 +27,9 @@ ray_cc_library(
+@@ -32,8 +32,10 @@ ray_cc_library(
          "//src/ray/rpc/authentication:authentication_token",
          "//src/ray/rpc/authentication:authentication_token_loader",
          "//src/ray/rpc/authentication:authentication_token_validator",
@@ -55,13 +47,14 @@ index 0b6f733..336b1ef 100644
          "@com_github_grpc_grpc//:grpc++",
          "@com_google_absl//absl/container:flat_hash_map",
 +        "@com_google_absl//absl/random",
+         "@com_google_absl//absl/strings:str_format",
+         "@com_google_absl//absl/synchronization",
      ],
- )
 diff --git a/src/ray/ray_syncer/ray_syncer.cc b/src/ray/ray_syncer/ray_syncer.cc
-index bf9b1aa..3363335 100644
+index 5159df7..bc61b9d 100644
 --- a/src/ray/ray_syncer/ray_syncer.cc
 +++ b/src/ray/ray_syncer/ray_syncer.cc
-@@ -25,6 +25,7 @@
+@@ -26,6 +26,7 @@
  #include "ray/ray_syncer/node_state.h"
  #include "ray/ray_syncer/ray_syncer_client.h"
  #include "ray/ray_syncer/ray_syncer_server.h"
@@ -69,19 +62,19 @@ index bf9b1aa..3363335 100644
  
  namespace ray::syncer {
  
-@@ -89,7 +90,10 @@ void RaySyncer::Connect(const std::string &node_id,
+@@ -95,7 +96,10 @@ void RaySyncer::Connect(const std::string &node_id,
              /* local_node_id */ GetLocalNodeID(),
              /* io_context */ io_context_,
              /* message_processor */
--            [this](auto msg) { BroadcastMessage(std::move(msg)); },
-+            [this, node_id](auto msg) {
+-            [this](auto messages) { BroadcastMessages(std::move(messages)); },
++            [this, node_id](auto messages) {
 +              reconnect_attempts_.erase(node_id);
-+              BroadcastMessage(std::move(msg));
++              BroadcastMessages(std::move(messages));
 +            },
              /* cleanup_cb */
              [this, channel](RaySyncerBidiReactor *bidi_reactor, bool restart) {
                const std::string &remote_node_id = bidi_reactor->GetRemoteNodeID();
-@@ -102,15 +106,24 @@ void RaySyncer::Connect(const std::string &node_id,
+@@ -108,15 +112,24 @@ void RaySyncer::Connect(const std::string &node_id,
                  sync_reactors_.erase(iter);
                }
                if (restart) {
@@ -110,7 +103,7 @@ index bf9b1aa..3363335 100644
                }
              },
 diff --git a/src/ray/ray_syncer/ray_syncer.h b/src/ray/ray_syncer/ray_syncer.h
-index 06da1f3..5a425ea 100644
+index 5f076b8..efb7aa9 100644
 --- a/src/ray/ray_syncer/ray_syncer.h
 +++ b/src/ray/ray_syncer/ray_syncer.h
 @@ -24,6 +24,7 @@
@@ -121,21 +114,17 @@ index 06da1f3..5a425ea 100644
  #include "boost/functional/hash.hpp"
  #include "ray/asio/instrumented_io_context.h"
  #include "ray/asio/periodical_runner_interface.h"
-@@ -211,6 +212,13 @@ class RaySyncer {
-   /// Tells whether a node is known to be dead; empty if the syncer has no such source.
+@@ -216,6 +217,9 @@ class RaySyncer {
+ 
    std::function<bool(const std::string &)> is_node_dead_;
  
-+  /// Consecutive failed connection attempts per remote node, driving the reconnect
-+  /// backoff. An entry is removed once the connection to the node works again.
 +  absl::flat_hash_map<std::string, uint32_t> reconnect_attempts_;
-+
-+  /// Bit generator for randomized backoff jitter.
 +  absl::BitGen bitgen_;
 +
    friend class RaySyncerService;
    /// Test purpose
    friend struct SyncerServerTest;
-@@ -220,6 +228,7 @@ class RaySyncer {
+@@ -225,6 +229,7 @@ class RaySyncer {
    FRIEND_TEST(SyncerTest, Test1ToN);
    FRIEND_TEST(SyncerTest, TestMToN);
    FRIEND_TEST(SyncerTest, Reconnect);
@@ -143,19 +132,31 @@ index 06da1f3..5a425ea 100644
    FRIEND_TEST(SyncerTest, MessagesAboutDeadNodesAreNeitherStoredNorForwarded);
    FRIEND_TEST(SyncerTest, RemovedNodeIsNotSentToNewPeers);
  };
+diff --git a/src/ray/util/BUILD.bazel b/src/ray/util/BUILD.bazel
+index 21871d3..9b5402f 100644
+--- a/src/ray/util/BUILD.bazel
++++ b/src/ray/util/BUILD.bazel
+@@ -73,6 +73,7 @@ ray_cc_library(
+         "//src/ray/core_worker:__pkg__",
+         "//src/ray/gcs:__pkg__",
+         "//src/ray/gcs/store_client:__pkg__",
++        "//src/ray/ray_syncer:__pkg__",
+         "//src/ray/rpc:__pkg__",
+     ],
+     deps = [
 diff --git a/src/ray/ray_syncer/tests/ray_syncer_test.cc b/src/ray/ray_syncer/tests/ray_syncer_test.cc
-index 88289fc..34d3994 100644
+index 8f6d7bb..6f5156f 100644
 --- a/src/ray/ray_syncer/tests/ray_syncer_test.cc
 +++ b/src/ray/ray_syncer/tests/ray_syncer_test.cc
-@@ -34,6 +34,7 @@
+@@ -38,6 +38,7 @@
  #include <vector>
  
  #include "ray/asio/periodical_runner.h"
 +#include "ray/common/ray_config.h"
  #include "ray/common/test_utils.h"
+ #include "ray/ray_syncer/fake_ray_syncer.h"
  #include "ray/ray_syncer/node_state.h"
- #include "ray/ray_syncer/ray_syncer.h"
-@@ -699,6 +700,39 @@ TEST_F(SyncerTest, Reconnect) {
+@@ -943,6 +944,39 @@ TEST_F(SyncerTest, Reconnect) {
        5));
  }
  
@@ -179,7 +180,7 @@ index 88289fc..34d3994 100644
 +      10));
 +
 +  // Once the server is up, the next attempt connects and receives a message.
-+  auto &s2 = MakeServer("19981", s2_node_id, /*on_rpc_completion=*/{});
++  auto &s2 = MakeServer("19981", s2_node_id, /*on_messages_received=*/{});
 +  ASSERT_TRUE(s1.WaitUntil(
 +      [&s1, &s2_node_id]() {
 +        return s1.syncer->sync_reactors_.size() == 1 &&

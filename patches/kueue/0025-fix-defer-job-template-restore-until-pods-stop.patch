@@ -1,0 +1,905 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Simone Primarosa <simone.primarosa@gmail.com>
+Date: Thu, 10 Dec 2026 12:00:00 +0000
+Subject: [PATCH] fix: defer job template restore until pods stop
+
+Kubernetes 1.36 rejects changes to a suspended Job's scheduling directives while active Pods remain. Immediate PodSet restoration during eviction therefore fails and retries, and a premature restart can retain the previous admission's placement.
+
+Port https://github.com/kubernetes-sigs/kueue/pull/18005 at 070417efd4237d524ea37e158986fff076e998c9 behind the default-off DeferJobTemplateRestore Alpha gate. Preserve the Workload until restoration completes, wait for active Pods and the suspended condition when the Job controller owns the Job, and finish restoration before restarting it. Kubernetes 1.36.2 and later also allow a cleared startTime without the condition; on 1.36.0 and 1.36.1 the MultiKueue adapter supplies the condition when its workaround is enabled. This patch can be dropped when the upstream fix is released and the gate is no longer needed.
+---
+diff --git a/pkg/controller/jobframework/pending_stop.go b/pkg/controller/jobframework/pending_stop.go
+new file mode 100644
+index 0000000..22521be
+--- /dev/null
++++ b/pkg/controller/jobframework/pending_stop.go
+@@ -0,0 +1,69 @@
++/*
++Copyright The Kubernetes Authors.
++
++Licensed under the Apache License, Version 2.0 (the "License");
++you may not use this file except in compliance with the License.
++You may obtain a copy of the License at
++
++    http://www.apache.org/licenses/LICENSE-2.0
++
++Unless required by applicable law or agreed to in writing, software
++distributed under the License is distributed on an "AS IS" BASIS,
++WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++See the License for the specific language governing permissions and
++limitations under the License.
++*/
++
++package jobframework
++
++import (
++	"context"
++	"errors"
++	"fmt"
++	"time"
++
++	ctrl "sigs.k8s.io/controller-runtime"
++	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
++)
++
++var errReconcileAfterPendingStop = errors.New("reconcile after pending stop")
++
++const pendingStopRequeue = 30 * time.Second
++
++// JobWithPendingStop is an optional interface for jobs whose Stop can return
++// before it has restored the PodSetsInfo, for example while the job's Pods are
++// still terminating.
++//
++// IsStopPending only reports whether such a stop is still in progress; it does
++// not stop the job. While it reports true, the reconciler keeps the finalizer
++// of a Workload that is being deleted, so a later Stop can still restore the
++// PodSetsInfo from it. An implementation must make sure the job is reconciled
++// again once the stop can complete, for example through a status update the
++// reconciler watches.
++type JobWithPendingStop interface {
++	IsStopPending() bool
++}
++
++func isStopPending(job GenericJob) bool {
++	pending, ok := job.(JobWithPendingStop)
++	return ok && pending.IsStopPending()
++}
++
++// reconcilePendingStop completes a stop that is waiting for the job's active
++// Pods. While it is pending the job does not count as suspended, so a Workload
++// admitted in the meantime would otherwise be taken for a running job and the
++// job would stay suspended.
++func (r *JobReconciler) reconcilePendingStop(ctx context.Context, job GenericJob, wl *kueue.Workload) (done bool, result ctrl.Result, err error) {
++	jps, ok := job.(JobWithPendingStop)
++	if !ok || !jps.IsStopPending() {
++		return false, ctrl.Result{}, nil
++	}
++	if err := r.stopJob(ctx, job, wl, StopReasonNotAdmitted, "Completing a pending stop"); err != nil {
++		return true, ctrl.Result{}, fmt.Errorf("completing a pending stop: %w", err)
++	}
++	if jps.IsStopPending() {
++		ctrl.LoggerFrom(ctx).V(3).Info("Job's stop is waiting for its active Pods to terminate")
++		return true, ctrl.Result{RequeueAfter: pendingStopRequeue}, nil
++	}
++	return false, ctrl.Result{}, nil
++}
+diff --git a/pkg/controller/jobframework/reconciler.go b/pkg/controller/jobframework/reconciler.go
+index 735d31a..1d8c607 100644
+--- a/pkg/controller/jobframework/reconciler.go
++++ b/pkg/controller/jobframework/reconciler.go
+@@ -455,6 +455,9 @@ func (r *JobReconciler) ReconcileGenericJob(ctx context.Context, req ctrl.Reques
+ 
+ 	// Attempt to retrieve an existing workload (if any) for this job.
+ 	wl, err := r.ensureOneWorkload(ctx, job, object)
++	if errors.Is(err, errReconcileAfterPendingStop) {
++		return ctrl.Result{RequeueAfter: pendingStopRequeue}, nil
++	}
+ 	if err != nil {
+ 		return ctrl.Result{}, err
+ 	}
+@@ -520,6 +523,10 @@ func (r *JobReconciler) ReconcileGenericJob(ctx context.Context, req ctrl.Reques
+ 		return result, err
+ 	}
+ 
++	if done, result, err := r.reconcilePendingStop(ctx, job, wl); done {
++		return result, err
++	}
++
+ 	if job.IsSuspended() {
+ 		return r.reconcileSuspendedJob(ctx, job, wl)
+ 	}
+@@ -708,6 +715,14 @@ func (r *JobReconciler) reconcileDeletedWorkload(ctx context.Context, job Generi
+ 		if err := r.stopJob(ctx, job, wl, StopReasonWorkloadDeleted, "Workload is deleted"); err != nil {
+ 			return true, ctrl.Result{}, fmt.Errorf("suspending job with deleted Workload: %w", err)
+ 		}
++		_, _, finished := job.Finished(ctx)
++		if jps, ok := job.(JobWithPendingStop); ok && jps.IsStopPending() && !finished {
++			// The job's stop has not restored the PodSetsInfo yet, and it is
++			// read from this Workload. JobWithPendingStop requires the job to
++			// be reconciled again once the stop can complete.
++			ctrl.LoggerFrom(ctx).V(3).Info("Keeping the deleted workload's finalizer until the job's stop completes")
++			return true, ctrl.Result{RequeueAfter: pendingStopRequeue}, nil
++		}
+ 		return true, ctrl.Result{}, workload.RemoveFinalizer(ctx, r.client, wl)
+ 	}
+ 	return false, ctrl.Result{}, nil
+@@ -1473,9 +1488,13 @@ func (r *JobReconciler) ensureOneWorkload(ctx context.Context, job GenericJob, o
+ 			} else {
+ 				msg = "No matching Workload; restoring pod templates according to existent Workload"
+ 			}
++			pendingStop := isStopPending(job)
+ 			if err := r.stopJob(ctx, job, w, StopReasonNoMatchingWorkload, msg); err != nil {
+ 				return nil, fmt.Errorf("stopping job with no matching workload: %w", err)
+ 			}
++			if pendingStop || (w != nil && isStopPending(job)) {
++				return nil, errReconcileAfterPendingStop
++			}
+ 		}
+ 	}
+ 
+@@ -2005,7 +2024,7 @@ func EquivalentToWorkload(ctx context.Context, c client.Client, job GenericJob,
+ 	jobPodSets := clearUnusableMinCounts(getPodSets, wl)
+ 
+ 	opts := make([]equality.ComparePodSetsOption, 0, 4)
+-	if workload.IsAdmitted(wl) {
++	if workload.IsAdmitted(wl) || isStopPending(job) {
+ 		opts = append(opts, equality.WithIgnoreTolerations())
+ 	}
+ 	// A running Job may have been admitted before RuntimeClassName became part
+diff --git a/pkg/controller/jobs/job/job_controller.go b/pkg/controller/jobs/job/job_controller.go
+index fde1cf3..fea2883 100644
+--- a/pkg/controller/jobs/job/job_controller.go
++++ b/pkg/controller/jobs/job/job_controller.go
+@@ -152,6 +152,7 @@ var _ jobframework.GenericJob = (*Job)(nil)
+ var _ jobframework.JobWithReclaimablePods = (*Job)(nil)
+ var _ jobframework.JobWithCustomStop = (*Job)(nil)
+ var _ jobframework.JobWithManagedBy = (*Job)(nil)
++var _ jobframework.JobWithPendingStop = (*Job)(nil)
+ 
+ func (j *Job) Object() client.Object {
+ 	return (*batchv1.Job)(j)
+@@ -169,27 +170,58 @@ func (j *Job) IsActive() bool {
+ 	return j.Status.Active != 0
+ }
+ 
++// IsStopPending reports whether a Stop is waiting for the Job's active Pods to
++// terminate before it restores the PodSetsInfo. The job controller's status
++// update when status.active reaches 0 triggers the reconcile that completes it.
++func (j *Job) IsStopPending() bool {
++	return features.Enabled(features.DeferJobTemplateRestore) && j.Annotations[StoppingAnnotation] == "true"
++}
++
+ func (j *Job) Suspend() {
+ 	j.Spec.Suspend = new(true)
+ }
+ 
++// Stop suspends the Job, resets its start time and restores the PodSetsInfo
++// recorded at admission.
++//
++// When DeferJobTemplateRestore is enabled, the restore waits for inactive Pods
++// and the suspended condition before changing the Job template.
+ func (j *Job) Stop(ctx context.Context, c client.Client, podSetsInfo []podset.PodSetInfo, _ jobframework.StopReason, _ string) (bool, error) {
+ 	object := j.Object()
++	// IsSuspended is false for a Job an earlier, unfinished Stop already
++	// suspended (its stopping annotation is still set), so read Spec.Suspend
++	// directly: that Job was stopped then, not now.
++	deferRestore := features.Enabled(features.DeferJobTemplateRestore)
++	if deferRestore && j.IsStopPending() && len(podSetsInfo) == 0 {
++		return false, nil
++	}
++	waitForCondition := false
++	if deferRestore {
++		restored := (*Job)((*batchv1.Job)(j).DeepCopy())
++		// Kubernetes 1.36.2+ accepts a cleared startTime without this condition.
++		// For MultiKueue on 1.36.0-1.36.1, its adapter supplies the condition.
++		waitForCondition = ptr.Deref(j.Spec.ManagedBy, batchv1.JobControllerName) == batchv1.JobControllerName && restored.RestorePodSetsInfo(ctx, podSetsInfo) && !isJobStatusConditionTrue(j.Status.Conditions, batchv1.JobSuspended)
++	}
++	wasSuspended := ptr.Deref(j.Spec.Suspend, false)
+ 	stoppedNow := false
++	shouldSuspend := !j.IsSuspended()
++	if deferRestore {
++		shouldSuspend = !wasSuspended || (!j.IsStopPending() && (j.IsActive() || waitForCondition))
++	}
+ 
+-	if !j.IsSuspended() {
++	// One patch suspends the Job and marks the stop as pending. The annotation
++	// makes sure all updates finished successfully, and it keeps the restore
++	// pending while the Job still has active Pods. A Job that is suspended and
++	// already marked needs no further suspension patch.
++	if shouldSuspend {
+ 		if err := clientutil.Patch(ctx, c, object, func() (bool, error) {
+ 			j.Suspend()
+-			if j.Annotations == nil {
+-				j.Annotations = map[string]string{}
+-			}
+-			// We are using annotation to be sure that all updates finished successfully.
+-			j.Annotations[StoppingAnnotation] = "true"
++			metav1.SetMetaDataAnnotation(&j.ObjectMeta, StoppingAnnotation, "true")
+ 			return true, nil
+ 		}); err != nil {
+ 			return false, fmt.Errorf("suspend: %w", err)
+ 		}
+-		stoppedNow = true
++		stoppedNow = !deferRestore || !wasSuspended
+ 	}
+ 
+ 	// Reset start time if necessary, so we can update the scheduling directives.
+@@ -202,6 +234,10 @@ func (j *Job) Stop(ctx context.Context, c client.Client, podSetsInfo []podset.Po
+ 		}
+ 	}
+ 
++	if deferRestore && (j.IsActive() || waitForCondition) {
++		return stoppedNow, nil
++	}
++
+ 	if err := clientutil.Patch(ctx, c, object, func() (bool, error) {
+ 		j.RestorePodSetsInfo(ctx, podSetsInfo)
+ 		delete(j.Annotations, StoppingAnnotation)
+diff --git a/pkg/features/kube_features.go b/pkg/features/kube_features.go
+index f5903e9..eec6105 100644
+--- a/pkg/features/kube_features.go
++++ b/pkg/features/kube_features.go
+@@ -1059,6 +1059,9 @@ const (
+ 	PartialPreemption featuregate.Feature = "PartialPreemption"
+ 	PartialWorkerPreemption featuregate.Feature = "PartialWorkerPreemption"
+ 
++	// DeferJobTemplateRestore waits for stopped Jobs before restoring their templates.
++	DeferJobTemplateRestore featuregate.Feature = "DeferJobTemplateRestore"
++
+ 	// owner: @jigisha620
+ 	// kep: https://github.com/kubernetes-sigs/kueue/tree/main/keps/5133-capacity-buffer-support
+ 	//
+@@ -1192,6 +1195,10 @@ var defaultFeatureGateDependencies = map[featuregate.Feature][]featuregate.Featu
+ // Entries are separated from each other with blank lines to avoid sweeping gofmt changes
+ // when adding or removing one entry.
+ var defaultVersionedFeatureGates = map[featuregate.Feature]featuregate.VersionedSpecs{
++	DeferJobTemplateRestore: {
++		{Version: version.MustParse("0.21"), Default: false, PreRelease: featuregate.Alpha},
++	},
++
+ 	PartialAdmission: {
+ 		{Version: version.MustParse("0.4"), Default: false, PreRelease: featuregate.Alpha},
+ 		{Version: version.MustParse("0.5"), Default: true, PreRelease: featuregate.Beta},
+diff --git a/pkg/controller/jobs/job/deferred_restore_test.go b/pkg/controller/jobs/job/deferred_restore_test.go
+new file mode 100644
+index 0000000..4dbeca8
+--- /dev/null
++++ b/pkg/controller/jobs/job/deferred_restore_test.go
+@@ -0,0 +1,120 @@
++/*
++Copyright The Kubernetes Authors.
++
++Licensed under the Apache License, Version 2.0 (the "License");
++you may not use this file except in compliance with the License.
++You may obtain a copy of the License at
++
++    http://www.apache.org/licenses/LICENSE-2.0
++
++Unless required by applicable law or agreed to in writing, software
++distributed under the License is distributed on an "AS IS" BASIS,
++WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++See the License for the specific language governing permissions and
++limitations under the License.
++*/
++
++package job
++
++import (
++	"context"
++	"testing"
++
++	batchv1 "k8s.io/api/batch/v1"
++	corev1 "k8s.io/api/core/v1"
++	apiequality "k8s.io/apimachinery/pkg/api/equality"
++	apierrors "k8s.io/apimachinery/pkg/api/errors"
++	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
++	"k8s.io/apimachinery/pkg/util/validation/field"
++	"sigs.k8s.io/controller-runtime/pkg/client"
++	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
++
++	"sigs.k8s.io/kueue/pkg/controller/jobframework"
++	"sigs.k8s.io/kueue/pkg/features"
++	"sigs.k8s.io/kueue/pkg/podset"
++	utiltesting "sigs.k8s.io/kueue/pkg/util/testing"
++	testingjob "sigs.k8s.io/kueue/pkg/util/testingjobs/job"
++)
++
++func TestStopDefersImmutableTemplateRestoreOnlyWhenEnabled(t *testing.T) {
++	for _, enabled := range []bool{false, true} {
++		t.Run(map[bool]string{false: "disabled", true: "enabled"}[enabled], func(t *testing.T) {
++			features.SetFeatureGateDuringTest(t, features.DeferJobTemplateRestore, enabled)
++			ctx := context.Background()
++			job := testingjob.MakeJob("restore", "ns").Suspend(false).Active(1).NodeSelector("example.com/flavor", "old").Obj()
++			c := utiltesting.NewClientBuilder().WithObjects(job).WithStatusSubresource(&batchv1.Job{}).WithInterceptorFuncs(interceptor.Funcs{
++				Patch: func(ctx context.Context, c client.WithWatch, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
++					if desired, ok := obj.(*batchv1.Job); ok {
++						old := &batchv1.Job{}
++						if err := c.Get(ctx, client.ObjectKeyFromObject(obj), old); err != nil {
++							return err
++						}
++						if old.Status.Active > 0 && !apiequality.Semantic.DeepEqual(old.Spec.Template, desired.Spec.Template) {
++							return apierrors.NewInvalid(batchv1.SchemeGroupVersion.WithKind("Job").GroupKind(), obj.GetName(), field.ErrorList{field.Invalid(field.NewPath("spec", "template"), nil, "immutable")})
++						}
++					}
++					return c.Patch(ctx, obj, patch, opts...)
++				},
++			}).Build()
++			original := podset.PodSetInfo{Labels: job.Spec.Template.Labels, Annotations: job.Spec.Template.Annotations}
++			stopped, err := (*Job)(job).Stop(ctx, c, []podset.PodSetInfo{original}, jobframework.StopReasonWorkloadEvicted, "")
++			if !enabled {
++				if !apierrors.IsInvalid(err) {
++					t.Fatalf("gate disabled: expected immutable template rejection, got %v", err)
++				}
++				return
++			}
++			if err != nil || !stopped {
++				t.Fatalf("stop while active: stopped=%t err=%v", stopped, err)
++			}
++			if err := c.Get(ctx, client.ObjectKeyFromObject(job), job); err != nil {
++				t.Fatal(err)
++			}
++			if job.Annotations[StoppingAnnotation] != "true" || job.Spec.Template.Spec.NodeSelector["example.com/flavor"] != "old" {
++				t.Fatalf("restore was not deferred: %+v", job)
++			}
++			job.Status.Active = 0
++			if err := c.Status().Update(ctx, job); err != nil {
++				t.Fatal(err)
++			}
++			stopped, err = (*Job)(job).Stop(ctx, c, []podset.PodSetInfo{original}, jobframework.StopReasonWorkloadEvicted, "")
++			if err != nil || stopped || job.Annotations[StoppingAnnotation] != "true" {
++				t.Fatalf("stop before suspended condition: stopped=%t err=%v", stopped, err)
++			}
++			job.Status.Conditions = []batchv1.JobCondition{{Type: batchv1.JobSuspended, Status: corev1.ConditionTrue}}
++			if err := c.Status().Update(ctx, job); err != nil {
++				t.Fatal(err)
++			}
++			stopped, err = (*Job)(job).Stop(ctx, c, []podset.PodSetInfo{original}, jobframework.StopReasonWorkloadEvicted, "")
++			if err != nil || stopped {
++				t.Fatalf("finish stop: stopped=%t err=%v", stopped, err)
++			}
++			if err := c.Get(ctx, client.ObjectKeyFromObject(job), job); err != nil {
++				t.Fatal(err)
++			}
++			if _, ok := job.Annotations[StoppingAnnotation]; ok || len(job.Spec.Template.Spec.NodeSelector) != 0 {
++				t.Fatalf("restore not completed: %+v", job)
++			}
++		})
++	}
++}
++
++func TestExternallyManagedJobRestoresWithoutSuspendedCondition(t *testing.T) {
++	features.SetFeatureGateDuringTest(t, features.DeferJobTemplateRestore, true)
++	ctx := context.Background()
++	job := testingjob.MakeJob("restore-managed", "ns").Suspend(true).ManagedBy("example.com/controller").SetAnnotation(StoppingAnnotation, "true").NodeSelector("example.com/old", "old").Obj()
++	started := metav1.Now()
++	job.Status.StartTime = &started
++	c := utiltesting.NewClientBuilder().WithObjects(job).WithStatusSubresource(&batchv1.Job{}).Build()
++	original := podset.PodSetInfo{Labels: job.Spec.Template.Labels, Annotations: job.Spec.Template.Annotations}
++	stopped, err := (*Job)(job).Stop(ctx, c, []podset.PodSetInfo{original}, jobframework.StopReasonWorkloadEvicted, "")
++	if err != nil || stopped {
++		t.Fatalf("restore externally managed job: stopped=%t err=%v", stopped, err)
++	}
++	if err := c.Get(ctx, client.ObjectKeyFromObject(job), job); err != nil {
++		t.Fatal(err)
++	}
++	if _, pending := job.Annotations[StoppingAnnotation]; pending || len(job.Spec.Template.Spec.NodeSelector) != 0 || job.Status.StartTime != nil {
++		t.Fatalf("job did not restore without a suspended condition: %+v", job)
++	}
++}
+diff --git a/pkg/controller/jobs/job/job_controller_test.go b/pkg/controller/jobs/job/job_controller_test.go
+index a7d5dc2..de3df7f 100644
+--- a/pkg/controller/jobs/job/job_controller_test.go
++++ b/pkg/controller/jobs/job/job_controller_test.go
+@@ -4315,6 +4315,380 @@ func TestReconciler(t *testing.T) {
+ 					Obj(),
+ 			},
+ 		},
++		"when workload is evicted, suspend and reset startTime, defer restoring node affinity while pods are active": {
++			job: baseJobWrapper.Clone().
++				Suspend(false).
++				StartTime(now).
++				NodeSelector("provisioning", "spot").
++				Active(10).
++				Obj(),
++			workloads: []kueue.Workload{
++				*baseWorkloadWrapper.Clone().
++					AdmittedAt(true, now).
++					Condition(metav1.Condition{
++						Type:   kueue.WorkloadEvicted,
++						Status: metav1.ConditionTrue,
++					}).
++					Obj(),
++			},
++			wantJob: *baseJobWrapper.Clone().
++				Suspend(true).
++				SetAnnotation(StoppingAnnotation, "true").
++				NodeSelector("provisioning", "spot").
++				Active(10).
++				Obj(),
++			wantWorkloads: []kueue.Workload{
++				*baseWorkloadWrapper.Clone().
++					AdmittedAt(true, now).
++					Condition(metav1.Condition{
++						Type:   kueue.WorkloadEvicted,
++						Status: metav1.ConditionTrue,
++					}).
++					Obj(),
++			},
++			wantEvents: []utiltesting.EventRecord{
++				{
++					Key:       types.NamespacedName{Name: "job", Namespace: "ns"},
++					EventType: "Normal",
++					Reason:    "Stopped",
++				},
++			},
++		},
++		"when workload is evicted but suspended, reset startTime, defer restoring node affinity while pods are active": {
++			job: baseJobWrapper.Clone().
++				Suspend(true).
++				StartTime(now).
++				NodeSelector("provisioning", "spot").
++				Active(10).
++				Obj(),
++			workloads: []kueue.Workload{
++				*baseWorkloadWrapper.Clone().
++					AdmittedAt(true, now).
++					Condition(metav1.Condition{
++						Type:   kueue.WorkloadEvicted,
++						Status: metav1.ConditionTrue,
++					}).
++					Obj(),
++			},
++			wantJob: *baseJobWrapper.Clone().
++				Suspend(true).
++				SetAnnotation(StoppingAnnotation, "true").
++				NodeSelector("provisioning", "spot").
++				Active(10).
++				Obj(),
++			wantWorkloads: []kueue.Workload{
++				*baseWorkloadWrapper.Clone().
++					AdmittedAt(true, now).
++					Condition(metav1.Condition{
++						Type:   kueue.WorkloadEvicted,
++						Status: metav1.ConditionTrue,
++					}).
++					Obj(),
++			},
++		},
++		"when workload is evicted, suspended and startTime is reset, defer restoring node affinity while pods are active": {
++			job: baseJobWrapper.Clone().
++				Suspend(true).
++				NodeSelector("provisioning", "spot").
++				Active(10).
++				Obj(),
++			workloads: []kueue.Workload{
++				*baseWorkloadWrapper.Clone().
++					AdmittedAt(true, now).
++					Condition(metav1.Condition{
++						Type:   kueue.WorkloadEvicted,
++						Status: metav1.ConditionTrue,
++					}).
++					Obj(),
++			},
++			wantJob: *baseJobWrapper.Clone().
++				Suspend(true).
++				SetAnnotation(StoppingAnnotation, "true").
++				NodeSelector("provisioning", "spot").
++				Active(10).
++				Obj(),
++			wantWorkloads: []kueue.Workload{
++				*baseWorkloadWrapper.Clone().
++					AdmittedAt(true, now).
++					Condition(metav1.Condition{
++						Type:   kueue.WorkloadEvicted,
++						Status: metav1.ConditionTrue,
++					}).
++					Obj(),
++			},
++		},
++		"when workload is deleted while pods are active, suspend and keep the workload's finalizer": {
++			job: baseJobWrapper.Clone().
++				Suspend(false).
++				StartTime(now).
++				NodeSelector("provisioning", "spot").
++				Active(10).
++				Obj(),
++			workloads: []kueue.Workload{
++				*baseWorkloadWrapper.Clone().
++					AdmittedAt(true, now).
++					DeletionTimestamp(now).
++					Obj(),
++			},
++			wantJob: *baseJobWrapper.Clone().
++				Suspend(true).
++				SetAnnotation(StoppingAnnotation, "true").
++				NodeSelector("provisioning", "spot").
++				Active(10).
++				Obj(),
++			wantWorkloads: []kueue.Workload{
++				*baseWorkloadWrapper.Clone().
++					AdmittedAt(true, now).
++					DeletionTimestamp(now).
++					Obj(),
++			},
++			wantEvents: []utiltesting.EventRecord{
++				{
++					Key:       types.NamespacedName{Name: "job", Namespace: "ns"},
++					EventType: "Normal",
++					Reason:    "Stopped",
++					Message:   "Workload is deleted",
++				},
++			},
++		},
++		"when a stopping job's pods are gone and its workload is deleted, restore node affinity and release the workload": {
++			job: baseJobWrapper.Clone().
++				Condition(batchv1.JobCondition{Type: batchv1.JobSuspended, Status: corev1.ConditionTrue}).
++				Suspend(true).
++				SetAnnotation(StoppingAnnotation, "true").
++				NodeSelector("provisioning", "spot").
++				Obj(),
++			workloads: []kueue.Workload{
++				*baseWorkloadWrapper.Clone().
++					AdmittedAt(true, now).
++					DeletionTimestamp(now).
++					Obj(),
++			},
++			wantJob: *baseJobWrapper.Clone().
++				Condition(batchv1.JobCondition{Type: batchv1.JobSuspended, Status: corev1.ConditionTrue}).
++				Suspend(true).
++				Obj(),
++			wantWorkloads: []kueue.Workload{},
++		},
++		"when a stopping job's pods are gone and its workload was admitted meanwhile, finish the stop and start the job": {
++			featureGates: map[featuregate.Feature]bool{
++				features.TopologyAwareScheduling:  false,
++				features.AssignQueueLabelsForPods: true,
++			},
++			priorityClasses: []client.Object{utiltestingapi.MakeResourceFlavor("next").NodeLabel("example.com/b", "new").Obj()},
++			job: baseJobWrapper.Clone().
++				Condition(batchv1.JobCondition{Type: batchv1.JobSuspended, Status: corev1.ConditionTrue}).
++				Suspend(true).
++				SetAnnotation(StoppingAnnotation, "true").
++				NodeSelector("example.com/a", "old").
++				Obj(),
++			workloads: []kueue.Workload{
++				*baseWorkloadWrapper.Clone().ReserveQuotaAt(utiltestingapi.MakeAdmission(kueue.ClusterQueueReference(clusterQueueName)).PodSets(utiltestingapi.MakePodSetAssignment(kueue.DefaultPodSetName).Count(10).Flavor(corev1.ResourceCPU, "next").Obj()).Obj(), now).AdmittedAt(true, now).Obj(),
++			},
++			wantJob: *baseJobWrapper.Clone().
++				Condition(batchv1.JobCondition{Type: batchv1.JobSuspended, Status: corev1.ConditionTrue}).
++				Suspend(false).
++				NodeSelector("example.com/b", "new").
++				PodLabel(constants.PodSetLabel, string(kueue.DefaultPodSetName)).
++				PodLabel(constants.LocalQueueLabel, localQueueName).
++				PodLabel(constants.ClusterQueueLabel, clusterQueueName).
++				PodAnnotation(kueue.WorkloadAnnotation, "wl").
++				Obj(),
++			wantWorkloads: []kueue.Workload{
++				*baseWorkloadWrapper.Clone().ReserveQuotaAt(utiltestingapi.MakeAdmission(kueue.ClusterQueueReference(clusterQueueName)).PodSets(utiltestingapi.MakePodSetAssignment(kueue.DefaultPodSetName).Count(10).Flavor(corev1.ResourceCPU, "next").Obj()).Obj(), now).AdmittedAt(true, now).Obj(),
++			},
++			wantEvents: []utiltesting.EventRecord{
++				{
++					Key:       types.NamespacedName{Name: "job", Namespace: "ns"},
++					EventType: "Normal",
++					Reason:    "Started",
++					Message:   "Admitted by clusterQueue cq",
++				},
++			},
++		},
++		"when a running job has no matching workload and pods are active, suspend and keep the non-matching workload": {
++			featureGates: map[featuregate.Feature]bool{
++				features.TopologyAwareScheduling:  false,
++				features.AssignQueueLabelsForPods: true,
++			},
++			reconcilerOptions: []jobframework.Option{
++				jobframework.WithManageJobsWithoutQueueName(true),
++				jobframework.WithManagedJobsNamespaceSelector(labels.Everything()),
++			},
++			job: baseJobWrapper.Clone().
++				SetAnnotation(JobMinParallelismAnnotation, "5").
++				Suspend(false).
++				Active(10).
++				Obj(),
++			workloads: []kueue.Workload{
++				*utiltestingapi.MakeWorkload("a", "ns").
++					Finalizers(kueue.ResourceInUseFinalizerName).
++					PodSets(
++						*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 10).
++							SetMinimumCount(5).
++							Request(corev1.ResourceCPU, "1").
++							Obj(),
++					).
++					ReserveQuotaAt(utiltestingapi.MakeAdmission(kueue.ClusterQueueReference(clusterQueueName)).PodSets(utiltestingapi.MakePodSetAssignment(kueue.DefaultPodSetName).Count(8).Obj()).Obj(), now).
++					AdmittedAt(true, now).
++					Obj(),
++			},
++			wantJob: *baseJobWrapper.Clone().
++				SetAnnotation(JobMinParallelismAnnotation, "5").
++				SetAnnotation(StoppingAnnotation, "true").
++				Suspend(true).
++				Active(10).
++				Obj(),
++			wantWorkloads: []kueue.Workload{
++				*utiltestingapi.MakeWorkload("a", "ns").
++					Finalizers(kueue.ResourceInUseFinalizerName).
++					PodSets(
++						*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 10).
++							SetMinimumCount(5).
++							Request(corev1.ResourceCPU, "1").
++							Obj(),
++					).
++					ReserveQuotaAt(utiltestingapi.MakeAdmission(kueue.ClusterQueueReference(clusterQueueName)).PodSets(utiltestingapi.MakePodSetAssignment(kueue.DefaultPodSetName).Count(8).Obj()).Obj(), now).
++					AdmittedAt(true, now).
++					Obj(),
++			},
++			wantEvents: []utiltesting.EventRecord{
++				{
++					Key:       types.NamespacedName{Name: "job", Namespace: "ns"},
++					EventType: "Normal",
++					Reason:    "Stopped",
++					Message:   "No matching Workload; restoring pod templates according to existent Workload",
++				},
++			},
++		},
++		"when a stopping job with no matching workload has no active pods, restore and retry matching": {
++			featureGates: map[featuregate.Feature]bool{
++				features.TopologyAwareScheduling:  false,
++				features.AssignQueueLabelsForPods: true,
++			},
++			reconcilerOptions: []jobframework.Option{
++				jobframework.WithManageJobsWithoutQueueName(true),
++				jobframework.WithManagedJobsNamespaceSelector(labels.Everything()),
++			},
++			job: baseJobWrapper.Clone().
++				Condition(batchv1.JobCondition{Type: batchv1.JobSuspended, Status: corev1.ConditionTrue}).
++				SetAnnotation(JobMinParallelismAnnotation, "5").
++				SetAnnotation(StoppingAnnotation, "true").
++				Suspend(true).
++				Obj(),
++			workloads: []kueue.Workload{
++				*utiltestingapi.MakeWorkload("a", "ns").
++					Finalizers(kueue.ResourceInUseFinalizerName).
++					PodSets(
++						*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 10).
++							SetMinimumCount(5).
++							Request(corev1.ResourceCPU, "1").
++							Obj(),
++					).
++					ReserveQuotaAt(utiltestingapi.MakeAdmission(kueue.ClusterQueueReference(clusterQueueName)).PodSets(utiltestingapi.MakePodSetAssignment(kueue.DefaultPodSetName).Count(8).Obj()).Obj(), now).
++					AdmittedAt(true, now).
++					Obj(),
++			},
++			wantJob: *baseJobWrapper.Clone().
++				Condition(batchv1.JobCondition{Type: batchv1.JobSuspended, Status: corev1.ConditionTrue}).
++				SetAnnotation(JobMinParallelismAnnotation, "5").
++				Suspend(true).
++				Obj(),
++			wantWorkloads: []kueue.Workload{
++				*utiltestingapi.MakeWorkload("a", "ns").Finalizers(kueue.ResourceInUseFinalizerName).PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 10).SetMinimumCount(5).Request(corev1.ResourceCPU, "1").Obj()).ReserveQuotaAt(utiltestingapi.MakeAdmission(kueue.ClusterQueueReference(clusterQueueName)).PodSets(utiltestingapi.MakePodSetAssignment(kueue.DefaultPodSetName).Count(8).Obj()).Obj(), now).AdmittedAt(true, now).Obj(),
++			},
++		},
++		"when a stopping job's active pods are gone, restore node affinity and clear the stopping annotation": {
++			featureGates: map[featuregate.Feature]bool{
++				features.TopologyAwareScheduling: false,
++
++				features.AssignQueueLabelsForPods: true,
++			},
++			job: baseJobWrapper.Clone().
++				Condition(batchv1.JobCondition{Type: batchv1.JobSuspended, Status: corev1.ConditionTrue}).
++				Suspend(true).
++				SetAnnotation(StoppingAnnotation, "true").
++				NodeSelector("provisioning", "spot").
++				Obj(),
++			workloads: []kueue.Workload{
++				*baseWorkloadWrapper.Clone().
++					AdmittedAt(true, now.Add(-time.Second)).
++					Condition(metav1.Condition{
++						Type:    kueue.WorkloadEvicted,
++						Status:  metav1.ConditionTrue,
++						Reason:  kueue.WorkloadEvictedByPreemption,
++						Message: "Preempted",
++					}).
++					Obj(),
++			},
++			wantJob: *baseJobWrapper.Clone().
++				Condition(batchv1.JobCondition{Type: batchv1.JobSuspended, Status: corev1.ConditionTrue}).
++				Suspend(true).
++				Obj(),
++			wantWorkloads: []kueue.Workload{
++				*baseWorkloadWrapper.Clone().
++					PastAdmittedTime(1).
++					Condition(metav1.Condition{
++						Type:    kueue.WorkloadAdmitted,
++						Status:  metav1.ConditionFalse,
++						Reason:  "NoReservation",
++						Message: "The workload has no reservation",
++					}).
++					Condition(metav1.Condition{
++						Type:    kueue.WorkloadQuotaReserved,
++						Status:  metav1.ConditionFalse,
++						Reason:  workload.UnadmittedWorkloadReasonWithFallback(kueue.WorkloadQuotaReservedReasonPendingEvaluation, kueue.WorkloadPending), //nolint:staticcheck // SA1019: fallback
++						Message: "Preempted",
++					}).
++					Condition(metav1.Condition{
++						Type:    kueue.WorkloadRequeued,
++						Status:  metav1.ConditionTrue,
++						Reason:  kueue.WorkloadEvictedByPreemption,
++						Message: "Preempted",
++					}).
++					Condition(metav1.Condition{
++						Type:    kueue.WorkloadEvicted,
++						Status:  metav1.ConditionTrue,
++						Reason:  kueue.WorkloadEvictedByPreemption,
++						Message: "Preempted",
++					}).
++					Obj(),
++			},
++		},
++		"when inactive stopping job lacks suspended condition, keep restoration pending": {
++			job:           baseJobWrapper.Clone().Suspend(true).SetAnnotation(StoppingAnnotation, "true").NodeSelector("example.com/a", "old").Obj(),
++			workloads:     []kueue.Workload{*baseWorkloadWrapper.Clone().AdmittedAt(true, now).Obj()},
++			wantJob:       *baseJobWrapper.Clone().Suspend(true).SetAnnotation(StoppingAnnotation, "true").NodeSelector("example.com/a", "old").Obj(),
++			wantWorkloads: []kueue.Workload{*baseWorkloadWrapper.Clone().AdmittedAt(true, now).Obj()},
++		},
++		"when a stopping job has no workload, keep its restore marker": {
++			job:     baseJobWrapper.Clone().Suspend(true).SetAnnotation(StoppingAnnotation, "true").NodeSelector("example.com/a", "old").Obj(),
++			wantJob: *baseJobWrapper.Clone().Suspend(true).SetAnnotation(StoppingAnnotation, "true").NodeSelector("example.com/a", "old").Obj(),
++		},
++		"when a stopping job has ambiguous workloads, keep its restore marker": {
++			job: baseJobWrapper.Clone().Suspend(true).SetAnnotation(StoppingAnnotation, "true").NodeSelector("example.com/a", "old").Obj(),
++			workloads: []kueue.Workload{
++				*utiltestingapi.MakeWorkload("a", "ns").Queue(localQueueName).PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 2).Obj()).Obj(),
++				*utiltestingapi.MakeWorkload("b", "ns").Queue(localQueueName).PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 3).Obj()).Obj(),
++			},
++			wantJob: *baseJobWrapper.Clone().Suspend(true).SetAnnotation(StoppingAnnotation, "true").NodeSelector("example.com/a", "old").Obj(),
++			wantWorkloads: []kueue.Workload{
++				*utiltestingapi.MakeWorkload("a", "ns").Queue(localQueueName).PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 2).Obj()).Obj(),
++				*utiltestingapi.MakeWorkload("b", "ns").Queue(localQueueName).PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 3).Obj()).Obj(),
++			},
++		},
++		"when a stopping job finishes, release the deleted workload": {
++			job:           baseJobWrapper.Clone().Suspend(true).SetAnnotation(StoppingAnnotation, "true").NodeSelector("provisioning", "spot").Condition(batchv1.JobCondition{Type: batchv1.JobComplete, Status: corev1.ConditionTrue}).Obj(),
++			workloads:     []kueue.Workload{*baseWorkloadWrapper.Clone().AdmittedAt(true, now).DeletionTimestamp(now).Obj()},
++			wantJob:       *baseJobWrapper.Clone().Suspend(true).SetAnnotation(StoppingAnnotation, "true").NodeSelector("provisioning", "spot").Condition(batchv1.JobCondition{Type: batchv1.JobComplete, Status: corev1.ConditionTrue}).Obj(),
++			wantWorkloads: []kueue.Workload{},
++		},
++		"when an unadmitted evicted workload has injected tolerations, restore without deleting it": {
++			job:           baseJobWrapper.Clone().Suspend(true).SetAnnotation(StoppingAnnotation, "true").Condition(batchv1.JobCondition{Type: batchv1.JobSuspended, Status: corev1.ConditionTrue}).Toleration(corev1.Toleration{Key: "example.com/old", Operator: corev1.TolerationOpExists}).Obj(),
++			workloads:     []kueue.Workload{*utiltestingapi.MakeWorkload("wl", "ns").Queue(localQueueName).Finalizers(kueue.ResourceInUseFinalizerName).PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 10).Request(corev1.ResourceCPU, "1").Obj()).Condition(metav1.Condition{Type: kueue.WorkloadEvicted, Status: metav1.ConditionTrue, Reason: kueue.WorkloadEvictedByPreemption}).RequeueState(new(int32(2)), nil).Obj()},
++			wantJob:       *baseJobWrapper.Clone().Suspend(true).Condition(batchv1.JobCondition{Type: batchv1.JobSuspended, Status: corev1.ConditionTrue}).Obj(),
++			wantWorkloads: []kueue.Workload{*utiltestingapi.MakeWorkload("wl", "ns").Queue(localQueueName).Finalizers(kueue.ResourceInUseFinalizerName).PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 10).Request(corev1.ResourceCPU, "1").Obj()).Condition(metav1.Condition{Type: kueue.WorkloadEvicted, Status: metav1.ConditionTrue, Reason: kueue.WorkloadEvictedByPreemption}).RequeueState(new(int32(2)), nil).Obj()},
++		},
+ 		"when job completes, workload is marked as finished": {
+ 			job: baseJobWrapper.Clone().
+ 				Condition(batchv1.JobCondition{
+@@ -5480,10 +5854,29 @@ func TestReconciler(t *testing.T) {
+ 			},
+ 		},
+ 	}
++	deferredRestoreCases := sets.New(
++		"when a stopping job has no workload, keep its restore marker",
++		"when a stopping job has ambiguous workloads, keep its restore marker",
++		"when a stopping job finishes, release the deleted workload",
++		"when inactive stopping job lacks suspended condition, keep restoration pending",
++		"when an unadmitted evicted workload has injected tolerations, restore without deleting it",
++		"when workload is evicted, suspend and reset startTime, defer restoring node affinity while pods are active",
++		"when workload is evicted but suspended, reset startTime, defer restoring node affinity while pods are active",
++		"when workload is evicted, suspended and startTime is reset, defer restoring node affinity while pods are active",
++		"when workload is deleted while pods are active, suspend and keep the workload's finalizer",
++		"when a stopping job's pods are gone and its workload is deleted, restore node affinity and release the workload",
++		"when a stopping job's pods are gone and its workload was admitted meanwhile, finish the stop and start the job",
++		"when a running job has no matching workload and pods are active, suspend and keep the non-matching workload",
++		"when a stopping job with no matching workload has no active pods, restore and retry matching",
++		"when a stopping job's active pods are gone, restore node affinity and clear the stopping annotation",
++	)
+ 	for name, tc := range cases {
+ 		for _, enabled := range []bool{false, true} {
+ 			t.Run(fmt.Sprintf("%s WorkloadRequestUseMergePatch enabled: %t", name, enabled), func(t *testing.T) {
+ 				features.SetFeatureGatesDuringTest(t, tc.featureGates)
++				if deferredRestoreCases.Has(name) {
++					features.SetFeatureGateDuringTest(t, features.DeferJobTemplateRestore, true)
++				}
+ 				features.SetFeatureGateDuringTest(t, features.WorkloadRequestUseMergePatch, enabled)
+ 
+ 				ctx, _ := utiltesting.ContextWithLog(t)
+@@ -5568,10 +5961,13 @@ func TestReconciler(t *testing.T) {
+ 				} else {
+ 					reconcileRequest.NamespacedName = client.ObjectKeyFromObject(tc.job)
+ 				}
+-				_, err = reconciler.Reconcile(ctx, reconcileRequest)
++				result, err := reconciler.Reconcile(ctx, reconcileRequest)
+ 				if diff := cmp.Diff(tc.wantErr, err, cmpopts.EquateErrors()); diff != "" {
+ 					t.Errorf("Reconcile returned error (-want,+got):\n%s", diff)
+ 				}
++				if (name == "when a stopping job has no workload, keep its restore marker" || name == "when a stopping job has ambiguous workloads, keep its restore marker") && result.RequeueAfter != 30*time.Second {
++					t.Errorf("pending stop requeue = %s, want 30s", result.RequeueAfter)
++				}
+ 
+ 				var gotJob batchv1.Job
+ 				if err := kClient.Get(ctx, reconcileRequest.NamespacedName, &gotJob); client.IgnoreNotFound(err) != nil {
+@@ -5580,6 +5976,10 @@ func TestReconciler(t *testing.T) {
+ 				if diff := cmp.Diff(tc.wantJob, gotJob, jobCmpOpts...); diff != "" {
+ 					t.Errorf("Job after reconcile (-want,+got):\n%s", diff)
+ 				}
++				// jobCmpOpts ignores annotations, so compare the stopping marker on its own.
++				if want, got := tc.wantJob.Annotations[StoppingAnnotation], gotJob.Annotations[StoppingAnnotation]; want != got {
++					t.Errorf("Job %s annotation after reconcile = %q, want %q", StoppingAnnotation, got, want)
++				}
+ 				var gotWorkloads kueue.WorkloadList
+ 				if err := kClient.List(ctx, &gotWorkloads); err != nil {
+ 					t.Fatalf("Could not get Workloads after reconcile: %v", err)
+diff --git a/test/integration/singlecluster/controller/jobs/job/job_controller_test.go b/test/integration/singlecluster/controller/jobs/job/job_controller_test.go
+index 23b90a9..6ddb572 100644
+--- a/test/integration/singlecluster/controller/jobs/job/job_controller_test.go
++++ b/test/integration/singlecluster/controller/jobs/job/job_controller_test.go
+@@ -60,6 +60,7 @@ import (
+ 	tasindexer "sigs.k8s.io/kueue/pkg/controller/tas/indexer"
+ 	"sigs.k8s.io/kueue/pkg/features"
+ 	"sigs.k8s.io/kueue/pkg/metrics"
++	"sigs.k8s.io/kueue/pkg/podset"
+ 	"sigs.k8s.io/kueue/pkg/util/admissioncheck"
+ 	utilpod "sigs.k8s.io/kueue/pkg/util/pod"
+ 	"sigs.k8s.io/kueue/pkg/util/tas"
+@@ -1261,6 +1262,64 @@ var _ = ginkgo.Describe("Job controller", ginkgo.Label("job:batch", "area:jobs")
+ 		})
+ 	})
+ 
++	ginkgo.It("defers restoring a Job template until active pods stop", func() {
++		features.SetFeatureGateDuringTest(ginkgo.GinkgoTB(), features.DeferJobTemplateRestore, true)
++		unmanaged := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: unmanagedNsName}}
++		behavioral.MustCreate(ctx, k8sClient, unmanaged)
++		ginkgo.DeferCleanup(func() { gomega.Expect(behavioral.DeleteNamespace(ctx, k8sClient, unmanaged)).To(gomega.Succeed()) })
++
++		job := testingjob.MakeJob("restore", unmanaged.Name).Suspend(false).
++			NodeSelector("example.com/flavor", "old").Obj()
++		job.Spec.Template.Spec.Tolerations = []corev1.Toleration{{Key: "example.com/flavor", Operator: corev1.TolerationOpExists}}
++		behavioral.MustCreate(ctx, k8sClient, job)
++		gomega.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(job), job)).To(gomega.Succeed())
++		original := podset.PodSetInfo{Labels: maps.Clone(job.Spec.Template.Labels), Annotations: maps.Clone(job.Spec.Template.Annotations)}
++		job.Status.Active = 1
++		gomega.Expect(k8sClient.Status().Update(ctx, job)).To(gomega.Succeed())
++		j := (*workloadjob.Job)(job)
++		stopped, err := j.Stop(ctx, k8sClient, []podset.PodSetInfo{original}, jobframework.StopReasonWorkloadEvicted, "")
++		gomega.Expect(err).NotTo(gomega.HaveOccurred())
++		gomega.Expect(stopped).To(gomega.BeTrue())
++		gomega.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(job), job)).To(gomega.Succeed())
++		gomega.Expect(job.Annotations[workloadjob.StoppingAnnotation]).To(gomega.Equal("true"))
++		gomega.Expect(job.Spec.Template.Spec.NodeSelector).To(gomega.HaveKeyWithValue("example.com/flavor", "old"))
++		invalid := job.DeepCopy()
++		invalid.Spec.Template.Spec.NodeSelector = nil
++		gomega.Expect(apierrors.IsInvalid(k8sClient.Update(ctx, invalid))).To(gomega.BeTrue())
++
++		job.Status.Active = 0
++		job.Status.Conditions = append(job.Status.Conditions, batchv1.JobCondition{Type: batchv1.JobSuspended, Status: corev1.ConditionTrue})
++		gomega.Expect(k8sClient.Status().Update(ctx, job)).To(gomega.Succeed())
++		stopped, err = j.Stop(ctx, k8sClient, []podset.PodSetInfo{original}, jobframework.StopReasonWorkloadEvicted, "")
++		gomega.Expect(err).NotTo(gomega.HaveOccurred())
++		gomega.Expect(stopped).To(gomega.BeFalse())
++		gomega.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(job), job)).To(gomega.Succeed())
++		gomega.Expect(job.Annotations).NotTo(gomega.HaveKey(workloadjob.StoppingAnnotation))
++		gomega.Expect(job.Spec.Template.Spec.NodeSelector).To(gomega.BeEmpty())
++		gomega.Expect(job.Spec.Template.Spec.Tolerations).To(gomega.BeEmpty())
++	})
++
++	ginkgo.It("restores an externally managed Job after clearing start time", func() {
++		features.SetFeatureGateDuringTest(ginkgo.GinkgoTB(), features.DeferJobTemplateRestore, true)
++		unmanaged := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: unmanagedNsName}}
++		behavioral.MustCreate(ctx, k8sClient, unmanaged)
++		ginkgo.DeferCleanup(func() { gomega.Expect(behavioral.DeleteNamespace(ctx, k8sClient, unmanaged)).To(gomega.Succeed()) })
++		job := testingjob.MakeJob("restore-managed", unmanaged.Name).Suspend(true).ManagedBy("example.com/controller").
++			SetAnnotation(workloadjob.StoppingAnnotation, "true").NodeSelector("example.com/flavor", "old").Obj()
++		behavioral.MustCreate(ctx, k8sClient, job)
++		gomega.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(job), job)).To(gomega.Succeed())
++		original := podset.PodSetInfo{Labels: maps.Clone(job.Spec.Template.Labels), Annotations: maps.Clone(job.Spec.Template.Annotations)}
++		started := metav1.Now()
++		job.Status.StartTime = &started
++		gomega.Expect(k8sClient.Status().Update(ctx, job)).To(gomega.Succeed())
++		_, err := (*workloadjob.Job)(job).Stop(ctx, k8sClient, []podset.PodSetInfo{original}, jobframework.StopReasonWorkloadEvicted, "")
++		gomega.Expect(err).NotTo(gomega.HaveOccurred())
++		gomega.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(job), job)).To(gomega.Succeed())
++		gomega.Expect(job.Status.StartTime).To(gomega.BeNil())
++		gomega.Expect(job.Spec.Template.Spec.NodeSelector).To(gomega.BeEmpty())
++		gomega.Expect(job.Annotations).NotTo(gomega.HaveKey(workloadjob.StoppingAnnotation))
++	})
++
+ 	ginkgo.It("Should finish the preemption when the job becomes inactive", framework.SlowSpec, func() {
+ 		job := testingjob.MakeJob(jobName, ns.Name).Queue("q").Obj()
+ 		wl := &kueue.Workload{}

@@ -7,48 +7,52 @@ Workloads specifying unconstrained topology or preferred topology levels are rej
 
 In Kueue's TAS flavor assigner, any workload with a topology request (even unconstrained or preferred-only) is marked as requiring TAS. When matching against a flavor without a topology name (flavor.Spec.TopologyName == nil), the assigner immediately rejects the flavor. Workloads intended to accept any placement or expressing soft preferences cannot be scheduled onto non-TAS flavors.
 
-Allow PodSets with unconstrained or soft topology requests to match non-TAS resource flavors by checking for hard required topology constraints before rejecting flavors lacking a topology.
+Allow PodSets with unconstrained or soft topology requests to match non-TAS resource flavors by checking for hard required topology constraints before rejecting flavors lacking a topology. Enable non-TAS fallback for soft topology requests with TASNonTASFlavorFallback.
 ---
+diff --git a/pkg/features/kube_features.go b/pkg/features/kube_features.go
+index fe537e5be..06b8874b8 100644
+--- a/pkg/features/kube_features.go
++++ b/pkg/features/kube_features.go
+@@ -30,2 +30,5 @@ import (
+ const (
++	// TASNonTASFlavorFallback permits soft topology requests on non-TAS flavors.
++	TASNonTASFlavorFallback featuregate.Feature = "TASNonTASFlavorFallback"
++
+ 	// TASPreemptionRetry searches topology placements after ordinary preemption fails.
+@@ -1136,2 +1139,3 @@ func init() {
+ var defaultFeatureGateDependencies = map[featuregate.Feature][]featuregate.Feature{
++	TASNonTASFlavorFallback:                             {TopologyAwareScheduling},
+ 	TASPreemptionRetry:                                  {TopologyAwareScheduling},
+@@ -1192,2 +1196,3 @@ var defaultFeatureGateDependencies = map[featuregate.Feature][]featuregate.Featu
+ var defaultVersionedFeatureGates = map[featuregate.Feature]featuregate.VersionedSpecs{
++	TASNonTASFlavorFallback:                        {{Version: version.MustParse("0.21"), Default: false, PreRelease: featuregate.Alpha}},
+ 	TASPreemptionRetry:                             {{Version: version.MustParse("0.21"), Default: false, PreRelease: featuregate.Alpha}},
 diff --git a/pkg/scheduler/flavorassigner/tas_flavorassigner.go b/pkg/scheduler/flavorassigner/tas_flavorassigner.go
-index 4c413a8b7..26d2a599e 100644
+index 4c413a8b7..8e0204294 100644
 --- a/pkg/scheduler/flavorassigner/tas_flavorassigner.go
 +++ b/pkg/scheduler/flavorassigner/tas_flavorassigner.go
-@@ -17,6 +17,7 @@ limitations under the License.
- package flavorassigner
- 
+@@ -19,2 +19,3 @@ package flavorassigner
  import (
 +	"errors"
  	"fmt"
- 	"slices"
- 
-@@ -71,7 +72,10 @@ func (a *Assignment) WorkloadsTopologyRequests(log logr.Logger, wl *workload.Inf
- 			}
- 
+@@ -73,3 +74,6 @@ func (a *Assignment) WorkloadsTopologyRequests(log logr.Logger, wl *workload.Inf
  			psTASRequest, err := podSetTopologyRequest(psAssignment, wl, cq, isTASImplied, i, previousAssignment)
 -			if err != nil {
-+			if errors.Is(err, ErrNoTASFlavorAssigned) && !hasRequiredTopologyConstraint(&podSet, wl.TopologySpreading) {
++			if features.Enabled(features.TASNonTASFlavorFallback) && errors.Is(err, ErrNoTASFlavorAssigned) && !hasRequiredTopologyConstraint(&podSet, wl.TopologySpreading) {
 +				// The PodSet was assigned to a non-TAS flavor and does not require TAS, so no topology placement is needed.
 +				continue
 +			} else if err != nil {
  				a.psError(psAssignment, err)
- 				continue
- 			} else if psTASRequest != nil {
-@@ -197,6 +201,12 @@ func checkPodSetAndFlavorMatchForTAS(
- 				// This flavor may still provide quota-only resources using ResourceTransformations.
- 				return nil
+@@ -199,2 +203,8 @@ func checkPodSetAndFlavorMatchForTAS(
  			}
-+			if !hasRequiredTopologyConstraint(ps, topologySpreading) {
++			if features.Enabled(features.TASNonTASFlavorFallback) && !hasRequiredTopologyConstraint(ps, topologySpreading) {
 +				// If the PodSet does not have required topology constraints (e.g. it only requests
 +				// unconstrained topology or a preferred topology level), then a non-TAS flavor is
 +				// acceptable because it inherently satisfies unconstrained placement.
 +				return nil
 +			}
  			return new(fmt.Sprintf("Flavor %q does not support TopologyAwareScheduling", flavor.Name))
- 		}
- 		s := cq.TASFlavors[kueue.ResourceFlavorReference(flavor.Name)]
-@@ -277,3 +287,29 @@ func getPreviousTopologyAssignment(replaceWorkloadSlice *workload.Info, podSetNa
- 	}
- 	return nil
+@@ -279 +289,27 @@ func getPreviousTopologyAssignment(replaceWorkloadSlice *workload.Info, podSetNa
  }
 +
 +// hasRequiredTopologyConstraint returns true if the PodSet has hard required topology constraints
@@ -76,13 +80,29 @@ index 4c413a8b7..26d2a599e 100644
 +	}
 +	return false
 +}
+diff --git a/pkg/features/kube_features_test.go b/pkg/features/kube_features_test.go
+index 79f3d0a87..51c100d83 100644
+--- a/pkg/features/kube_features_test.go
++++ b/pkg/features/kube_features_test.go
+@@ -340,2 +340,13 @@ func TestFeatureGateDependencies(t *testing.T) {
+ 
++		"TASNonTASFlavorFallback: rejects missing TopologyAwareScheduling": {
++			feature: TASNonTASFlavorFallback,
++			set:     map[string]bool{string(TASNonTASFlavorFallback): true, string(TopologyAwareScheduling): false},
++			wantErr: cmpopts.AnyError,
++		},
++		"TASNonTASFlavorFallback: accepts TopologyAwareScheduling": {
++			feature:     TASNonTASFlavorFallback,
++			set:         map[string]bool{string(TASNonTASFlavorFallback): true, string(TopologyAwareScheduling): true},
++			wantEnabled: map[featuregate.Feature]bool{TASNonTASFlavorFallback: true},
++		},
++
+ 		// AdmissionFairSharingAnchorAtQuotaReservation only does anything while AdmissionFairSharing
 diff --git a/pkg/scheduler/flavorassigner/flavorassigner_test.go b/pkg/scheduler/flavorassigner/flavorassigner_test.go
-index 8340be60e..ec29ace70 100644
+index 8340be60e..5b7639911 100644
 --- a/pkg/scheduler/flavorassigner/flavorassigner_test.go
 +++ b/pkg/scheduler/flavorassigner/flavorassigner_test.go
-@@ -7604,6 +7604,36 @@ func TestAssignFlavors_NoFitDueToCapacityAndLimits(t *testing.T) {
- 				"flavor-a": "NoMatchingFlavor",
- 			},
+@@ -7606,2 +7606,36 @@ func TestAssignFlavors_NoFitDueToCapacityAndLimits(t *testing.T) {
  		},
 +		"TAS unconstrained allowed on non-TAS flavor": {
 +			podSet: *utiltestingapi.MakePodSet("main", 1).
@@ -91,11 +111,13 @@ index 8340be60e..ec29ace70 100644
 +				Obj(),
 +			cq:              tasCQ,
 +			resourceFlavors: tasFlavors,
++			allowedFlavors:  []kueue.ResourceFlavorReference{"flavor-a"},
 +			topologies: []*kueue.Topology{
 +				utiltestingapi.MakeTopology("topology-tas").Levels("rack").Obj(),
 +			},
 +			featureGates: map[featuregate.Feature]bool{
 +				features.TopologyAwareScheduling: true,
++				features.TASNonTASFlavorFallback: true,
 +			},
 +			wantNoFitReason: "",
 +		},
@@ -106,14 +128,103 @@ index 8340be60e..ec29ace70 100644
 +				Obj(),
 +			cq:              tasCQ,
 +			resourceFlavors: tasFlavors,
++			allowedFlavors:  []kueue.ResourceFlavorReference{"flavor-a"},
 +			topologies: []*kueue.Topology{
 +				utiltestingapi.MakeTopology("topology-tas").Levels("rack").Obj(),
 +			},
 +			featureGates: map[featuregate.Feature]bool{
 +				features.TopologyAwareScheduling: true,
++				features.TASNonTASFlavorFallback: true,
 +			},
 +			wantNoFitReason: "",
 +		},
  		"TAS level not supported": {
- 			podSet: *utiltestingapi.MakePodSet("main", 1).
- 				Request(corev1.ResourceCPU, "1").
+diff --git a/pkg/scheduler/flavorassigner/topology_fallback_gate_test.go b/pkg/scheduler/flavorassigner/topology_fallback_gate_test.go
+new file mode 100644
+index 000000000..282cbbff3
+--- /dev/null
++++ b/pkg/scheduler/flavorassigner/topology_fallback_gate_test.go
+@@ -0,0 +1,83 @@
++/*
++Copyright The Kubernetes Authors.
++
++Licensed under the Apache License, Version 2.0 (the "License");
++you may not use this file except in compliance with the License.
++You may obtain a copy of the License at
++
++    http://www.apache.org/licenses/LICENSE-2.0
++
++Unless required by applicable law or agreed to in writing, software
++distributed under the License is distributed on an "AS IS" BASIS,
++WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++See the License for the specific language governing permissions and
++limitations under the License.
++*/
++
++// Tests that soft topology requests follow the upstream flavor rule when disabled.
++package flavorassigner
++
++import (
++	"errors"
++	"github.com/go-logr/logr"
++	"testing"
++
++	corev1 "k8s.io/api/core/v1"
++	"k8s.io/apimachinery/pkg/util/sets"
++
++	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
++	schdcache "sigs.k8s.io/kueue/pkg/cache/scheduler"
++	"sigs.k8s.io/kueue/pkg/features"
++	"sigs.k8s.io/kueue/pkg/util/resourcegroups"
++	utiltestingapi "sigs.k8s.io/kueue/pkg/util/testing/v1beta2"
++	"sigs.k8s.io/kueue/pkg/workload"
++)
++
++func TestNonTASFlavorForUnconstrainedTopologyRequiresGate(t *testing.T) {
++	for _, tc := range []struct {
++		name     string
++		enabled  bool
++		rejected bool
++	}{
++		{name: "disabled follows upstream", rejected: true},
++		{name: "enabled permits fallback", enabled: true},
++	} {
++		t.Run(tc.name, func(t *testing.T) {
++			features.SetFeatureGateDuringTest(t, features.TASNonTASFlavorFallback, tc.enabled)
++			podSet := utiltestingapi.MakePodSet("main", 1).Request(corev1.ResourceCPU, "1").UnconstrainedTopologyRequest().Obj()
++			group := &resourcegroups.ResourceGroup{CoveredResources: sets.New(corev1.ResourceCPU)}
++			flavor := &kueue.ResourceFlavor{}
++			result := checkPodSetAndFlavorMatchForTAS(&schdcache.ClusterQueueSnapshot{}, nil, podSet, &podSet.Template.Spec, flavor, group)
++			if (result != nil) != tc.rejected {
++				t.Fatalf("rejection = %v, want rejection %t", result, tc.rejected)
++			}
++		})
++	}
++}
++
++func TestNonTASAssignmentSkipsTopologyPlacementOnlyWithGate(t *testing.T) {
++	for _, tc := range []struct {
++		name    string
++		enabled bool
++	}{{name: "off"}, {name: "on", enabled: true}} {
++		t.Run(tc.name, func(t *testing.T) {
++			features.SetFeatureGateDuringTest(t, features.TASNonTASFlavorFallback, tc.enabled)
++			log := logr.Discard()
++			wl := &kueue.Workload{Spec: kueue.WorkloadSpec{PodSets: []kueue.PodSet{*utiltestingapi.MakePodSet("main", 1).Request(corev1.ResourceCPU, "1").UnconstrainedTopologyRequest().Obj()}}}
++			info := workload.NewInfo(log, wl)
++			cq := &schdcache.ClusterQueueSnapshot{TASFlavors: map[kueue.ResourceFlavorReference]*schdcache.TASFlavorSnapshot{"tas": {}}}
++			a := Assignment{PodSets: []PodSetAssignment{{Name: "main", Count: 1, Flavors: ResourceAssignment{corev1.ResourceCPU: {Name: "plain", Mode: Fit}}, Status: *NewStatus()}}}
++			requests := a.WorkloadsTopologyRequests(log, info, cq)
++			if len(requests) != 0 {
++				t.Fatalf("unexpected TAS requests: %v", requests)
++			}
++			gotErr := a.PodSets[0].Status.err
++			if tc.enabled && gotErr != nil {
++				t.Fatalf("fallback rejected: %v", gotErr)
++			}
++			if !tc.enabled && !errors.Is(gotErr, ErrNoTASFlavorAssigned) {
++				t.Fatalf("error = %v, want ErrNoTASFlavorAssigned", gotErr)
++			}
++		})
++	}
++}

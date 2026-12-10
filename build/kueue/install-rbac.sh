@@ -10,8 +10,12 @@ kubectl kustomize third_party/kueue/config/default |
     if length == 1 then .[0] else error("expected exactly one rendered Kueue manager role") end' |
   kubectl apply --server-side --force-conflicts -f -
 
+case ",${KUEUE_FEATURE_GATES:-}," in
+  *,KarpenterAdmissionCheck=true,*)
 kubectl auth can-i list daemonsets.apps --all-namespaces \
   --as=system:serviceaccount:kueue-system:kueue-controller-manager >/dev/null || {
   echo "Kueue cannot list DaemonSets required to size NodeClaims" >&2
   exit 1
 }
+  ;;
+esac

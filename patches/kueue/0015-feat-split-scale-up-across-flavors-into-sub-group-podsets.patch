@@ -5,24 +5,44 @@ Subject: [PATCH] feat: split scale-up across flavors into sub-group podsets
 
 When an elastic workload scales up, the scheduler assigns flavors per PodSet. If a worker group's original flavor lacks sufficient available capacity in the ClusterQueue, the entire scale-up request is blocked even when alternative flavors have ample capacity. Workload slices cannot split an existing PodSet across different flavors because all pods in a PodSet share the same flavor assignment.
 
-Split elastic worker groups into sub-group PodSets with deterministic numeric suffixes upon scheduler refusal. Each split entry preserves the original group's template and properties while allowing independent flavor assignment and ungate tracking. Update workload slicing, flavor assignment, preemption scoring, and pod admission ungating to reconcile split entries transparently without altering the parent job specification.
+Split elastic worker groups into sub-group PodSets with deterministic numeric suffixes upon scheduler refusal. Each split entry preserves the original group's template and properties while allowing independent flavor assignment and ungate tracking. Update workload slicing, flavor assignment, preemption scoring, and pod admission ungating to reconcile split entries transparently without altering the parent job specification. ElasticJobsViaWorkloadSlicesFlavorSplit requires per-pod flavor placement; RayJob update restamping uses ElasticJobsViaWorkloadSlicesRayTemplateRestamp.
 ---
 diff --git a/charts/kueue/templates/webhook/manifests.yaml b/charts/kueue/templates/webhook/manifests.yaml
-index 51908565a..1a625f928 100644
+index 24df5e7c8..77c942ddb 100644
 --- a/charts/kueue/templates/webhook/manifests.yaml
 +++ b/charts/kueue/templates/webhook/manifests.yaml
-@@ -463,2 +463,3 @@ webhooks:
-           - CREATE
+@@ -464,2 +464,5 @@ webhooks:
+         operations:
++          {{- if include "kueue.isFeatureGateEnabled" (dict "List" .Values.controllerManager.featureGates "Feature" "ElasticJobsViaWorkloadSlicesRayTemplateRestamp") }}
 +          - UPDATE
-         resources:
-diff --git a/config/components/webhook/manifests.yaml b/config/components/webhook/manifests.yaml
-index 25a2cd8ac..92b537b69 100644
---- a/config/components/webhook/manifests.yaml
-+++ b/config/components/webhook/manifests.yaml
-@@ -273,2 +273,3 @@ webhooks:
-     - CREATE
++          {{- end }}
+           - CREATE
+diff --git a/config/components/webhook/ray-restamp/webhook.yaml b/config/components/webhook/ray-restamp/webhook.yaml
+index c6faa2ad8..e9aa613c6 100644
+--- a/config/components/webhook/ray-restamp/webhook.yaml
++++ b/config/components/webhook/ray-restamp/webhook.yaml
+@@ -17 +17,12 @@ webhooks:
+     - rayclusters
++- name: mrayjob.kb.io
++  rules:
++  - apiGroups:
++    - ray.io
++    apiVersions:
++    - v1
++    operations:
++    - CREATE
 +    - UPDATE
-     resources:
++    resources:
++    - rayjobs
+diff --git a/hack/processing-plan.yaml b/hack/processing-plan.yaml
+index 2f2b97dac..720b057ad 100644
+--- a/hack/processing-plan.yaml
++++ b/hack/processing-plan.yaml
+@@ -407,3 +407,3 @@ files:
+         onFileCondition: '.kind == "MutatingWebhookConfiguration"'
+-        onItemCondition: '.webhooks.[].name == "mraycluster.kb.io"'
++        onItemCondition: '.webhooks.[].name == "mraycluster.kb.io" or .name == "mrayjob.kb.io"'
+   - path: ./config/components/map/manifests.yaml
 diff --git a/pkg/controller/elasticjobs/elastic_flavor_placement.go b/pkg/controller/elasticjobs/elastic_flavor_placement.go
 index 05f5312b9..3da21c5ba 100644
 --- a/pkg/controller/elasticjobs/elastic_flavor_placement.go
@@ -470,6 +490,23 @@ index 000000000..2d4c794a0
 +	}
 +	return kept
 +}
+diff --git a/pkg/controller/jobframework/podset_steps.go b/pkg/controller/jobframework/podset_steps.go
+index fe5dea3dc..c911bbd60 100644
+--- a/pkg/controller/jobframework/podset_steps.go
++++ b/pkg/controller/jobframework/podset_steps.go
+@@ -65,3 +65,11 @@ func applyPodSetCountSteps(job GenericJob, wl *kueue.Workload) {
+ func podSetCountStepsOption(job GenericJob) workloadslicing.EnsureOption {
+-	if !features.Enabled(features.ElasticJobsViaWorkloadSlicesWholeReplicaSteps) || !features.Enabled(features.ElasticJobsViaWorkloadSlicesWithPartialReplicaScaleUp) {
++	if !features.Enabled(features.ElasticJobsViaWorkloadSlicesWholeReplicaSteps) {
++		if features.Enabled(features.ElasticJobsViaWorkloadSlicesFlavorSplit) {
++			if j, ok := job.(JobWithPodSetCountSteps); ok {
++				return workloadslicing.WithRequiredSplitSteps(j.PodSetCountSteps())
++			}
++		}
++		return nil
++	}
++	if !features.Enabled(features.ElasticJobsViaWorkloadSlicesWithPartialReplicaScaleUp) {
+ 		return nil
 diff --git a/pkg/controller/jobframework/reclaim_floors.go b/pkg/controller/jobframework/reclaim_floors.go
 index 940759f58..dffeff940 100644
 --- a/pkg/controller/jobframework/reclaim_floors.go
@@ -479,7 +516,7 @@ index 940759f58..dffeff940 100644
 +	floors, _ = workloadslicing.ExpandToSplitEntries(wl.Spec.PodSets, floors, nil)
  	workload.SetReclaimMinCounts(wl, floors)
 diff --git a/pkg/controller/jobframework/reconciler.go b/pkg/controller/jobframework/reconciler.go
-index b54da5199..5e4498923 100644
+index 4fc8b96f1..1dfe7c766 100644
 --- a/pkg/controller/jobframework/reconciler.go
 +++ b/pkg/controller/jobframework/reconciler.go
 @@ -2352,2 +2352,10 @@ func ConstructWorkload(ctx context.Context, c client.Client, job GenericJob, lab
@@ -493,18 +530,18 @@ index b54da5199..5e4498923 100644
 +		}
 +	}
  	extra := ""
-@@ -2635,3 +2643,3 @@ func getPodSetsInfoFromStatus(ctx context.Context, c client.Client, w *kueue.Wor
+@@ -2642,3 +2650,3 @@ func getPodSetsInfoFromStatus(ctx context.Context, c client.Client, w *kueue.Wor
  	}
 -	return podSetsInfo, nil
 +	return withoutSplitEntries(w, podSetsInfo), nil
  }
-@@ -2927,3 +2935,3 @@ func GetPodSetsInfoFromWorkload(wl *kueue.Workload) []podset.PodSetInfo {
+@@ -2934,3 +2942,3 @@ func GetPodSetsInfoFromWorkload(wl *kueue.Workload) []podset.PodSetInfo {
  
 -	return slices.Map(wl.Spec.PodSets, podset.FromPodSet)
 +	return withoutSplitEntries(wl, slices.Map(wl.Spec.PodSets, podset.FromPodSet))
  }
 diff --git a/pkg/controller/jobs/raycluster/elastic_template_restamp.go b/pkg/controller/jobs/raycluster/elastic_template_restamp.go
-index fa1e8b26a..ce7b03356 100644
+index a36a97454..2ec783ca4 100644
 --- a/pkg/controller/jobs/raycluster/elastic_template_restamp.go
 +++ b/pkg/controller/jobs/raycluster/elastic_template_restamp.go
 @@ -24,2 +24,3 @@ import (
@@ -733,7 +770,7 @@ index 896138453..7a17fb5c3 100644
 +	replicas := max(min(current, (target+hosts-1)/hosts), minReplicas)
  	changed := false
 diff --git a/pkg/controller/jobs/rayjob/rayjob_webhook.go b/pkg/controller/jobs/rayjob/rayjob_webhook.go
-index 91fca9e04..6489d105d 100644
+index 91fca9e04..3462cda6b 100644
 --- a/pkg/controller/jobs/rayjob/rayjob_webhook.go
 +++ b/pkg/controller/jobs/rayjob/rayjob_webhook.go
 @@ -22,2 +22,4 @@ import (
@@ -751,18 +788,16 @@ index 91fca9e04..6489d105d 100644
  	"sigs.k8s.io/kueue/pkg/util/webhook"
 +	"sigs.k8s.io/kueue/pkg/workloadslicing"
  )
-@@ -77,3 +82,3 @@ func SetupRayJobWebhook(mgr ctrl.Manager, opts ...jobframework.Option) error {
- 
--// +kubebuilder:webhook:path=/mutate-ray-io-v1-rayjob,mutating=true,failurePolicy=fail,sideEffects=None,groups=ray.io,resources=rayjobs,verbs=create,versions=v1,name=mrayjob.kb.io,admissionReviewVersions=v1
-+// +kubebuilder:webhook:path=/mutate-ray-io-v1-rayjob,mutating=true,failurePolicy=fail,sideEffects=None,groups=ray.io,resources=rayjobs,verbs=create;update,versions=v1,name=mrayjob.kb.io,admissionReviewVersions=v1
- 
-@@ -86,2 +91,5 @@ func (w *RayJobWebhook) Default(ctx context.Context, obj *rayv1.RayJob) error {
+@@ -86,2 +91,8 @@ func (w *RayJobWebhook) Default(ctx context.Context, obj *rayv1.RayJob) error {
  	log.V(5).Info("Applying defaults")
 +	if req, err := admission.RequestFromContext(ctx); err == nil && req.Operation == admissionv1.Update {
-+		return w.restampElasticTemplates(ctx, obj)
++		if features.Enabled(features.ElasticJobsViaWorkloadSlicesRayTemplateRestamp) {
++			return w.restampElasticTemplates(ctx, obj)
++		}
++		return nil
 +	}
  	if err := w.integrationManager.ApplyDefaultLocalQueue(ctx, w.client, job.Object(), w.queues.DefaultLocalQueueExist, w.managedJobsNamespaceSelector); err != nil {
-@@ -98,2 +106,58 @@ func (w *RayJobWebhook) Default(ctx context.Context, obj *rayv1.RayJob) error {
+@@ -98,2 +109,58 @@ func (w *RayJobWebhook) Default(ctx context.Context, obj *rayv1.RayJob) error {
  	}
 +
 +	if isAnElasticJob(obj) && job.Spec.RayClusterSpec != nil {
@@ -822,18 +857,18 @@ index 91fca9e04..6489d105d 100644
 +	}
  	return nil
 diff --git a/pkg/features/kube_features.go b/pkg/features/kube_features.go
-index 1dfa9f173..5ff0e9d65 100644
+index 3b6923eda..dfd50c40d 100644
 --- a/pkg/features/kube_features.go
 +++ b/pkg/features/kube_features.go
-@@ -203,2 +203,3 @@ const (
+@@ -218,2 +218,3 @@ const (
  	ElasticJobsViaWorkloadSlicesForSparkApplication featuregate.Feature = "ElasticJobsViaWorkloadSlicesForSparkApplication"
-+	ElasticJobsViaWorkloadSlicesFlavorSplit featuregate.Feature = "ElasticJobsViaWorkloadSlicesFlavorSplit"
++	ElasticJobsViaWorkloadSlicesFlavorSplit         featuregate.Feature = "ElasticJobsViaWorkloadSlicesFlavorSplit"
  
-@@ -1137,2 +1138,3 @@ var defaultFeatureGateDependencies = map[featuregate.Feature][]featuregate.Featu
+@@ -1157,2 +1158,3 @@ var defaultFeatureGateDependencies = map[featuregate.Feature][]featuregate.Featu
  	ElasticJobsViaWorkloadSlicesFlavorChangeFromZero:    {ElasticJobsViaWorkloadSlices},
-+	ElasticJobsViaWorkloadSlicesFlavorSplit:             {ElasticJobsViaWorkloadSlicesFlavorChangeFromZero},
++	ElasticJobsViaWorkloadSlicesFlavorSplit:             {ElasticJobsViaWorkloadSlicesFlavorChangeFromZero, ElasticJobsViaWorkloadSlicesFlavorPlacement},
  	MultiKueueRayInTreeAutoscaling:                      {MultiKueue, ElasticJobsViaWorkloadSlices, SkipChildJobSuspension},
-@@ -1251,2 +1253,5 @@ var defaultVersionedFeatureGates = map[featuregate.Feature]featuregate.Versioned
+@@ -1276,2 +1278,5 @@ var defaultVersionedFeatureGates = map[featuregate.Feature]featuregate.Versioned
  	},
 +	ElasticJobsViaWorkloadSlicesFlavorSplit: {
 +		{Version: version.MustParse("0.20"), Default: false, PreRelease: featuregate.Alpha},
@@ -1308,7 +1343,7 @@ index 000000000..bfff290a4
 +	return changed
 +}
 diff --git a/pkg/workloadslicing/manager.go b/pkg/workloadslicing/manager.go
-index 7d7f024e9..0050ad191 100644
+index 7d7f024e9..d7f41f415 100644
 --- a/pkg/workloadslicing/manager.go
 +++ b/pkg/workloadslicing/manager.go
 @@ -23,6 +23,9 @@ import (
@@ -1362,18 +1397,18 @@ index 7d7f024e9..0050ad191 100644
  		if !jobPodSetsCounts.HasSamePodSetKeys(selectedCounts) {
 @@ -194,2 +217,5 @@ func (r *Manager) EnsureWorkloadSlices(
  		if jobPodSetsCounts.EqualTo(selectedCounts) {
-+			if err := r.splitRefusedProbe(ctx, jobObject, workloads, selectedWorkload); err != nil {
++			if err := r.splitRefusedProbe(ctx, jobObject, workloads, selectedWorkload, options); err != nil {
 +				return nil, true, err
 +			}
  			return selectedWorkload, true, nil
-@@ -236,2 +262,40 @@ func (r *Manager) EnsureWorkloadSlices(
+@@ -236,2 +262,48 @@ func (r *Manager) EnsureWorkloadSlices(
  
 +// splitRefusedProbe moves the growth of the pending replacement probe to split entries when
 +// the scheduler refused it, so the added pods may run on another flavor than the running pods
 +// of their PodSet (see SplitGrowth). It needs ElasticJobsViaWorkloadSlicesFlavorSplit; the
 +// rest of the flavor-split handling follows the split entries, so turning the gate off
 +// strands no pod.
-+func (r *Manager) splitRefusedProbe(ctx context.Context, jobObject client.Object, workloads []kueue.Workload, probe *kueue.Workload) error {
++func (r *Manager) splitRefusedProbe(ctx context.Context, jobObject client.Object, workloads []kueue.Workload, probe *kueue.Workload, options ensureOptions) error {
 +	if !features.Enabled(features.ElasticJobsViaWorkloadSlicesFlavorSplit) {
 +		return nil
 +	}
@@ -1386,6 +1421,14 @@ index 7d7f024e9..0050ad191 100644
 +	return retry.RetryOnConflict(retry.DefaultRetry, func() error {
 +		if !splitTriedProbe(probe, replaced) {
 +			return nil
++		}
++		recordedSteps := workload.PodSetCountSteps(probe)
++		for name, step := range options.requiredSplitSteps {
++			if step > 1 && recordedSteps[name] != step {
++				ctrl.LoggerFrom(ctx).V(2).Info("Skipping flavor split because recorded whole-replica step does not match required step",
++					"workload", workload.Key(probe), "podSet", name, "recordedStep", recordedSteps[name], "requiredStep", step)
++				return nil
++			}
 +		}
 +		split := probe.DeepCopy()
 +		if !SplitGrowth(split, replaced, partialScaleUpEnabled(jobObject)) {
@@ -1408,10 +1451,29 @@ index 7d7f024e9..0050ad191 100644
 +
  // refreshFloors brings the reclaim floor and step annotations of every slice up to the
 diff --git a/pkg/workloadslicing/podset_steps.go b/pkg/workloadslicing/podset_steps.go
-index 75a0b7a6e..716a16953 100644
+index 75a0b7a6e..df4693df4 100644
 --- a/pkg/workloadslicing/podset_steps.go
 +++ b/pkg/workloadslicing/podset_steps.go
-@@ -54,6 +54,7 @@ func (o *ensureOptions) apply(wl *kueue.Workload) bool {
+@@ -28,6 +28,7 @@ type EnsureOption func(*ensureOptions)
+ type ensureOptions struct {
+-	steps         workload.PodSetsCounts
+-	refreshSteps  bool
+-	floors        workload.PodSetsCounts
+-	refreshFloors bool
++	steps              workload.PodSetsCounts
++	refreshSteps       bool
++	requiredSplitSteps workload.PodSetsCounts
++	floors             workload.PodSetsCounts
++	refreshFloors      bool
+ }
+@@ -42,2 +43,6 @@ func WithPodSetCountSteps(steps workload.PodSetsCounts) EnsureOption {
+ 
++func WithRequiredSplitSteps(steps workload.PodSetsCounts) EnsureOption {
++	return func(o *ensureOptions) { o.requiredSplitSteps = steps }
++}
++
+ func newEnsureOptions(opts []EnsureOption) ensureOptions {
+@@ -54,6 +59,7 @@ func (o *ensureOptions) apply(wl *kueue.Workload) bool {
  	changed := false
 +	floors, steps := ExpandToSplitEntries(wl.Spec.PodSets, o.floorsFor(wl), o.steps)
  	if o.refreshSteps {
@@ -1421,7 +1483,7 @@ index 75a0b7a6e..716a16953 100644
 +		want := workload.FormatPodSetCounts(steps)
 +		if len(steps) == 0 {
  			want = ""
-@@ -73,3 +74,2 @@ func (o *ensureOptions) apply(wl *kueue.Workload) bool {
+@@ -73,3 +79,2 @@ func (o *ensureOptions) apply(wl *kueue.Workload) bool {
  	if o.refreshFloors {
 -		floors := o.floorsFor(wl)
  		current := wl.Annotations[constants.ReclaimMinCountsAnnotation]
@@ -1978,7 +2040,7 @@ index 000000000..ca0704dc4
 +	}
 +}
 diff --git a/pkg/controller/jobs/raycluster/partial_stop_test.go b/pkg/controller/jobs/raycluster/partial_stop_test.go
-index 60a0d2135..50264481b 100644
+index 4bb851307..cfa548dfc 100644
 --- a/pkg/controller/jobs/raycluster/partial_stop_test.go
 +++ b/pkg/controller/jobs/raycluster/partial_stop_test.go
 @@ -20,2 +20,3 @@ package raycluster
@@ -2413,6 +2475,92 @@ index 60a0d2135..50264481b 100644
 +		})
 +	}
 +}
+diff --git a/pkg/controller/jobs/rayjob/patch_gates_test.go b/pkg/controller/jobs/rayjob/patch_gates_test.go
+new file mode 100644
+index 000000000..d99578faf
+--- /dev/null
++++ b/pkg/controller/jobs/rayjob/patch_gates_test.go
+@@ -0,0 +1,80 @@
++/*
++Copyright The Kubernetes Authors.
++
++Licensed under the Apache License, Version 2.0 (the "License");
++you may not use this file except in compliance with the License.
++You may obtain a copy of the License at
++
++    http://www.apache.org/licenses/LICENSE-2.0
++
++Unless required by applicable law or agreed to in writing, software
++distributed under the License is distributed on an "AS IS" BASIS,
++WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++See the License for the specific language governing permissions and
++limitations under the License.
++*/
++
++// Tests that the optional RayJob update webhook leaves objects unchanged when disabled.
++package rayjob
++
++import (
++	"context"
++	"testing"
++	"time"
++
++	"github.com/google/go-cmp/cmp"
++	admissionv1 "k8s.io/api/admission/v1"
++	corev1 "k8s.io/api/core/v1"
++	"sigs.k8s.io/controller-runtime/pkg/webhook/admission"
++
++	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
++	"sigs.k8s.io/kueue/pkg/constants"
++	"sigs.k8s.io/kueue/pkg/controller/core/indexer"
++	"sigs.k8s.io/kueue/pkg/features"
++	utiltesting "sigs.k8s.io/kueue/pkg/util/testing"
++	utiltestingapi "sigs.k8s.io/kueue/pkg/util/testing/v1beta2"
++	testingray "sigs.k8s.io/kueue/pkg/util/testingjobs/rayjob"
++	"sigs.k8s.io/kueue/pkg/workloadslicing"
++)
++
++func TestRayJobUpdateIsUnchangedWhenRestampGateOff(t *testing.T) {
++	features.SetFeatureGateDuringTest(t, features.ElasticJobsViaWorkloadSlicesRayTemplateRestamp, false)
++	ctx := admission.NewContextWithRequest(context.Background(), admission.Request{AdmissionRequest: admissionv1.AdmissionRequest{Operation: admissionv1.Update}})
++	job := testingray.MakeJob("job", "ns").Obj()
++	job.Annotations = map[string]string{workloadslicing.EnabledAnnotationKey: workloadslicing.EnabledAnnotationValue}
++	original := job.DeepCopy()
++	if err := (&RayJobWebhook{}).Default(ctx, job); err != nil {
++		t.Fatal(err)
++	}
++	if diff := cmp.Diff(original, job); diff != "" {
++		t.Errorf("gate-off update changed the object (-want,+got): %s", diff)
++	}
++}
++
++func TestRayJobUpdateRestampsTemplatesWhenGateOn(t *testing.T) {
++	features.SetFeatureGateDuringTest(t, features.ElasticJobsViaWorkloadSlicesRayTemplateRestamp, true)
++	ctx := admission.NewContextWithRequest(context.Background(), admission.Request{AdmissionRequest: admissionv1.AdmissionRequest{Operation: admissionv1.Update}})
++	job := testingray.MakeJob("job", "ns").Suspend(false).Obj()
++	job.UID = "job-uid"
++	job.Annotations = map[string]string{workloadslicing.EnabledAnnotationKey: workloadslicing.EnabledAnnotationValue}
++	wl := utiltestingapi.MakeWorkload("origin", "ns").
++		ControllerReference(gvk, job.Name, string(job.UID)).
++		Annotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
++		ReserveQuotaAt(utiltestingapi.MakeAdmission("cq").Obj(), time.Now()).Obj()
++	cl := utiltesting.NewClientBuilder().WithObjects(wl).
++		WithIndex(&kueue.Workload{}, indexer.OwnerReferenceIndexKey(gvk), indexer.WorkloadOwnerIndexFunc(gvk)).Build()
++	if err := (&RayJobWebhook{client: cl}).Default(ctx, job); err != nil {
++		t.Fatal(err)
++	}
++	for name, template := range map[string]*corev1.PodTemplateSpec{
++		"head":            &job.Spec.RayClusterSpec.HeadGroupSpec.Template,
++		"workers-group-0": &job.Spec.RayClusterSpec.WorkerGroupSpecs[0].Template,
++	} {
++		if got := template.Annotations[kueue.WorkloadSliceNameAnnotation]; got != "origin" {
++			t.Errorf("%s slice = %q, want origin", name, got)
++		}
++		if got := template.Labels[constants.PodSetLabel]; got != name {
++			t.Errorf("%s pod set = %q", name, got)
++		}
++	}
++}
 diff --git a/pkg/controller/jobs/rayjob/rayjob_webhook_test.go b/pkg/controller/jobs/rayjob/rayjob_webhook_test.go
 index 714365bc6..ef53695e7 100644
 --- a/pkg/controller/jobs/rayjob/rayjob_webhook_test.go
@@ -2455,6 +2603,24 @@ index 714365bc6..ef53695e7 100644
 +		}
 +	}
 +}
+diff --git a/pkg/features/kube_features_test.go b/pkg/features/kube_features_test.go
+index fded7dbda..79f3d0a87 100644
+--- a/pkg/features/kube_features_test.go
++++ b/pkg/features/kube_features_test.go
+@@ -329,2 +329,13 @@ func TestFeatureGateDependencies(t *testing.T) {
+ 
++		"ElasticJobsViaWorkloadSlicesFlavorSplit: rejects missing ElasticJobsViaWorkloadSlicesFlavorPlacement": {
++			feature: ElasticJobsViaWorkloadSlicesFlavorSplit,
++			set:     map[string]bool{string(ElasticJobsViaWorkloadSlicesFlavorSplit): true, string(ElasticJobsViaWorkloadSlicesFlavorPlacement): false, string(ElasticJobsViaWorkloadSlicesFlavorChangeFromZero): true},
++			wantErr: cmpopts.AnyError,
++		},
++		"ElasticJobsViaWorkloadSlicesFlavorSplit: accepts ElasticJobsViaWorkloadSlicesFlavorPlacement": {
++			feature:     ElasticJobsViaWorkloadSlicesFlavorSplit,
++			set:         map[string]bool{string(ElasticJobsViaWorkloadSlicesFlavorSplit): true, string(ElasticJobsViaWorkloadSlicesFlavorPlacement): true, string(ElasticJobsViaWorkloadSlicesFlavorChangeFromZero): true},
++			wantEnabled: map[featuregate.Feature]bool{ElasticJobsViaWorkloadSlicesFlavorSplit: true},
++		},
++
+ 		// AdmissionFairSharingAnchorAtQuotaReservation only does anything while AdmissionFairSharing
 diff --git a/pkg/scheduler/flavorassigner/flavor_split_test.go b/pkg/scheduler/flavorassigner/flavor_split_test.go
 new file mode 100644
 index 000000000..dd5ac5a98
@@ -2864,10 +3030,10 @@ index 000000000..01a2bd98f
 +}
 diff --git a/pkg/workloadslicing/flavor_split_test.go b/pkg/workloadslicing/flavor_split_test.go
 new file mode 100644
-index 000000000..703a5d8ac
+index 000000000..a82b1c4a7
 --- /dev/null
 +++ b/pkg/workloadslicing/flavor_split_test.go
-@@ -0,0 +1,561 @@
+@@ -0,0 +1,570 @@
 +/*
 +Copyright The Kubernetes Authors.
 +
@@ -3249,9 +3415,10 @@ index 000000000..703a5d8ac
 +		return p.Obj()
 +	}
 +	cases := map[string]struct {
-+		gate     bool
-+		objs     []client.Object
-+		jobCount int32
++		gate          bool
++		requiredSteps workload.PodSetsCounts
++		objs          []client.Object
++		jobCount      int32
 +		// wantName is the slice EnsureWorkloadSlices returns, "" for a new one.
 +		wantName   string
 +		wantCounts workload.PodSetsCounts
@@ -3304,6 +3471,14 @@ index 000000000..703a5d8ac
 +			jobCount:   12,
 +			wantName:   "probe",
 +			wantCounts: workload.PodSetsCounts{"workers": 8, "workers--2": 4},
++		},
++		"a multihost probe without recorded steps is not split": {
++			gate:          true,
++			requiredSteps: workload.PodSetsCounts{"workers": 2},
++			objs:          []client.Object{slice(plainPodSet("workers", 8)).Obj(), refused(plainPodSet("workers", 12))},
++			jobCount:      12,
++			wantName:      "probe",
++			wantCounts:    workload.PodSetsCounts{"workers": 12},
 +		},
 +		"a refused probe is left alone with the gate off": {
 +			objs: []client.Object{
@@ -3380,7 +3555,7 @@ index 000000000..703a5d8ac
 +			manager := Manager{Client: clnt, Clock: testingclock.NewFakeClock(now)}
 +			jobPodSets := []kueue.PodSet{plainPodSet("workers", int(tc.jobCount))}
 +
-+			got, compatible, err := manager.EnsureWorkloadSlices(ctx, jobPodSets, job, testJobGVK)
++			got, compatible, err := manager.EnsureWorkloadSlices(ctx, jobPodSets, job, testJobGVK, WithRequiredSplitSteps(tc.requiredSteps))
 +			if err != nil || !compatible {
 +				t.Fatalf("EnsureWorkloadSlices() compatible = %v, error = %v", compatible, err)
 +			}

@@ -11,7 +11,7 @@ JOBSET_UPSTREAM="$(awk '$1 == "sigs.k8s.io/jobset" { print $2; exit }' "$ROOT/th
 KUBERAY_UPSTREAM="${KUBERAY_UPSTREAM:-$(source "$ROOT/patches/kuberay/upstream.env"; printf '%s' "$KUBERAY_UPSTREAM")}"
 KARPENTER_UPSTREAM="${KARPENTER_UPSTREAM:-v1.15.1}"
 KUEUE_LOG_LEVEL="${KUEUE_LOG_LEVEL:-}"
-KUEUE_FEATURE_GATES="${KUEUE_FEATURE_GATES:-ConcurrentAdmission=true,ElasticJobsViaWorkloadSlicesWithPartialReplicaScaleUp=true,ElasticJobsViaWorkloadSlicesFlavorChangeFromZero=true,PartialPreemption=false,PartialWorkerPreemption=true,ElasticJobsViaWorkloadSlicesFlavorSplit=true,KarpenterAdmissionCheck=true,VisibilityOnDemand=true,PreSubmissionSimulator=true,RestoreJobSetChildTemplates=true}"
+KUEUE_FEATURE_GATES="${KUEUE_FEATURE_GATES:-ConcurrentAdmission=true,ElasticJobsViaWorkloadSlices=true,TopologyAwareScheduling=true,ElasticJobsViaWorkloadSlicesWithPartialReplicaScaleUp=true,ElasticJobsViaWorkloadSlicesFlavorChangeFromZero=true,ElasticJobsViaWorkloadSlicesMinCountSync=true,ElasticJobsViaWorkloadSlicesWholeReplicaSteps=true,ElasticJobsViaWorkloadSlicesRayTemplateRestamp=true,ElasticJobsViaWorkloadSlicesFlavorPlacement=true,TASPreemptionRetry=true,TASNonTASFlavorFallback=true,PartialPreemption=false,ReclaimablePods=true,PartialWorkerPreemption=true,ElasticJobsViaWorkloadSlicesFlavorSplit=true,KarpenterAdmissionCheck=true,VisibilityOnDemand=true,PreSubmissionSimulator=true,RestoreJobSetChildTemplates=true}"
 case ",$KUEUE_FEATURE_GATES," in
   *,RestoreJobSetChildTemplates=*) ;;
   *) KUEUE_FEATURE_GATES="$KUEUE_FEATURE_GATES,RestoreJobSetChildTemplates=true" ;;
@@ -122,39 +122,11 @@ curl -sL "https://github.com/kubernetes-sigs/kueue/releases/download/$KUEUE_UPST
       -e "s| - /manager| - /ko-app/kueue|g" | \
   kubectl apply --server-side --force-conflicts -f -
 
-cat << EOF | kubectl apply --server-side --force-conflicts -f -
-apiVersion: rbac.authorization.k8s.io/v1
-kind: ClusterRole
-metadata:
-  name: kueue-karpenter-nodeclaims
-rules:
-- apiGroups: ["karpenter.sh"]
-  resources: ["nodeclaims"]
-  verbs: ["get", "list", "create", "patch", "delete"]
-- apiGroups: ["karpenter.sh"]
-  resources: ["nodepools"]
-  verbs: ["get"]
-- apiGroups: [""]
-  resources: ["nodes"]
-  verbs: ["patch"]
----
-apiVersion: rbac.authorization.k8s.io/v1
-kind: ClusterRoleBinding
-metadata:
-  name: kueue-karpenter-nodeclaims
-roleRef:
-  apiGroup: rbac.authorization.k8s.io
-  kind: ClusterRole
-  name: kueue-karpenter-nodeclaims
-subjects:
-- kind: ServiceAccount
-  name: kueue-controller-manager
-  namespace: kueue-system
-EOF
-
 # Apply patched generated manager role
-bash build/kueue/install-rbac.sh
+KUEUE_FEATURE_GATES="$KUEUE_FEATURE_GATES" bash build/kueue/install-rbac.sh
 
+case ",$KUEUE_FEATURE_GATES," in
+  *,ElasticJobsViaWorkloadSlicesRayTemplateRestamp=true,*)
 # Register RayCluster webhook for UPDATE operations
 raycluster_webhook=$(kubectl get mutatingwebhookconfiguration kueue-mutating-webhook-configuration -o jsonpath='{.webhooks[*].name}' |
   awk '{for (i = 1; i <= NF; i++) if ($i == "mraycluster.kb.io") print i - 1}')
@@ -166,6 +138,9 @@ if [ -n "$rayjob_webhook" ]; then
   kubectl patch mutatingwebhookconfiguration kueue-mutating-webhook-configuration --type=json \
     -p '[{"op":"add","path":"/webhooks/'"$rayjob_webhook"'/rules/0/operations/-","value":"UPDATE"}]'
 fi
+
+  ;;
+esac
 
 echo "Enabling Kueue feature gates: $KUEUE_FEATURE_GATES"
 KUEUE_ARG_PATCH='{"op":"add","path":"/spec/template/spec/containers/0/args/-","value":"--feature-gates='"$KUEUE_FEATURE_GATES"'"}'

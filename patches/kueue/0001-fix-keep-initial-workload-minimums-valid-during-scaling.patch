@@ -5,14 +5,32 @@ Subject: [PATCH] fix: keep initial workload minimums valid during scaling
 
 Initial pending elastic workloads can retain stale minimum counts when the job changes size. A previously admitted workload can also become invalid if it shrinks below its minimum while awaiting readmission.
 
-Synchronize first-admission minimums with the job and cap readmission minimums at the current count. Upstream handles admitted and replacement scale-down.
+Synchronize first-admission minimums with the job and cap readmission minimums at the current count. Upstream handles admitted and replacement scale-down. Enable this behavior with ElasticJobsViaWorkloadSlicesMinCountSync.
 ---
+diff --git a/pkg/features/kube_features.go b/pkg/features/kube_features.go
+index 49b6cf751..ee2dc0ba4 100644
+--- a/pkg/features/kube_features.go
++++ b/pkg/features/kube_features.go
+@@ -30,2 +30,5 @@ import (
+ const (
++	// ElasticJobsViaWorkloadSlicesMinCountSync updates minimum counts on pending elastic slices.
++	ElasticJobsViaWorkloadSlicesMinCountSync featuregate.Feature = "ElasticJobsViaWorkloadSlicesMinCountSync"
++
+ 	// owner: @trasc
+@@ -1117,2 +1120,3 @@ func init() {
+ var defaultFeatureGateDependencies = map[featuregate.Feature][]featuregate.Feature{
++	ElasticJobsViaWorkloadSlicesMinCountSync:            {ElasticJobsViaWorkloadSlices},
+ 	TASResidualPodAccounting:                            {TopologyAwareScheduling},
+@@ -1165,2 +1169,3 @@ var defaultFeatureGateDependencies = map[featuregate.Feature][]featuregate.Featu
+ var defaultVersionedFeatureGates = map[featuregate.Feature]featuregate.VersionedSpecs{
++	ElasticJobsViaWorkloadSlicesMinCountSync: {{Version: version.MustParse("0.21"), Default: false, PreRelease: featuregate.Alpha}},
+ 	PartialAdmission: {
 diff --git a/pkg/workloadslicing/initial_min_counts.go b/pkg/workloadslicing/initial_min_counts.go
 new file mode 100644
-index 000000000..241041de5
+index 000000000..b882d8ddf
 --- /dev/null
 +++ b/pkg/workloadslicing/initial_min_counts.go
-@@ -0,0 +1,46 @@
+@@ -0,0 +1,50 @@
 +/*
 +Copyright The Kubernetes Authors.
 +
@@ -33,11 +51,15 @@ index 000000000..241041de5
 +
 +import (
 +	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
++	"sigs.k8s.io/kueue/pkg/features"
 +	"sigs.k8s.io/kueue/pkg/workload"
 +)
 +
 +// syncInitialMinCounts updates an initial slice before admission or readmission.
 +func syncInitialMinCounts(wl *kueue.Workload, jobPodSets []kueue.PodSet) {
++	if !features.Enabled(features.ElasticJobsViaWorkloadSlicesMinCountSync) {
++		return
++	}
 +	if workload.HasQuotaReservation(wl) || workload.IsAdmitted(wl) || ScaledUp(wl) {
 +		return
 +	}
@@ -63,37 +85,41 @@ diff --git a/pkg/workloadslicing/manager.go b/pkg/workloadslicing/manager.go
 index 18edf762b..baec8455f 100644
 --- a/pkg/workloadslicing/manager.go
 +++ b/pkg/workloadslicing/manager.go
-@@ -116,6 +116,7 @@ func (r *Manager) EnsureWorkloadSlices(
- 		// b. It's a scale-down event.
- 		if !workload.HasQuotaReservation(wl) || ScaledDown(wlPodSetsCounts, jobPodSetsCounts) {
+@@ -118,2 +118,3 @@ func (r *Manager) EnsureWorkloadSlices(
  			workload.ApplyPodSetCounts(wl, jobPodSetsCounts)
 +			syncInitialMinCounts(wl, jobPodSets)
  			if err := r.Client.Update(ctx, wl); err != nil {
- 				return nil, true, fmt.Errorf("failed to update workload's pod sets counts: %w", err)
- 			}
-@@ -154,6 +155,7 @@ func (r *Manager) EnsureWorkloadSlices(
- 
- 		if !workload.HasQuotaReservation(selectedWorkload) || ScaledDown(selectedCounts, jobPodSetsCounts) {
+@@ -156,2 +157,3 @@ func (r *Manager) EnsureWorkloadSlices(
  			workload.ApplyPodSetCounts(selectedWorkload, jobPodSetsCounts)
 +			syncInitialMinCounts(selectedWorkload, jobPodSets)
  			if err := r.Client.Update(ctx, selectedWorkload); err != nil {
- 				return nil, true, fmt.Errorf("failed to update workload pod set counts: %w", err)
- 			}
+diff --git a/pkg/features/kube_features_test.go b/pkg/features/kube_features_test.go
+index 1b3ca19ab..1d3f30981 100644
+--- a/pkg/features/kube_features_test.go
++++ b/pkg/features/kube_features_test.go
+@@ -274,2 +274,13 @@ func TestFeatureGateDependencies(t *testing.T) {
+ 	}{
++		"ElasticJobsViaWorkloadSlicesMinCountSync: rejects missing ElasticJobsViaWorkloadSlices": {
++			feature: ElasticJobsViaWorkloadSlicesMinCountSync,
++			set:     map[string]bool{string(ElasticJobsViaWorkloadSlicesMinCountSync): true, string(ElasticJobsViaWorkloadSlices): false},
++			wantErr: cmpopts.AnyError,
++		},
++		"ElasticJobsViaWorkloadSlicesMinCountSync: accepts ElasticJobsViaWorkloadSlices": {
++			feature:     ElasticJobsViaWorkloadSlicesMinCountSync,
++			set:         map[string]bool{string(ElasticJobsViaWorkloadSlicesMinCountSync): true, string(ElasticJobsViaWorkloadSlices): true},
++			wantEnabled: map[featuregate.Feature]bool{ElasticJobsViaWorkloadSlicesMinCountSync: true},
++		},
++
+ 		// AdmissionFairSharingAnchorAtQuotaReservation only does anything while AdmissionFairSharing
 diff --git a/pkg/webhooks/workload_webhook_test.go b/pkg/webhooks/workload_webhook_test.go
 index 14fca7265..34a78624b 100644
 --- a/pkg/webhooks/workload_webhook_test.go
 +++ b/pkg/webhooks/workload_webhook_test.go
-@@ -2073,6 +2073,7 @@ func TestValidateWorkloadUpdateScaleDownMinCount(t *testing.T) {
- 		newCount              int32
- 		newMinCount           *int32
+@@ -2075,2 +2075,3 @@ func TestValidateWorkloadUpdateScaleDownMinCount(t *testing.T) {
  		disablePartialScaleUp bool
 +		disableElasticJobs    bool
  		nonElastic            bool
- 		quotaReservedOnly     bool
- 		changeTemplate        bool
-@@ -2088,6 +2089,20 @@ func TestValidateWorkloadUpdateScaleDownMinCount(t *testing.T) {
- 			newCount:    0,
- 			newMinCount: new(int32(0)),
+@@ -2090,2 +2091,16 @@ func TestValidateWorkloadUpdateScaleDownMinCount(t *testing.T) {
  		},
 +		"preserve a minimum below the new count": {
 +			oldMinCount: new(int32(2)), newCount: 3, newMinCount: new(int32(2)),
@@ -110,36 +136,24 @@ index 14fca7265..34a78624b 100644
 +		},
 +		"reject adding a minimum": {newCount: 1, newMinCount: new(int32(1)), wantImmutable: true},
  		"reject changing the minimum without scaling down": {
- 			oldMinCount:   new(int32(4)),
- 			newCount:      4,
-@@ -2118,6 +2133,9 @@ func TestValidateWorkloadUpdateScaleDownMinCount(t *testing.T) {
- 			changeTemplate: true,
- 			wantImmutable:  true,
+@@ -2120,2 +2135,5 @@ func TestValidateWorkloadUpdateScaleDownMinCount(t *testing.T) {
  		},
 +		"reject scale-down with elastic jobs disabled": {
 +			oldMinCount: new(int32(4)), newCount: 1, newMinCount: new(int32(1)), disableElasticJobs: true, wantImmutable: true,
 +		},
  		"reject capping a stored minimum with partial scale-up disabled": {
- 			oldMinCount:           new(int32(4)),
- 			newCount:              1,
-@@ -2143,8 +2161,8 @@ func TestValidateWorkloadUpdateScaleDownMinCount(t *testing.T) {
- 	for name, tc := range testCases {
- 		t.Run(name, func(t *testing.T) {
+@@ -2145,4 +2163,4 @@ func TestValidateWorkloadUpdateScaleDownMinCount(t *testing.T) {
  			features.SetFeatureGatesDuringTest(t, map[featuregate.Feature]bool{
 -				features.ElasticJobsViaWorkloadSlices:                          true,
 -				features.ElasticJobsViaWorkloadSlicesWithPartialReplicaScaleUp: !tc.disablePartialScaleUp,
 +				features.ElasticJobsViaWorkloadSlices:                          !tc.disableElasticJobs,
 +				features.ElasticJobsViaWorkloadSlicesWithPartialReplicaScaleUp: !tc.disablePartialScaleUp && !tc.disableElasticJobs,
  			})
- 			now := time.Now()
- 			workloadBuilder := utiltestingapi.MakeWorkload(testWorkloadName, testWorkloadNamespace).
 diff --git a/pkg/workload/podsetscounts_test.go b/pkg/workload/podsetscounts_test.go
 index ad061a132..da0070c40 100644
 --- a/pkg/workload/podsetscounts_test.go
 +++ b/pkg/workload/podsetscounts_test.go
-@@ -378,6 +378,22 @@ func TestApplyPodSetCounts(t *testing.T) {
- 				},
- 			},
+@@ -380,2 +380,18 @@ func TestApplyPodSetCounts(t *testing.T) {
  		},
 +		"preserve minimums on growth and unchanged pod sets": {
 +			args: args{
@@ -158,31 +172,85 @@ index ad061a132..da0070c40 100644
 +			).Obj(),
 +		},
  		"cap minimums only when necessary": {
- 			args: args{
- 				wl: elasticWorkload.Clone().PodSets(
+diff --git a/pkg/workloadslicing/initial_min_counts_gate_test.go b/pkg/workloadslicing/initial_min_counts_gate_test.go
+new file mode 100644
+index 000000000..4e0f38329
+--- /dev/null
++++ b/pkg/workloadslicing/initial_min_counts_gate_test.go
+@@ -0,0 +1,60 @@
++/*
++Copyright The Kubernetes Authors.
++
++Licensed under the Apache License, Version 2.0 (the "License");
++you may not use this file except in compliance with the License.
++You may obtain a copy of the License at
++
++    http://www.apache.org/licenses/LICENSE-2.0
++
++Unless required by applicable law or agreed to in writing, software
++distributed under the License is distributed on an "AS IS" BASIS,
++WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++See the License for the specific language governing permissions and
++limitations under the License.
++*/
++
++// Tests the minimum-count behavior when the patch gate is disabled.
++package workloadslicing
++
++import (
++	"testing"
++	"time"
++
++	corev1 "k8s.io/api/core/v1"
++	"k8s.io/component-base/featuregate"
++	testingclock "k8s.io/utils/clock/testing"
++
++	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
++	"sigs.k8s.io/kueue/pkg/features"
++	utiltesting "sigs.k8s.io/kueue/pkg/util/testing"
++	utiltestingapi "sigs.k8s.io/kueue/pkg/util/testing/v1beta2"
++)
++
++func TestPendingSliceScaleUpPreservesUpstreamMinimumWhenGateOff(t *testing.T) {
++	for _, tc := range []struct {
++		name    string
++		enabled bool
++		want    int32
++	}{
++		{name: "disabled", want: 4},
++		{name: "enabled", enabled: true, want: 5},
++	} {
++		t.Run(tc.name, func(t *testing.T) {
++			features.SetFeatureGatesDuringTest(t, map[featuregate.Feature]bool{features.ElasticJobsViaWorkloadSlices: true, features.ElasticJobsViaWorkloadSlicesMinCountSync: tc.enabled})
++			now := time.Now()
++			wl := utiltestingapi.MakeWorkload(testJobObject.Name+"-1", testJobObject.Namespace).OwnerReference(testJobGVK, testJobObject.Name, string(testJobObject.UID)).Annotation(EnabledAnnotationKey, EnabledAnnotationValue).Creation(now).PodSets(*utiltestingapi.MakePodSet("workers", 4).SetMinimumCount(4).Request(corev1.ResourceCPU, "1").Obj()).Obj()
++			clnt := testWorkloadClientBuilder().WithObjects(wl).Build()
++			ctx, _ := utiltesting.ContextWithLog(t)
++			manager := Manager{Client: clnt, Clock: testingclock.NewFakeClock(now)}
++			desired := []kueue.PodSet{*utiltestingapi.MakePodSet("workers", 5).SetMinimumCount(5).Request(corev1.ResourceCPU, "1").Obj()}
++			got, compatible, err := manager.EnsureWorkloadSlices(ctx, desired, testJobObject, testJobGVK)
++			if err != nil || !compatible || got == nil {
++				t.Fatalf("slice = %v, compatible = %t, error = %v", got, compatible, err)
++			}
++			if got.Spec.PodSets[0].Count != 5 || got.Spec.PodSets[0].MinCount == nil || *got.Spec.PodSets[0].MinCount != tc.want {
++				t.Fatalf("pod set = %+v, want count 5 and minimum %d", got.Spec.PodSets[0], tc.want)
++			}
++		})
++	}
++}
 diff --git a/pkg/workloadslicing/workloadslicing_test.go b/pkg/workloadslicing/workloadslicing_test.go
-index 6d7f5854b..93e239b77 100644
+index 6d7f5854b..ca7ab3a02 100644
 --- a/pkg/workloadslicing/workloadslicing_test.go
 +++ b/pkg/workloadslicing/workloadslicing_test.go
-@@ -38,6 +38,7 @@ import (
- 	"k8s.io/apimachinery/pkg/util/uuid"
- 	"k8s.io/component-base/featuregate"
+@@ -40,2 +40,3 @@ import (
  	testingclock "k8s.io/utils/clock/testing"
 +	"k8s.io/utils/ptr"
  	"sigs.k8s.io/controller-runtime/pkg/client"
- 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
- 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
-@@ -49,6 +50,7 @@ import (
- 	"sigs.k8s.io/kueue/pkg/controller/core/indexer"
- 	tasindexer "sigs.k8s.io/kueue/pkg/controller/tas/indexer"
+@@ -51,2 +52,3 @@ import (
  	"sigs.k8s.io/kueue/pkg/features"
 +	"sigs.k8s.io/kueue/pkg/resources"
  	"sigs.k8s.io/kueue/pkg/scheduler/preemption"
- 	utiltesting "sigs.k8s.io/kueue/pkg/util/testing"
- 	utiltestingapi "sigs.k8s.io/kueue/pkg/util/testing/v1beta2"
-@@ -1733,6 +1735,198 @@ func TestEnsureWorkloadSlices(t *testing.T) {
- 	}
- }
+@@ -1735,2 +1737,194 @@ func TestEnsureWorkloadSlices(t *testing.T) {
  
 +func TestEnsureWorkloadSlicesScaleDownMinCount(t *testing.T) {
 +	testCases := map[string]struct {
@@ -200,7 +268,7 @@ index 6d7f5854b..93e239b77 100644
 +	}
 +	for name, tc := range testCases {
 +		t.Run(name, func(t *testing.T) {
-+			features.SetFeatureGatesDuringTest(t, map[featuregate.Feature]bool{features.ElasticJobsViaWorkloadSlices: true, features.ElasticJobsViaWorkloadSlicesWithPartialReplicaScaleUp: true})
++			features.SetFeatureGatesDuringTest(t, map[featuregate.Feature]bool{features.ElasticJobsViaWorkloadSlices: true, features.ElasticJobsViaWorkloadSlicesWithPartialReplicaScaleUp: true, features.ElasticJobsViaWorkloadSlicesMinCountSync: true})
 +			now := time.Now()
 +			wl := utiltestingapi.MakeWorkload(testJobObject.Name+"-1", testJobObject.Namespace).
 +				OwnerReference(testJobGVK, testJobObject.Name, string(testJobObject.UID)).
@@ -295,7 +363,7 @@ index 6d7f5854b..93e239b77 100644
 +	}
 +	for name, tc := range testCases {
 +		t.Run(name, func(t *testing.T) {
-+			features.SetFeatureGatesDuringTest(t, map[featuregate.Feature]bool{features.ElasticJobsViaWorkloadSlices: true, features.ElasticJobsViaWorkloadSlicesWithPartialReplicaScaleUp: true})
++			features.SetFeatureGatesDuringTest(t, map[featuregate.Feature]bool{features.ElasticJobsViaWorkloadSlices: true, features.ElasticJobsViaWorkloadSlicesWithPartialReplicaScaleUp: true, features.ElasticJobsViaWorkloadSlicesMinCountSync: true})
 +			now := time.Now()
 +			head := utiltestingapi.MakePodSet("head", 1).Request(corev1.ResourceCPU, "1").Obj()
 +			workers := utiltestingapi.MakePodSet("workers", 4).Request(corev1.ResourceCPU, "1").Obj()
@@ -377,31 +445,23 @@ index 6d7f5854b..93e239b77 100644
 +}
 +
  func TestNormalizeActiveSlices(t *testing.T) {
- 	now := time.Now()
- 	fakeClock := testingclock.NewFakeClock(now)
 diff --git a/test/integration/singlecluster/controller/jobs/raycluster/raycluster_controller_partial_scaleup_test.go b/test/integration/singlecluster/controller/jobs/raycluster/raycluster_controller_partial_scaleup_test.go
-index 7bf2be911..3f8f786e5 100644
+index 7bf2be911..51de88466 100644
 --- a/test/integration/singlecluster/controller/jobs/raycluster/raycluster_controller_partial_scaleup_test.go
 +++ b/test/integration/singlecluster/controller/jobs/raycluster/raycluster_controller_partial_scaleup_test.go
-@@ -23,6 +23,7 @@ import (
- 	"github.com/onsi/gomega"
- 	rayv1 "github.com/ray-project/kuberay/ray-operator/apis/ray/v1"
+@@ -25,2 +25,3 @@ import (
  	corev1 "k8s.io/api/core/v1"
 +	apimeta "k8s.io/apimachinery/pkg/api/meta"
  	"k8s.io/apimachinery/pkg/api/resource"
- 	"k8s.io/component-base/featuregate"
- 	"sigs.k8s.io/controller-runtime/pkg/client"
-@@ -33,6 +34,7 @@ import (
- 	utiltesting "sigs.k8s.io/kueue/pkg/util/testing"
- 	utiltestingapi "sigs.k8s.io/kueue/pkg/util/testing/v1beta2"
+@@ -35,2 +36,3 @@ import (
  	testingraycluster "sigs.k8s.io/kueue/pkg/util/testingjobs/raycluster"
 +	"sigs.k8s.io/kueue/pkg/workload"
  	"sigs.k8s.io/kueue/pkg/workloadslicing"
- 	"sigs.k8s.io/kueue/test/util/behavioral"
- 	"sigs.k8s.io/kueue/test/util/behavioral/integration"
-@@ -294,6 +296,44 @@ var _ = ginkgo.Describe("RayCluster with partial replica scale-up for elastic jo
- 		expectPodsUsage(3)
- 	})
+@@ -75,2 +77,3 @@ var _ = ginkgo.Describe("RayCluster with partial replica scale-up for elastic jo
+ 		features.SetFeatureGatesDuringTest(ginkgo.GinkgoTB(), map[featuregate.Feature]bool{
++			features.ElasticJobsViaWorkloadSlicesMinCountSync:              true,
+ 			features.ElasticJobsViaWorkloadSlicesWithPartialReplicaScaleUp: true,
+@@ -296,2 +299,40 @@ var _ = ginkgo.Describe("RayCluster with partial replica scale-up for elastic jo
  
 +	ginkgo.It("Should readmit an evicted initial slice after scaling below its minimum", func() {
 +		rayCluster := testingraycluster.MakeCluster("readmission-shrink", ns.Name).
@@ -442,5 +502,3 @@ index 7bf2be911..3f8f786e5 100644
 +	})
 +
  	ginkgo.It("Should release quota when a partial scale-up RayCluster shrinks below its minimum", func() {
- 		rayCluster := testingraycluster.MakeCluster("scale-down", ns.Name).
- 			SetAnnotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).

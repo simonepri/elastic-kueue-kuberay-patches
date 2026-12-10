@@ -5,7 +5,7 @@ Subject: [PATCH] feat: inject flavor nodeselectors and tolerations onto pods bef
 
 When Kueue admits elastic workloads with zero initial replicas or reassigns flavors across slices, newly created pods bypass the initial job template injection cycle and lack the node selectors and tolerations required by their assigned ResourceFlavor. As a result, ungated pods can schedule onto incompatible cluster nodes or fail scheduling entirely.
 
-Defer flavor node selectors and tolerations from elastic job pod templates to individual pods, recording the deferral on the Workload. In ElasticJobUngater, dynamically inject assigned flavor node selectors and tolerations onto gated pods before removing the scheduling gate, recycling any pods whose immutable specs conflict with updated flavor placement.
+Defer flavor node selectors and tolerations from elastic job pod templates to individual pods, recording the deferral on the Workload. In ElasticJobUngater, dynamically inject assigned flavor node selectors and tolerations onto gated pods before removing the scheduling gate, recycling any pods whose immutable specs conflict with updated flavor placement. Enable per-pod flavor placement with ElasticJobsViaWorkloadSlicesFlavorPlacement and retain placement for marked in-flight workloads.
 ---
 diff --git a/pkg/controller/elasticjobs/elastic_flavor_placement.go b/pkg/controller/elasticjobs/elastic_flavor_placement.go
 new file mode 100644
@@ -183,7 +183,7 @@ index 3b48c3ba2..9cb1b6432 100644
 +				}
  				log.V(1).Info("Leaving elastic pod gated because immutable admission metadata is stale; recycle the pod after its template refreshes",
 diff --git a/pkg/controller/jobframework/reconciler.go b/pkg/controller/jobframework/reconciler.go
-index e841602d1..b86681e5c 100644
+index ef0130ce9..7916df0f5 100644
 --- a/pkg/controller/jobframework/reconciler.go
 +++ b/pkg/controller/jobframework/reconciler.go
 @@ -1939,2 +1939,5 @@ func expectedRunningPodSets(ctx context.Context, c client.Client, wl *kueue.Work
@@ -322,18 +322,18 @@ index e841602d1..b86681e5c 100644
 +}
 +
  // stopJob will suspend the job, and also restore node affinity, reset job status if needed.
-@@ -2322,2 +2425,3 @@ func prepareWorkloadSlice(ctx context.Context, clnt client.Client, job GenericJo
+@@ -2328,2 +2431,3 @@ func prepareWorkloadSlice(ctx context.Context, clnt client.Client, job GenericJo
  	metav1.SetMetaDataAnnotation(&wl.ObjectMeta, workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue)
 +	markFlavorPlacementOnPods(wl)
  
-@@ -2343,2 +2447,5 @@ func prepareWorkloadSlice(ctx context.Context, clnt client.Client, job GenericJo
+@@ -2349,2 +2453,5 @@ func prepareWorkloadSlice(ctx context.Context, clnt client.Client, job GenericJo
  		metav1.SetMetaDataAnnotation(&wl.ObjectMeta, kueue.WorkloadSliceNameAnnotation, originName)
 +		if oldSlice.Annotations[workloadslicing.FlavorPlacementOnPodsAnnotation] == "true" {
 +			metav1.SetMetaDataAnnotation(&wl.ObjectMeta, workloadslicing.FlavorPlacementOnPodsAnnotation, "true")
 +		}
  		return nil
 diff --git a/pkg/controller/jobs/raycluster/elastic_template_restamp.go b/pkg/controller/jobs/raycluster/elastic_template_restamp.go
-index 22d659cd7..fa1e8b26a 100644
+index eda9a8ae5..a36a97454 100644
 --- a/pkg/controller/jobs/raycluster/elastic_template_restamp.go
 +++ b/pkg/controller/jobs/raycluster/elastic_template_restamp.go
 @@ -107,3 +107,4 @@ func podsScheduledTracking() bool {
@@ -348,12 +348,30 @@ index 22d659cd7..fa1e8b26a 100644
 +		return nil
 +	}
  	for key, value := range info.NodeSelector {
+diff --git a/pkg/features/kube_features.go b/pkg/features/kube_features.go
+index 61d891c94..2a43bc825 100644
+--- a/pkg/features/kube_features.go
++++ b/pkg/features/kube_features.go
+@@ -30,2 +30,5 @@ import (
+ const (
++	// ElasticJobsViaWorkloadSlicesFlavorPlacement applies flavor placement to elastic pods.
++	ElasticJobsViaWorkloadSlicesFlavorPlacement featuregate.Feature = "ElasticJobsViaWorkloadSlicesFlavorPlacement"
++
+ 	// ElasticJobsViaWorkloadSlicesRayTemplateRestamp restores elastic Ray job template metadata on update.
+@@ -1127,2 +1130,3 @@ func init() {
+ var defaultFeatureGateDependencies = map[featuregate.Feature][]featuregate.Feature{
++	ElasticJobsViaWorkloadSlicesFlavorPlacement:         {ElasticJobsViaWorkloadSlicesFlavorChangeFromZero},
+ 	ElasticJobsViaWorkloadSlicesRayTemplateRestamp:      {ElasticJobsViaWorkloadSlices},
+@@ -1178,2 +1182,3 @@ var defaultFeatureGateDependencies = map[featuregate.Feature][]featuregate.Featu
+ var defaultVersionedFeatureGates = map[featuregate.Feature]featuregate.VersionedSpecs{
++	ElasticJobsViaWorkloadSlicesFlavorPlacement:    {{Version: version.MustParse("0.21"), Default: false, PreRelease: featuregate.Alpha}},
+ 	ElasticJobsViaWorkloadSlicesRayTemplateRestamp: {{Version: version.MustParse("0.21"), Default: false, PreRelease: featuregate.Alpha}},
 diff --git a/pkg/workloadslicing/flavor_placement.go b/pkg/workloadslicing/flavor_placement.go
 new file mode 100644
-index 000000000..4d90e570c
+index 000000000..2d201365c
 --- /dev/null
 +++ b/pkg/workloadslicing/flavor_placement.go
-@@ -0,0 +1,39 @@
+@@ -0,0 +1,41 @@
 +/*
 +Copyright The Kubernetes Authors.
 +
@@ -383,15 +401,17 @@ index 000000000..4d90e570c
 +const FlavorPlacementOnPodsAnnotation = "kueue.x-k8s.io/flavor-placement-on-pods"
 +
 +// FlavorPlacementOnPods reports whether the ElasticJobUngater, and not the job template,
-+// owns the flavor placement of the elastic Workload's Pods. It does so with
-+// ElasticJobsViaWorkloadSlicesFlavorChangeFromZero on, and for a chain started with it on
-+// even after the gate is turned off, because its templates have no placement to fall back on.
++// owns the flavor placement of the elastic Workload's Pods. It does so when both
++// ElasticJobsViaWorkloadSlicesFlavorPlacement and
++// ElasticJobsViaWorkloadSlicesFlavorChangeFromZero are on, and for a chain started with
++// them on even after either gate is turned off, because its templates have no placement to
++// fall back on.
 +func FlavorPlacementOnPods(wl *kueue.Workload) bool {
 +	if !IsElasticWorkload(wl) {
 +		return false
 +	}
-+	return features.Enabled(features.ElasticJobsViaWorkloadSlicesFlavorChangeFromZero) ||
-+		wl.Annotations[FlavorPlacementOnPodsAnnotation] == "true"
++	return wl.Annotations[FlavorPlacementOnPodsAnnotation] == "true" ||
++		(features.Enabled(features.ElasticJobsViaWorkloadSlicesFlavorPlacement) && features.Enabled(features.ElasticJobsViaWorkloadSlicesFlavorChangeFromZero))
 +}
 diff --git a/pkg/controller/concurrentadmission/controller_flavor_placement_test.go b/pkg/controller/concurrentadmission/controller_flavor_placement_test.go
 new file mode 100644
@@ -444,10 +464,10 @@ index 000000000..b27e59760
 +}
 diff --git a/pkg/controller/elasticjobs/elastic_flavor_placement_test.go b/pkg/controller/elasticjobs/elastic_flavor_placement_test.go
 new file mode 100644
-index 000000000..379cd199d
+index 000000000..43c4b6563
 --- /dev/null
 +++ b/pkg/controller/elasticjobs/elastic_flavor_placement_test.go
-@@ -0,0 +1,195 @@
+@@ -0,0 +1,196 @@
 +/*
 +Copyright The Kubernetes Authors.
 +
@@ -608,6 +628,7 @@ index 000000000..379cd199d
 +		t.Run(name, func(t *testing.T) {
 +			features.SetFeatureGateDuringTest(t, features.ElasticJobsViaWorkloadSlices, true)
 +			features.SetFeatureGateDuringTest(t, features.ElasticJobsViaWorkloadSlicesFlavorChangeFromZero, tc.gate)
++			features.SetFeatureGateDuringTest(t, features.ElasticJobsViaWorkloadSlicesFlavorPlacement, tc.gate)
 +			ctx, _ := utiltesting.ContextWithLog(t)
 +
 +			kClient := utiltesting.NewClientBuilder().
@@ -645,10 +666,10 @@ index 000000000..379cd199d
 +}
 diff --git a/pkg/controller/jobframework/reconciler_flavor_placement_test.go b/pkg/controller/jobframework/reconciler_flavor_placement_test.go
 new file mode 100644
-index 000000000..ecc902ef6
+index 000000000..f1508660c
 --- /dev/null
 +++ b/pkg/controller/jobframework/reconciler_flavor_placement_test.go
-@@ -0,0 +1,194 @@
+@@ -0,0 +1,197 @@
 +/*
 +Copyright The Kubernetes Authors.
 +
@@ -762,6 +783,7 @@ index 000000000..ecc902ef6
 +		t.Run(name, func(t *testing.T) {
 +			features.SetFeatureGateDuringTest(t, features.ElasticJobsViaWorkloadSlices, true)
 +			features.SetFeatureGateDuringTest(t, features.ElasticJobsViaWorkloadSlicesFlavorChangeFromZero, tc.gate)
++			features.SetFeatureGateDuringTest(t, features.ElasticJobsViaWorkloadSlicesFlavorPlacement, tc.gate)
 +			cl := utiltesting.NewClientBuilder(kueue.AddToScheme).WithObjects(flavor).Build()
 +			info := newInfo()
 +			wl := newWorkload(tc.elastic, !tc.notGated)
@@ -787,6 +809,7 @@ index 000000000..ecc902ef6
 +func TestExpectedRunningPodSetsDefersFlavorPlacement(t *testing.T) {
 +	features.SetFeatureGateDuringTest(t, features.ElasticJobsViaWorkloadSlices, true)
 +	features.SetFeatureGateDuringTest(t, features.ElasticJobsViaWorkloadSlicesFlavorChangeFromZero, true)
++	features.SetFeatureGateDuringTest(t, features.ElasticJobsViaWorkloadSlicesFlavorPlacement, true)
 +	flavor := utiltestingapi.MakeResourceFlavor("remote").
 +		NodeLabel("example.com/provider", "remote").
 +		Toleration(corev1.Toleration{Key: "example.com/provider", Operator: corev1.TolerationOpExists}).
@@ -835,6 +858,7 @@ index 000000000..ecc902ef6
 +		t.Run(name, func(t *testing.T) {
 +			features.SetFeatureGateDuringTest(t, features.ElasticJobsViaWorkloadSlices, true)
 +			features.SetFeatureGateDuringTest(t, features.ElasticJobsViaWorkloadSlicesFlavorChangeFromZero, tc.gate)
++			features.SetFeatureGateDuringTest(t, features.ElasticJobsViaWorkloadSlicesFlavorPlacement, tc.gate)
 +			wl := build(tc.gated)
 +			markFlavorPlacementOnPods(wl)
 +			if got := wl.Annotations[workloadslicing.FlavorPlacementOnPodsAnnotation] == "true"; got != tc.want {
@@ -844,10 +868,10 @@ index 000000000..ecc902ef6
 +	}
 +}
 diff --git a/pkg/controller/jobs/raycluster/elastic_template_restamp_test.go b/pkg/controller/jobs/raycluster/elastic_template_restamp_test.go
-index 21458db61..cefc005b3 100644
+index f57240954..23a1c1a88 100644
 --- a/pkg/controller/jobs/raycluster/elastic_template_restamp_test.go
 +++ b/pkg/controller/jobs/raycluster/elastic_template_restamp_test.go
-@@ -146,2 +146,15 @@ func TestRestampElasticTemplatesOnUpdate(t *testing.T) {
+@@ -147,2 +147,15 @@ func TestRestampElasticTemplatesOnUpdate(t *testing.T) {
  		},
 +		"leave flavor placement off templates when FlavorPlacementOnPods is active": {
 +			cluster: original(true, false),
@@ -863,12 +887,89 @@ index 21458db61..cefc005b3 100644
 +			want: with(original(true, false), gated, stamped("origin")),
 +		},
  		"keep a node selector value the template sets": {
+diff --git a/pkg/features/kube_features_test.go b/pkg/features/kube_features_test.go
+index d31ebba9a..50cf7bc82 100644
+--- a/pkg/features/kube_features_test.go
++++ b/pkg/features/kube_features_test.go
+@@ -307,2 +307,13 @@ func TestFeatureGateDependencies(t *testing.T) {
+ 
++		"ElasticJobsViaWorkloadSlicesFlavorPlacement: rejects missing ElasticJobsViaWorkloadSlicesFlavorChangeFromZero": {
++			feature: ElasticJobsViaWorkloadSlicesFlavorPlacement,
++			set:     map[string]bool{string(ElasticJobsViaWorkloadSlicesFlavorPlacement): true, string(ElasticJobsViaWorkloadSlicesFlavorChangeFromZero): false},
++			wantErr: cmpopts.AnyError,
++		},
++		"ElasticJobsViaWorkloadSlicesFlavorPlacement: accepts ElasticJobsViaWorkloadSlicesFlavorChangeFromZero": {
++			feature:     ElasticJobsViaWorkloadSlicesFlavorPlacement,
++			set:         map[string]bool{string(ElasticJobsViaWorkloadSlicesFlavorPlacement): true, string(ElasticJobsViaWorkloadSlicesFlavorChangeFromZero): true},
++			wantEnabled: map[featuregate.Feature]bool{ElasticJobsViaWorkloadSlicesFlavorPlacement: true},
++		},
++
+ 		// AdmissionFairSharingAnchorAtQuotaReservation only does anything while AdmissionFairSharing
+diff --git a/pkg/workloadslicing/flavor_placement_gate_test.go b/pkg/workloadslicing/flavor_placement_gate_test.go
+new file mode 100644
+index 000000000..c0deb6fa2
+--- /dev/null
++++ b/pkg/workloadslicing/flavor_placement_gate_test.go
+@@ -0,0 +1,53 @@
++/*
++Copyright The Kubernetes Authors.
++
++Licensed under the Apache License, Version 2.0 (the "License");
++you may not use this file except in compliance with the License.
++You may obtain a copy of the License at
++
++    http://www.apache.org/licenses/LICENSE-2.0
++
++Unless required by applicable law or agreed to in writing, software
++distributed under the License is distributed on an "AS IS" BASIS,
++WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++See the License for the specific language governing permissions and
++limitations under the License.
++*/
++
++// Tests elastic flavor placement gate compatibility.
++package workloadslicing
++
++import (
++	"testing"
++
++	"k8s.io/component-base/featuregate"
++
++	"sigs.k8s.io/kueue/pkg/features"
++	utiltestingapi "sigs.k8s.io/kueue/pkg/util/testing/v1beta2"
++)
++
++func TestFlavorPlacementRequiresPatchGateForUnmarkedWorkload(t *testing.T) {
++	for _, tc := range []struct {
++		name    string
++		enabled bool
++	}{
++		{name: "disabled"},
++		{name: "enabled", enabled: true},
++	} {
++		t.Run(tc.name, func(t *testing.T) {
++			features.SetFeatureGatesDuringTest(t, map[featuregate.Feature]bool{features.ElasticJobsViaWorkloadSlices: true, features.ElasticJobsViaWorkloadSlicesFlavorChangeFromZero: true, features.ElasticJobsViaWorkloadSlicesFlavorPlacement: tc.enabled})
++			wl := utiltestingapi.MakeWorkload("wl", "ns").Annotation(EnabledAnnotationKey, EnabledAnnotationValue).Obj()
++			if got := FlavorPlacementOnPods(wl); got != tc.enabled {
++				t.Errorf("flavor placement on pods = %t, want %t", got, tc.enabled)
++			}
++		})
++	}
++}
++
++func TestMarkedWorkloadKeepsFlavorPlacementWhenGateOff(t *testing.T) {
++	features.SetFeatureGateDuringTest(t, features.ElasticJobsViaWorkloadSlicesFlavorPlacement, false)
++	wl := utiltestingapi.MakeWorkload("wl", "ns").Annotation(EnabledAnnotationKey, EnabledAnnotationValue).Annotation(FlavorPlacementOnPodsAnnotation, "true").Obj()
++	if !FlavorPlacementOnPods(wl) {
++		t.Fatal("marked workload lost flavor placement after disabling its gate")
++	}
++}
 diff --git a/test/integration/singlecluster/controller/jobs/raycluster/raycluster_controller_elastic_flavor_test.go b/test/integration/singlecluster/controller/jobs/raycluster/raycluster_controller_elastic_flavor_test.go
 new file mode 100644
-index 000000000..b14ff5722
+index 000000000..45583187a
 --- /dev/null
 +++ b/test/integration/singlecluster/controller/jobs/raycluster/raycluster_controller_elastic_flavor_test.go
-@@ -0,0 +1,212 @@
+@@ -0,0 +1,213 @@
 +/*
 +Copyright The Kubernetes Authors.
 +
@@ -934,6 +1035,7 @@ index 000000000..b14ff5722
 +		features.SetFeatureGatesDuringTest(ginkgo.GinkgoTB(), map[featuregate.Feature]bool{
 +			features.ElasticJobsViaWorkloadSlices:                     true,
 +			features.ElasticJobsViaWorkloadSlicesFlavorChangeFromZero: true,
++			features.ElasticJobsViaWorkloadSlicesFlavorPlacement:      true,
 +		})
 +		fwk.StartManager(ctx, cfg, managerAndSchedulerSetup())
 +	})
@@ -1082,7 +1184,7 @@ index 000000000..b14ff5722
 +	})
 +})
 diff --git a/test/integration/singlecluster/controller/jobs/raycluster/reapply/raycluster_reapply_test.go b/test/integration/singlecluster/controller/jobs/raycluster/reapply/raycluster_reapply_test.go
-index b51c82806..fb270434a 100644
+index c9fb48e6c..afd59fe8c 100644
 --- a/test/integration/singlecluster/controller/jobs/raycluster/reapply/raycluster_reapply_test.go
 +++ b/test/integration/singlecluster/controller/jobs/raycluster/reapply/raycluster_reapply_test.go
 @@ -44,3 +44,6 @@ import (
@@ -1098,12 +1200,13 @@ index b51c82806..fb270434a 100644
 -func reapplySpecs(name string) bool {
 +func reapplySpecs(name string, placementOnPods bool) bool {
  	return ginkgo.Describe(name, ginkgo.Label("job:ray", "area:jobs"), ginkgo.Ordered, ginkgo.ContinueOnFailure, func() {
-@@ -64,3 +67,3 @@ func reapplySpecs(name string) bool {
- 			features.SetFeatureGateDuringTest(ginkgo.GinkgoTB(), features.ElasticJobsViaWorkloadSlices, true)
+@@ -65,3 +68,4 @@ func reapplySpecs(name string) bool {
+ 			features.SetFeatureGateDuringTest(ginkgo.GinkgoTB(), features.ElasticJobsViaWorkloadSlicesRayTemplateRestamp, true)
 -			features.SetFeatureGateDuringTest(ginkgo.GinkgoTB(), features.ElasticJobsViaWorkloadSlicesFlavorChangeFromZero, false)
 +			features.SetFeatureGateDuringTest(ginkgo.GinkgoTB(), features.ElasticJobsViaWorkloadSlicesFlavorChangeFromZero, placementOnPods)
++			features.SetFeatureGateDuringTest(ginkgo.GinkgoTB(), features.ElasticJobsViaWorkloadSlicesFlavorPlacement, placementOnPods)
  			fwk.StartManager(ctx, cfg, managerAndSchedulerSetup())
-@@ -182,5 +185,9 @@ func reapplySpecs(name string) bool {
+@@ -183,5 +187,9 @@ func reapplySpecs(name string) bool {
  
 -			ginkgo.By("keeping the flavor placement on the template, which nothing else adds to the workers")
 -			gomega.Expect(template.Spec.NodeSelector).Should(gomega.HaveKeyWithValue(classLabel, "test"))

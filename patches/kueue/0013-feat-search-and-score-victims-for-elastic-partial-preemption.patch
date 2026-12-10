@@ -1083,10 +1083,10 @@ index 000000000..69ff451e5
 +}
 diff --git a/pkg/scheduler/preemption/worker_preemption_test.go b/pkg/scheduler/preemption/worker_preemption_test.go
 new file mode 100644
-index 000000000..7984fea65
+index 000000000..7f69ba14f
 --- /dev/null
 +++ b/pkg/scheduler/preemption/worker_preemption_test.go
-@@ -0,0 +1,1101 @@
+@@ -0,0 +1,1104 @@
 +/*
 +Copyright The Kubernetes Authors.
 +
@@ -1897,6 +1897,7 @@ index 000000000..7984fea65
 +// offers shrunk, since the strategy escalates it to a whole eviction when its
 +// node is needed, so the retry finds the victims vanilla Kueue finds.
 +func TestPartialPreemptionTopologyRetryFreesAShrinkableVictimsNode(t *testing.T) {
++	features.SetFeatureGateDuringTest(t, features.TASPreemptionRetry, true)
 +	now := time.Now().Truncate(time.Second)
 +	type placed struct {
 +		name     string
@@ -2103,6 +2104,7 @@ index 000000000..7984fea65
 +}
 +
 +func TestTopologyRetryVerificationRestoresPartialTargets(t *testing.T) {
++	features.SetFeatureGateDuringTest(t, features.TASPreemptionRetry, true)
 +	for _, tc := range []struct {
 +		name                        string
 +		worker, native, keepReduced bool
@@ -2162,6 +2164,7 @@ index 000000000..7984fea65
 +}
 +
 +func TestTopologyRetryPlacementDoesNotAssumeShrinkableVictimIsEvicted(t *testing.T) {
++	features.SetFeatureGateDuringTest(t, features.TASPreemptionRetry, true)
 +	for _, gate := range []bool{false, true} {
 +		t.Run(fmt.Sprintf("workerGate=%t", gate), func(t *testing.T) {
 +			features.SetFeatureGateDuringTest(t, features.PartialWorkerPreemption, gate)

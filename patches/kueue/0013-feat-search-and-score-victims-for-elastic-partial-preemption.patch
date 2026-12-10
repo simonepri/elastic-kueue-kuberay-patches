@@ -8,7 +8,7 @@ When higher-priority workloads require capacity from cohorts, standard preemptio
 Introduce partial preemption victim search in the classical preemption strategy behind the PartialPreemption feature gate. Offer elastic candidates shrunk to their minReplicas floors, escalate to full eviction only when partial shrinkage fails to fit the preemptor, and grow survivors back in steps during fill-back.
 ---
 diff --git a/pkg/scheduler/assignment/native/native.go b/pkg/scheduler/assignment/native/native.go
-index 678e06562..5c610605d 100644
+index 678e065..5c61060 100644
 --- a/pkg/scheduler/assignment/native/native.go
 +++ b/pkg/scheduler/assignment/native/native.go
 @@ -28,6 +28,7 @@ import (
@@ -37,7 +37,7 @@ index 678e06562..5c610605d 100644
  				ctx,
  				cq,
 diff --git a/pkg/scheduler/preemption/classical/cache_candidate_generator.go b/pkg/scheduler/preemption/classical/cache_candidate_generator.go
-index 656fd27a6..14c8ba548 100644
+index 656fd27..14c8ba5 100644
 --- a/pkg/scheduler/preemption/classical/cache_candidate_generator.go
 +++ b/pkg/scheduler/preemption/classical/cache_candidate_generator.go
 @@ -26,6 +26,7 @@ import (
@@ -66,7 +66,7 @@ index 656fd27a6..14c8ba548 100644
  	evictedHierarchy, nonEvictedHierarchy := buildBuckets(hierarchyClasses)
  	evictedPriority, nonEvictedPriority := buildBuckets(priorityClasses)
 diff --git a/pkg/scheduler/preemption/classical/candidate_generator.go b/pkg/scheduler/preemption/classical/candidate_generator.go
-index 4358917f4..c1ecf627c 100644
+index 4358917..c1ecf62 100644
 --- a/pkg/scheduler/preemption/classical/candidate_generator.go
 +++ b/pkg/scheduler/preemption/classical/candidate_generator.go
 @@ -29,6 +29,7 @@ import (
@@ -127,7 +127,7 @@ index 4358917f4..c1ecf627c 100644
  	allCandidates = append(allCandidates, evictedHierarchicalReclaimCandidates...)
  	allCandidates = append(allCandidates, evictedSTCandidates...)
 diff --git a/pkg/scheduler/preemption/classical_strategy.go b/pkg/scheduler/preemption/classical_strategy.go
-index f5cfbbdd8..34156c73f 100644
+index d8fbeb9..4a1a5d9 100644
 --- a/pkg/scheduler/preemption/classical_strategy.go
 +++ b/pkg/scheduler/preemption/classical_strategy.go
 @@ -80,7 +80,7 @@ func classicalPreemptionAttempts(ctx context.Context, preemptor *Preemptor, pree
@@ -139,7 +139,7 @@ index f5cfbbdd8..34156c73f 100644
  	)
  	var attemptPossibleOpts []preemptionAttemptOpts
  	borrowWithinCohortForbidden, _ := classical.IsBorrowingWithinCohortForbidden(preemptionCtx.preemptorCQ)
-@@ -117,19 +117,20 @@ func classicalPreemptionAttempts(ctx context.Context, preemptor *Preemptor, pree
+@@ -117,9 +117,10 @@ func classicalPreemptionAttempts(ctx context.Context, preemptor *Preemptor, pree
  func classicalTopologyRetryAttempts(ctx context.Context, preemptor *Preemptor, preemptionCtx *preemptionCtx) []topologyRetryAttempt {
  	log := log.FromContext(ctx)
  	hierarchicalReclaimCtx, candidatesGenerator, attemptPossibleOpts := classicalPreemptionAttempts(ctx, preemptor, preemptionCtx)
@@ -149,13 +149,30 @@ index f5cfbbdd8..34156c73f 100644
 -		preemptionCtx.snapshot, preemptor.clock, policy.CandidatesOrdering,
 +		preemptionCtx.snapshot, preemptor.clock, policy.ClassicalCandidatesOrdering,
  	)
- 	attempts := make([]topologyRetryAttempt, 0, len(attemptPossibleOpts))
- 	for _, opts := range attemptPossibleOpts {
+ 	stable := func(victims []reclaimVictim) bool {
+ 		return stableReclaim(log, preemptionCtx, preemptor.workloadOrdering, victims)
+@@ -130,12 +131,12 @@ func classicalTopologyRetryAttempts(ctx context.Context, preemptor *Preemptor, p
+ 		restoreSnapshot(preemptionCtx.snapshot, targets)
+ 		defer func() {
+ 			for _, target := range targets {
+-				preemptionCtx.snapshot.RemoveWorkload(target.WorkloadInfo)
++				target.RemoveFrom(preemptionCtx.snapshot)
+ 			}
+ 		}()
+ 		victims := make([]reclaimVictim, 0, len(targets))
+ 		for _, target := range targets {
+-			victims = append(victims, reclaimVictim{wl: target.WorkloadInfo, freed: workload.Usage{Quota: target.WorkloadInfo.Usage().Quota}})
++			victims = append(victims, reclaimVictim{wl: target.WorkloadInfo, freed: workload.Usage{Quota: target.FreedUsage().Quota}})
+ 		}
+ 		if !stable(victims) {
+ 			return false, "a victim could reclaim its quota back"
+@@ -147,11 +148,11 @@ func classicalTopologyRetryAttempts(ctx context.Context, preemptor *Preemptor, p
  		allowBorrowing := opts.borrowing
  		attempts = append(attempts, topologyRetryAttempt{
  			allowBorrowing: allowBorrowing,
 -			candidates:     eligibleCandidates(candidatesGenerator, allowBorrowing),
 +			candidates:     eligibleCandidates(preemptionCtx, candidatesGenerator, allowBorrowing),
+ 			stable:         stable,
  			strategy: func(preferred sets.Set[*workload.Info], keep func(*workload.Info) bool) iter.Seq[PreemptionStrategy] {
  				iterator := reorderedIterator(func(a, b *workload.Info) int {
 -					return policy.CandidatesPreferenceOrdering(log, preemptor.enabledAfs, a, b, preemptionCtx.preemptorCQ.Name, preferred.Has)
@@ -163,7 +180,7 @@ index f5cfbbdd8..34156c73f 100644
  				}, keep)
  				return func(yield func(PreemptionStrategy) bool) {
  					yield(newPreemptionStrategy(func(yieldCandidate func(*Target) bool) {
-@@ -152,11 +153,15 @@ func iterateOverCandidates(
+@@ -174,11 +175,15 @@ func iterateOverCandidates(
  	yield = policy.YieldFromSnapshot(preemptionCtx.snapshot, yield)
  	iterator.Reset()
  	for candidateWl, reason := iterator.Next(allowBorrowing); candidateWl != nil; candidateWl, reason = iterator.Next(allowBorrowing) {
@@ -179,7 +196,7 @@ index f5cfbbdd8..34156c73f 100644
  		if !yield(candidate) {
  			return
  		}
-@@ -166,11 +171,13 @@ func iterateOverCandidates(
+@@ -188,11 +193,13 @@ func iterateOverCandidates(
  
  // eligibleCandidates returns every candidate the iterator offers for the
  // given borrowing option, ignoring the order.
@@ -197,7 +214,7 @@ index f5cfbbdd8..34156c73f 100644
  }
 diff --git a/pkg/scheduler/preemption/partial_preemption.go b/pkg/scheduler/preemption/partial_preemption.go
 new file mode 100644
-index 000000000..2ebe45297
+index 0000000..2ebe452
 --- /dev/null
 +++ b/pkg/scheduler/preemption/partial_preemption.go
 @@ -0,0 +1,276 @@
@@ -479,7 +496,7 @@ index 000000000..2ebe45297
 +}
 diff --git a/pkg/scheduler/preemption/policy/partial.go b/pkg/scheduler/preemption/policy/partial.go
 new file mode 100644
-index 000000000..62c4b8781
+index 0000000..62c4b87
 --- /dev/null
 +++ b/pkg/scheduler/preemption/policy/partial.go
 @@ -0,0 +1,198 @@
@@ -682,7 +699,7 @@ index 000000000..62c4b8781
 +	)
 +}
 diff --git a/pkg/scheduler/preemption/policy/types.go b/pkg/scheduler/preemption/policy/types.go
-index 666564b82..8ab4c9113 100644
+index 666564b..8ab4c91 100644
 --- a/pkg/scheduler/preemption/policy/types.go
 +++ b/pkg/scheduler/preemption/policy/types.go
 @@ -37,6 +37,12 @@ type Target struct {
@@ -708,7 +725,7 @@ index 666564b82..8ab4c9113 100644
  	}
  }
 diff --git a/pkg/scheduler/preemption/preempted_workloads.go b/pkg/scheduler/preemption/preempted_workloads.go
-index cb1b8af5a..6ef7d0215 100644
+index cb1b8af..6ef7d02 100644
 --- a/pkg/scheduler/preemption/preempted_workloads.go
 +++ b/pkg/scheduler/preemption/preempted_workloads.go
 @@ -23,7 +23,7 @@ import (
@@ -738,7 +755,7 @@ index cb1b8af5a..6ef7d0215 100644
  	return slices.Collect(maps.Values(p))
  }
 diff --git a/pkg/scheduler/preemption/preemption.go b/pkg/scheduler/preemption/preemption.go
-index 426ecd6f7..17ddb84c1 100644
+index 426ecd6..17ddb84 100644
 --- a/pkg/scheduler/preemption/preemption.go
 +++ b/pkg/scheduler/preemption/preemption.go
 @@ -309,6 +309,16 @@ func (p *Preemptor) IssuePreemptions(
@@ -863,7 +880,7 @@ index 426ecd6f7..17ddb84c1 100644
  }
  
 diff --git a/pkg/scheduler/preemption/preemption_oracle.go b/pkg/scheduler/preemption/preemption_oracle.go
-index d6288aa30..b1ebf56d4 100644
+index d6288aa..b1ebf56 100644
 --- a/pkg/scheduler/preemption/preemption_oracle.go
 +++ b/pkg/scheduler/preemption/preemption_oracle.go
 @@ -69,11 +69,7 @@ func (p *PreemptionOracle) SimulatePreemption(
@@ -879,8 +896,38 @@ index d6288aa30..b1ebf56d4 100644
  	borrowAfterPreemptions, _ := classical.FindHeightOfLowestSubtreeThatFits(cq, fr, quantity)
  	revertRemoval()
  
+diff --git a/pkg/scheduler/preemption/topology_retry_limits.go b/pkg/scheduler/preemption/topology_retry_limits.go
+index 85d05e1..fd281ae 100644
+--- a/pkg/scheduler/preemption/topology_retry_limits.go
++++ b/pkg/scheduler/preemption/topology_retry_limits.go
+@@ -24,6 +24,7 @@ import (
+ 
+ 	schdcache "sigs.k8s.io/kueue/pkg/cache/scheduler"
+ 	"sigs.k8s.io/kueue/pkg/resources"
++	"sigs.k8s.io/kueue/pkg/workload"
+ )
+ 
+ // reclaimLimits checks sets of candidates against the rule Classical
+@@ -53,9 +54,16 @@ func (l *reclaimLimits) stableVictims(candidates []*retryCandidate) bool {
+ 	if l.stable == nil {
+ 		return true
+ 	}
++	now := l.pCtx.clock.Now()
+ 	victims := make([]reclaimVictim, 0, len(candidates))
+ 	for _, candidate := range candidates {
+-		victims = append(victims, reclaimVictim{wl: candidate.wl, freed: candidate.quota})
++		freed := candidate.quota
++		// The strategy may only shrink such a candidate, and how much it
++		// frees is known once the strategy runs, which verifies its targets.
++		if reclaimBounds(candidate.wl, now) != nil {
++			freed = workload.Usage{}
++		}
++		victims = append(victims, reclaimVictim{wl: candidate.wl, freed: freed})
+ 	}
+ 	return l.stable(victims)
+ }
 diff --git a/pkg/scheduler/scheduler.go b/pkg/scheduler/scheduler.go
-index 844bd24aa..eaf4a0e13 100644
+index 844bd24..eaf4a0e 100644
 --- a/pkg/scheduler/scheduler.go
 +++ b/pkg/scheduler/scheduler.go
 @@ -21,7 +21,6 @@ import (
@@ -923,7 +970,7 @@ index 844bd24aa..eaf4a0e13 100644
  		revertUsage()
 diff --git a/pkg/scheduler/preemption/partial_preemption_property_test.go b/pkg/scheduler/preemption/partial_preemption_property_test.go
 new file mode 100644
-index 000000000..83fb2ded3
+index 0000000..83fb2de
 --- /dev/null
 +++ b/pkg/scheduler/preemption/partial_preemption_property_test.go
 @@ -0,0 +1,273 @@
@@ -1202,7 +1249,7 @@ index 000000000..83fb2ded3
 +}
 diff --git a/pkg/scheduler/preemption/partial_preemption_test.go b/pkg/scheduler/preemption/partial_preemption_test.go
 new file mode 100644
-index 000000000..a3aa6502f
+index 0000000..a3aa650
 --- /dev/null
 +++ b/pkg/scheduler/preemption/partial_preemption_test.go
 @@ -0,0 +1,930 @@
@@ -2137,7 +2184,7 @@ index 000000000..a3aa6502f
 +	}
 +}
 diff --git a/pkg/scheduler/preemption/preempted_workloads_test.go b/pkg/scheduler/preemption/preempted_workloads_test.go
-index 246100783..554ab4c70 100644
+index 2461007..554ab4c 100644
 --- a/pkg/scheduler/preemption/preempted_workloads_test.go
 +++ b/pkg/scheduler/preemption/preempted_workloads_test.go
 @@ -30,18 +30,18 @@ func TestWorkloadsToRemove(t *testing.T) {
@@ -2186,7 +2233,7 @@ index 246100783..554ab4c70 100644
  }
 diff --git a/pkg/scheduler/scheduler_partial_preemption_test.go b/pkg/scheduler/scheduler_partial_preemption_test.go
 new file mode 100644
-index 000000000..a101c47c7
+index 0000000..a101c47
 --- /dev/null
 +++ b/pkg/scheduler/scheduler_partial_preemption_test.go
 @@ -0,0 +1,324 @@
@@ -2515,7 +2562,7 @@ index 000000000..a101c47c7
 +	return got
 +}
 diff --git a/pkg/scheduler/scheduler_test.go b/pkg/scheduler/scheduler_test.go
-index bf27e85b2..00b8a208c 100644
+index bf27e85..00b8a20 100644
 --- a/pkg/scheduler/scheduler_test.go
 +++ b/pkg/scheduler/scheduler_test.go
 @@ -12689,7 +12689,7 @@ func TestFitsDedupsOverlappingVictims(t *testing.T) {

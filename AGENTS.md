@@ -25,7 +25,7 @@
 
 ## Decisions
 
-- **Preserve upstream feature gate defaults**: vanilla Kueue and KubeRay behavior must remain unchanged when feature gates are left at upstream defaults; every custom behavior must sit behind explicit feature gates (`PartialPreemption`, `ElasticJobsViaWorkloadSlicesFlavorSplit`, etc.).
+- **Preserve upstream feature gate defaults**: vanilla Kueue and KubeRay behavior must remain unchanged when feature gates are left at upstream defaults; every custom behavior must sit behind explicit feature gates (`PartialWorkerPreemption`, `ElasticJobsViaWorkloadSlicesFlavorSplit`, etc.).
 - **Regenerate patches against a pristine checkout**: when editing a patch, re-apply the stack up to that patch, edit the code, verify tests, and regenerate the patch by diffing production code first followed by tests using git pathspecs (e.g. `git diff -- . ':(exclude)*_test.*' ':(exclude)test/**'` followed by `git diff -- '*_test.*' 'test/**'`).
 
 # Architecture & Invariants

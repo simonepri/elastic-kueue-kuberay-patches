@@ -6,6 +6,11 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 cd "$ROOT/third_party/kueue"
 
 make test-integration \
+  INTEGRATION_TARGET=./test/integration/singlecluster/controller/jobs/job \
+  INTEGRATION_NPROCS=1 \
+  'INTEGRATION_FILTERS=--focus="ignoring PodsReady state from previous admission"'
+
+make test-integration \
   INTEGRATION_TARGET=./test/integration/singlecluster/scheduler \
   INTEGRATION_NPROCS=1 \
   'INTEGRATION_FILTERS=--focus="Greedy flavor fill"'

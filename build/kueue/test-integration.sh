@@ -11,6 +11,11 @@ make test-integration \
   'INTEGRATION_FILTERS=--focus="ignoring PodsReady state from previous admission"'
 
 make test-integration \
+  INTEGRATION_TARGET=./test/integration/singlecluster/scheduler/podsready \
+  INTEGRATION_NPROCS=1 \
+  'INTEGRATION_FILTERS=--focus="RequeueState reset on sustained PodsReady"'
+
+make test-integration \
   INTEGRATION_TARGET=./test/integration/singlecluster/scheduler \
   INTEGRATION_NPROCS=1 \
   'INTEGRATION_FILTERS=--focus="Greedy flavor fill"'

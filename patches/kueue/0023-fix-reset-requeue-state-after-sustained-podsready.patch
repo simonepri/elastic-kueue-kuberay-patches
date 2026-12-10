@@ -1,0 +1,558 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Simone Primarosa <simone.primarosa@gmail.com>
+Date: Thu, 10 Dec 2026 12:00:00 +0000
+Subject: [PATCH] fix: reset requeueState after sustained PodsReady
+
+A Workload's requeueState.count is lifetime-cumulative: every PodsReadyTimeout eviction increments it and only deactivation clears it. With any finite backoffLimitCount, long-running workloads that occasionally lose and recover readiness eventually exhaust their retry budget and are permanently deactivated.
+
+Port upstream draft PR https://github.com/kubernetes-sigs/kueue/pull/17520 (issue https://github.com/kubernetes-sigs/kueue/issues/17519) behind the default-off ResetRequeueStateOnPodsReady Alpha feature gate. Once an admitted, non-evicted Workload holds PodsReady=True during its current admission for at least the resolved WaitForPodsReady timeout (measured from the later of admission and the PodsReady=True transition), clear requeueState via a merge patch and emit a RequeueStateReset event. This patch can be dropped once upstream merges and releases the fix.
+---
+diff --git a/pkg/controller/core/requeue_state_reset.go b/pkg/controller/core/requeue_state_reset.go
+new file mode 100644
+index 0000000..0b039fd
+--- /dev/null
++++ b/pkg/controller/core/requeue_state_reset.go
+@@ -0,0 +1,97 @@
++/*
++Copyright The Kubernetes Authors.
++
++Licensed under the Apache License, Version 2.0 (the "License");
++you may not use this file except in compliance with the License.
++You may obtain a copy of the License at
++
++    http://www.apache.org/licenses/LICENSE-2.0
++
++Unless required by applicable law or agreed to in writing, software
++distributed under the License is distributed on an "AS IS" BASIS,
++WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++See the License for the specific language governing permissions and
++limitations under the License.
++*/
++
++package core
++
++import (
++	"context"
++	"time"
++
++	corev1 "k8s.io/api/core/v1"
++	apimeta "k8s.io/apimachinery/pkg/api/meta"
++	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
++	"k8s.io/utils/ptr"
++	ctrl "sigs.k8s.io/controller-runtime"
++
++	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
++	"sigs.k8s.io/kueue/pkg/features"
++	clientutil "sigs.k8s.io/kueue/pkg/util/client"
++	"sigs.k8s.io/kueue/pkg/workload"
++	workloadevict "sigs.k8s.io/kueue/pkg/workload/evict"
++)
++
++// reconcileRequeueStateReset clears the requeueState of an admitted Workload
++// whose PodsReady condition has been True for at least the resolved
++// WaitForPodsReady timeout. The window starts at the later of the admission and
++// the last transition of PodsReady to True. It returns the time left until the
++// window is complete, or 0 if the requeueState does not apply or was just cleared.
++func (r *WorkloadReconciler) reconcileRequeueStateReset(ctx context.Context, wl *kueue.Workload) (time.Duration, error) {
++	if !features.Enabled(features.ResetRequeueStateOnPodsReady) {
++		return 0, nil
++	}
++	if wl.Status.RequeueState == nil || !workload.IsAdmitted(wl) {
++		return 0, nil
++	}
++	// An evicted Workload stays admitted while it drains, and its PodsReady condition
++	// can still be True with an old timestamp, so the drain time must not count as readiness.
++	if workloadevict.IsEvicted(wl) {
++		return 0, nil
++	}
++	podsReadyCond := apimeta.FindStatusCondition(wl.Status.Conditions, kueue.WorkloadPodsReady)
++	if podsReadyCond == nil || podsReadyCond.Status != metav1.ConditionTrue {
++		return 0, nil
++	}
++	timeout, _, ok := r.determineTimeouts(ctx, wl)
++	if !ok {
++		return 0, nil
++	}
++	// Measure from the later of the admission and the transition to PodsReady=True: a True
++	// condition kept from an earlier admission does not count. The job reconciler resets it
++	// only on its next reconcile, so a quick re-admission can leave it in place.
++	readySince := podsReadyCond.LastTransitionTime.Time
++	if admittedAt := apimeta.FindStatusCondition(wl.Status.Conditions, kueue.WorkloadAdmitted).LastTransitionTime.Time; admittedAt.After(readySince) {
++		readySince = admittedAt
++	}
++	if recheckAfter := r.remainingUntil(readySince.Add(timeout)); recheckAfter > 0 {
++		return recheckAfter, nil
++	}
++
++	previousCount := ptr.Deref(wl.Status.RequeueState.Count, 0)
++	// A merge patch, as in the deactivation path, because SSA cannot clear a field owned by another manager.
++	if err := clientutil.PatchStatus(ctx, r.client, wl, func() (bool, error) {
++		wl.Status.RequeueState = nil
++		return true, nil
++	}); err != nil {
++		return 0, err
++	}
++
++	ctrl.LoggerFrom(ctx).V(2).Info("Cleared the requeueState after a sustained PodsReady period", "previousCount", previousCount, "timeout", timeout)
++	r.recorder.Eventf(wl, nil, corev1.EventTypeNormal, "RequeueStateReset", "RequeueStateReset",
++		"Reset the requeue count (was %d) after PodsReady was True for at least %s", previousCount, timeout)
++	return 0, nil
++}
++
++// earliestRecheck returns the smallest positive duration among the given recheck
++// delays, or 0 if none is positive.
++func earliestRecheck(durations ...time.Duration) time.Duration {
++	var earliest time.Duration
++	for _, d := range durations {
++		if d > 0 && (earliest == 0 || d < earliest) {
++			earliest = d
++		}
++	}
++	return earliest
++}
+diff --git a/pkg/controller/core/workload_controller.go b/pkg/controller/core/workload_controller.go
+index 8134067..2a80c1e 100644
+--- a/pkg/controller/core/workload_controller.go
++++ b/pkg/controller/core/workload_controller.go
+@@ -1028,17 +1028,16 @@ func (r *WorkloadReconciler) reconcileQuotaReserved(
+ 	if err != nil {
+ 		return ctrl.Result{}, client.IgnoreNotFound(err)
+ 	}
++	requeueStateResetAfter, err := r.reconcileRequeueStateReset(ctx, wl)
++	if err != nil {
++		return ctrl.Result{}, client.IgnoreNotFound(err)
++	}
+ 	maxExecRecheckAfter, err := r.reconcileMaxExecutionTime(ctx, wl)
+ 	if err != nil {
+ 		return ctrl.Result{}, client.IgnoreNotFound(err)
+ 	}
+ 
+-	// get the minimun non-zero value
+-	recheckAfter := min(podsReadyRecheckAfter, maxExecRecheckAfter)
+-	if recheckAfter == 0 {
+-		recheckAfter = max(podsReadyRecheckAfter, maxExecRecheckAfter)
+-	}
+-	return ctrl.Result{RequeueAfter: recheckAfter}, nil
++	return ctrl.Result{RequeueAfter: earliestRecheck(podsReadyRecheckAfter, maxExecRecheckAfter, requeueStateResetAfter)}, nil
+ }
+ 
+ // isDisabledRequeuedByClusterQueueStopped returns true if the workload is unset requeued by cluster queue stopped.
+diff --git a/pkg/features/kube_features.go b/pkg/features/kube_features.go
+index 27984f8..0cbb8b7 100644
+--- a/pkg/features/kube_features.go
++++ b/pkg/features/kube_features.go
+@@ -1080,6 +1080,15 @@ const (
+ 	// transitions while a Workload is evicted.
+ 	WaitForPodsReadyIgnorePreviousAdmission featuregate.Feature = "WaitForPodsReadyIgnorePreviousAdmission"
+ 
++	// issue: https://github.com/kubernetes-sigs/kueue/issues/17519
++	//
++	// Clears a Workload's requeueState once its PodsReady condition has been True for at
++	// least the resolved WaitForPodsReady timeout. Then backoffLimitCount counts PodsReady
++	// timeouts since the last period in which PodsReady stayed True for the timeout, rather
++	// than over the Workload's lifetime. When disabled, requeueState is cleared only when
++	// the Workload is deactivated.
++	ResetRequeueStateOnPodsReady featuregate.Feature = "ResetRequeueStateOnPodsReady"
++
+ 	// owner: @anguszzzz
+ 	// issue: https://github.com/kubernetes-sigs/kueue/issues/19007
+ 	//
+@@ -1717,6 +1726,10 @@ var defaultVersionedFeatureGates = map[featuregate.Feature]featuregate.Versioned
+ 		{Version: version.MustParse("0.21"), Default: false, PreRelease: featuregate.Alpha},
+ 	},
+ 
++	ResetRequeueStateOnPodsReady: {
++		{Version: version.MustParse("0.21"), Default: false, PreRelease: featuregate.Alpha},
++	},
++
+ 	FairSharingPreemptWithinClusterQueueFallback: {
+ 		{Version: version.MustParse("0.21"), Default: true, PreRelease: featuregate.Beta},
+ 	},
+diff --git a/pkg/controller/core/workload_controller_requeue_state_reset_test.go b/pkg/controller/core/workload_controller_requeue_state_reset_test.go
+new file mode 100644
+index 0000000..d4b1151
+--- /dev/null
++++ b/pkg/controller/core/workload_controller_requeue_state_reset_test.go
+@@ -0,0 +1,304 @@
++/*
++Copyright The Kubernetes Authors.
++
++Licensed under the Apache License, Version 2.0 (the "License");
++you may not use this file except in compliance with the License.
++You may obtain a copy of the License at
++
++    http://www.apache.org/licenses/LICENSE-2.0
++
++Unless required by applicable law or agreed to in writing, software
++distributed under the License is distributed on an "AS IS" BASIS,
++WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++See the License for the specific language governing permissions and
++limitations under the License.
++*/
++
++package core
++
++import (
++	"errors"
++	"testing"
++	"time"
++
++	batchv1 "k8s.io/api/batch/v1"
++	corev1 "k8s.io/api/core/v1"
++	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
++	"k8s.io/apimachinery/pkg/types"
++	"k8s.io/component-base/featuregate"
++	testingclock "k8s.io/utils/clock/testing"
++	"sigs.k8s.io/controller-runtime/pkg/reconcile"
++
++	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
++	"sigs.k8s.io/kueue/pkg/features"
++	utiltesting "sigs.k8s.io/kueue/pkg/util/testing"
++	utiltestingapi "sigs.k8s.io/kueue/pkg/util/testing/v1beta2"
++)
++
++func TestReconcileRequeueStateReset(t *testing.T) {
++	errStatus := errors.New("status write failed")
++	// the clock is primarily used with second rounded times
++	// use the current time trimmed.
++	now := time.Now().Truncate(time.Second)
++	fakeClock := testingclock.NewFakeClock(now)
++
++	timeoutConfig := &waitForPodsReadyConfig{
++		timeout:                     5 * time.Minute,
++		requeuingBackoffLimitCount:  new(int32(100)),
++		requeuingBackoffBaseSeconds: 10,
++		requeuingBackoffJitter:      0,
++		requeuingBackoffMaxDuration: time.Hour,
++	}
++
++	// admittedWl returns a workload admitted admittedFor ago, whose PodsReady condition
++	// turned True readyFor ago, and which carries a requeueState left by earlier evictions.
++	admittedWl := func(admittedFor, readyFor time.Duration) *utiltestingapi.WorkloadWrapper {
++		return utiltestingapi.MakeWorkload("wl", "ns").
++			ControllerReference(batchv1.SchemeGroupVersion.WithKind("Job"), "ownername", "owneruid").
++			ReserveQuotaAt(utiltestingapi.MakeAdmission("q1").Obj(), now.Add(-admittedFor)).
++			AdmittedAt(true, now.Add(-admittedFor)).
++			Condition(metav1.Condition{
++				Type:               kueue.WorkloadPodsReady,
++				Status:             metav1.ConditionTrue,
++				Reason:             "PodsReady",
++				Message:            "All pods are ready or succeeded",
++				LastTransitionTime: metav1.NewTime(now.Add(-readyFor)),
++			}).
++			RequeueState(new(int32(3)), nil)
++	}
++
++	// readyWl returns a workload which is PodsReady for the given duration. It was
++	// admitted a minute before that, as the pods need time to become ready.
++	readyWl := func(readyFor time.Duration) *utiltestingapi.WorkloadWrapper {
++		return admittedWl(readyFor+time.Minute, readyFor)
++	}
++
++	// notReadyWl is an admitted workload which waits for its pods to start and
++	// carries a requeueState left by earlier evictions.
++	notReadyWl := readyWl(0).Condition(metav1.Condition{
++		Type:               kueue.WorkloadPodsReady,
++		Status:             metav1.ConditionFalse,
++		Reason:             kueue.WorkloadWaitForStart,
++		Message:            "Not all pods are ready or succeeded",
++		LastTransitionTime: metav1.NewTime(now.Add(-time.Minute)),
++	})
++
++	// recoveringWl waits for a failed pod to recover, and has done so for longer than
++	// the timeout. No recoveryTimeout is configured, so it is not timed out.
++	recoveringWl := readyWl(10 * time.Minute).Condition(metav1.Condition{
++		Type:               kueue.WorkloadPodsReady,
++		Status:             metav1.ConditionFalse,
++		Reason:             kueue.WorkloadWaitForRecovery,
++		Message:            "At least one pod has failed, waiting for recovery",
++		LastTransitionTime: metav1.NewTime(now.Add(-10 * time.Minute)),
++	})
++
++	// readmittedWl was re-admitted 30s ago. Its PodsReady condition is still True
++	// from the previous admission 10m ago, because the job reconciler has not
++	// reset it yet.
++	readmittedWl := admittedWl(30*time.Second, 10*time.Minute)
++
++	// evictedWl has been preempted but is still admitted while it drains, and
++	// its PodsReady condition is left over from before the eviction.
++	evictedWl := readyWl(6 * time.Minute).Condition(metav1.Condition{
++		Type:               kueue.WorkloadEvicted,
++		Status:             metav1.ConditionTrue,
++		Reason:             kueue.WorkloadEvictedByPreemption,
++		Message:            "Preempted to accommodate a workload",
++		LastTransitionTime: metav1.NewTime(now.Add(-time.Minute)),
++	})
++
++	// checksPendingWl has its quota reserved but is not admitted, because the
++	// AdmissionCheck of its ClusterQueue is Pending. Its PodsReady condition
++	// is left over from an earlier admission.
++	checksPendingWl := utiltestingapi.MakeWorkload("wl", "ns").
++		Queue("lq").
++		ControllerReference(batchv1.SchemeGroupVersion.WithKind("Job"), "ownername", "owneruid").
++		ReserveQuotaAt(utiltestingapi.MakeAdmission("cq").
++			PodSets(utiltestingapi.MakePodSetAssignment(kueue.DefaultPodSetName).Assignment(corev1.ResourceCPU, "flavor1", "1").Obj()).
++			Obj(), now).
++		AdmissionCheck(kueue.AdmissionCheckState{
++			Name:               "ac1",
++			State:              kueue.CheckStatePending,
++			LastTransitionTime: metav1.NewTime(now),
++		}).
++		Condition(metav1.Condition{
++			Type:               kueue.WorkloadPodsReady,
++			Status:             metav1.ConditionTrue,
++			Reason:             "PodsReady",
++			Message:            "All pods are ready or succeeded",
++			LastTransitionTime: metav1.NewTime(now.Add(-10 * time.Minute)),
++		}).
++		RequeueState(new(int32(3)), nil)
++
++	cases := map[string]reconcileTestCase{
++		"should keep the requeueState after sustained readiness when the gate is disabled": {
++			featureGates: map[featuregate.Feature]bool{
++				features.ResetRequeueStateOnPodsReady: false,
++			},
++			reconcilerOpts: []Option{WithWaitForPodsReady(timeoutConfig)},
++			workload:       readyWl(10 * time.Minute).Obj(),
++			wantWorkload:   readyWl(10 * time.Minute).Obj(),
++			wantResult:     reconcile.Result{},
++		},
++		"should keep the requeueState and requeue when the readiness is sustained shorter than the timeout": {
++			featureGates: map[featuregate.Feature]bool{
++				features.ResetRequeueStateOnPodsReady: true,
++			},
++			reconcilerOpts: []Option{WithWaitForPodsReady(timeoutConfig)},
++			workload:       readyWl(2 * time.Minute).Obj(),
++			wantWorkload:   readyWl(2 * time.Minute).Obj(),
++			wantResult:     reconcile.Result{RequeueAfter: 3 * time.Minute},
++		},
++		"should clear the requeueState after readiness sustained for at least the timeout": {
++			featureGates: map[featuregate.Feature]bool{
++				features.ResetRequeueStateOnPodsReady: true,
++			},
++			reconcilerOpts: []Option{WithWaitForPodsReady(timeoutConfig)},
++			workload:       readyWl(5 * time.Minute).Obj(),
++			wantWorkload:   readyWl(5*time.Minute).RequeueState(nil, nil).Obj(),
++			wantEvents: []utiltesting.EventRecord{
++				{
++					Key:       types.NamespacedName{Name: "wl", Namespace: "ns"},
++					EventType: corev1.EventTypeNormal,
++					Reason:    "RequeueStateReset",
++					Message:   "Reset the requeue count (was 3) after PodsReady was True for at least 5m0s",
++				},
++			},
++			wantResult: reconcile.Result{},
++		},
++		"should measure the window from the admission when PodsReady is still True from an earlier admission": {
++			featureGates: map[featuregate.Feature]bool{
++				features.ResetRequeueStateOnPodsReady: true,
++			},
++			reconcilerOpts: []Option{WithWaitForPodsReady(timeoutConfig)},
++			workload:       readmittedWl.Clone().Obj(),
++			wantWorkload:   readmittedWl.Clone().Obj(),
++			wantResult:     reconcile.Result{RequeueAfter: 4*time.Minute + 30*time.Second},
++		},
++		"should keep the requeueState when PodsReady is False": {
++			featureGates: map[featuregate.Feature]bool{
++				features.ResetRequeueStateOnPodsReady: true,
++			},
++			reconcilerOpts: []Option{WithWaitForPodsReady(timeoutConfig)},
++			workload:       notReadyWl.Clone().Obj(),
++			wantWorkload:   notReadyWl.Clone().Obj(),
++			wantResult:     reconcile.Result{RequeueAfter: 4 * time.Minute},
++		},
++		"should keep the requeueState when PodsReady has been False for longer than the timeout": {
++			featureGates: map[featuregate.Feature]bool{
++				features.ResetRequeueStateOnPodsReady: true,
++			},
++			reconcilerOpts: []Option{WithWaitForPodsReady(timeoutConfig)},
++			workload:       recoveringWl.Clone().Obj(),
++			wantWorkload:   recoveringWl.Clone().Obj(),
++			wantResult:     reconcile.Result{},
++		},
++		"should not reset the requeueState when no waitForPodsReady timeout is configured": {
++			featureGates: map[featuregate.Feature]bool{
++				features.ResetRequeueStateOnPodsReady: true,
++			},
++			workload:     readyWl(10 * time.Minute).Obj(),
++			wantWorkload: readyWl(10 * time.Minute).Obj(),
++			wantResult:   reconcile.Result{},
++		},
++		"should do nothing when the requeueState is already cleared": {
++			featureGates: map[featuregate.Feature]bool{
++				features.ResetRequeueStateOnPodsReady: true,
++			},
++			reconcilerOpts: []Option{WithWaitForPodsReady(timeoutConfig)},
++			workload:       readyWl(10*time.Minute).RequeueState(nil, nil).Obj(),
++			wantWorkload:   readyWl(10*time.Minute).RequeueState(nil, nil).Obj(),
++			wantResult:     reconcile.Result{},
++		},
++		"should return the error when clearing the requeueState fails": {
++			featureGates: map[featuregate.Feature]bool{
++				features.ResetRequeueStateOnPodsReady: true,
++			},
++			reconcilerOpts: []Option{WithWaitForPodsReady(timeoutConfig)},
++			patchErr:       errStatus,
++			workload:       readyWl(5 * time.Minute).Obj(),
++			wantWorkload:   readyWl(5 * time.Minute).Obj(),
++			wantError:      errStatus,
++		},
++		"should requeue after the earlier of the PodsReady and maximumExecutionTime timers when the gate is disabled": {
++			featureGates: map[featuregate.Feature]bool{
++				features.ResetRequeueStateOnPodsReady: false,
++			},
++			reconcilerOpts: []Option{WithWaitForPodsReady(timeoutConfig)},
++			workload:       notReadyWl.Clone().MaximumExecutionTimeSeconds(120).Obj(),
++			wantWorkload:   notReadyWl.Clone().MaximumExecutionTimeSeconds(120).Obj(),
++			wantResult:     reconcile.Result{RequeueAfter: time.Minute},
++		},
++		"should requeue at the maximumExecutionTime when it is due before the requeueState reset": {
++			featureGates: map[featuregate.Feature]bool{
++				features.ResetRequeueStateOnPodsReady: true,
++			},
++			reconcilerOpts: []Option{WithWaitForPodsReady(timeoutConfig)},
++			workload:       readyWl(2 * time.Minute).MaximumExecutionTimeSeconds(240).Obj(),
++			wantWorkload:   readyWl(2 * time.Minute).MaximumExecutionTimeSeconds(240).Obj(),
++			wantResult:     reconcile.Result{RequeueAfter: time.Minute},
++		},
++		"should requeue at the requeueState reset when it is due before the maximumExecutionTime": {
++			featureGates: map[featuregate.Feature]bool{
++				features.ResetRequeueStateOnPodsReady: true,
++			},
++			reconcilerOpts: []Option{WithWaitForPodsReady(timeoutConfig)},
++			workload:       readyWl(4*time.Minute + 30*time.Second).MaximumExecutionTimeSeconds(450).Obj(),
++			wantWorkload:   readyWl(4*time.Minute + 30*time.Second).MaximumExecutionTimeSeconds(450).Obj(),
++			wantResult:     reconcile.Result{RequeueAfter: 30 * time.Second},
++		},
++		"should not reset the requeueState of an evicted workload which is still admitted": {
++			featureGates: map[featuregate.Feature]bool{
++				features.ResetRequeueStateOnPodsReady: true,
++			},
++			reconcilerOpts: []Option{WithWaitForPodsReady(timeoutConfig)},
++			workload:       evictedWl.Clone().Obj(),
++			wantWorkload:   evictedWl.Clone().Obj(),
++			wantResult:     reconcile.Result{},
++		},
++		"should not reset the requeueState when the quota is reserved but the workload is not admitted": {
++			featureGates: map[featuregate.Feature]bool{
++				features.ResetRequeueStateOnPodsReady: true,
++			},
++			reconcilerOpts: []Option{WithWaitForPodsReady(timeoutConfig)},
++			cq: utiltestingapi.MakeClusterQueue("cq").
++				ResourceGroup(*utiltestingapi.MakeFlavorQuotas("flavor1").Obj()).
++				AdmissionChecks("ac1").
++				Obj(),
++			lq:       utiltestingapi.MakeLocalQueue("lq", "ns").ClusterQueue("cq").Obj(),
++			workload: checksPendingWl.Clone().Obj(),
++			wantWorkload: checksPendingWl.Clone().
++				Condition(metav1.Condition{
++					Type:    kueue.WorkloadAdmitted,
++					Status:  metav1.ConditionFalse,
++					Reason:  kueue.WorkloadAdmittedReasonUnsatisfiedAdmissionChecks,
++					Message: "The workload has not all checks ready",
++				}).
++				Obj(),
++			wantResult: reconcile.Result{},
++		},
++		"should reset the requeueState after the per-workload timeout when it is shorter than the cluster-level one": {
++			featureGates: map[featuregate.Feature]bool{
++				features.ResetRequeueStateOnPodsReady:  true,
++				features.WorkloadLevelWaitForPodsReady: true,
++			},
++			reconcilerOpts: []Option{WithWaitForPodsReady(timeoutConfig)},
++			workload:       readyWl(2 * time.Minute).WaitForPodsReady(&kueue.WaitForPodsReady{TimeoutSeconds: new(int64(60))}).Obj(),
++			wantWorkload: readyWl(2*time.Minute).
++				WaitForPodsReady(&kueue.WaitForPodsReady{TimeoutSeconds: new(int64(60))}).
++				RequeueState(nil, nil).
++				Obj(),
++			wantEvents: []utiltesting.EventRecord{
++				{
++					Key:       types.NamespacedName{Name: "wl", Namespace: "ns"},
++					EventType: corev1.EventTypeNormal,
++					Reason:    "RequeueStateReset",
++					Message:   "Reset the requeue count (was 3) after PodsReady was True for at least 1m0s",
++				},
++			},
++			wantResult: reconcile.Result{},
++		},
++	}
++	runReconcileTestCases(t, cases, fakeClock)
++}
+diff --git a/test/integration/singlecluster/scheduler/podsready/scheduler_test.go b/test/integration/singlecluster/scheduler/podsready/scheduler_test.go
+index 5019bf9..7c7d88c 100644
+--- a/test/integration/singlecluster/scheduler/podsready/scheduler_test.go
++++ b/test/integration/singlecluster/scheduler/podsready/scheduler_test.go
+@@ -420,6 +420,73 @@ var _ = ginkgo.Describe("SchedulerWithWaitForPodsReady", func() {
+ 		})
+ 	})
+ 
++	var _ = ginkgo.Context("RequeueState reset on sustained PodsReady", ginkgo.Label("feature:resetrequeuestateonpodsready"), func() {
++		ginkgo.BeforeEach(func() {
++			features.SetFeatureGateDuringTest(ginkgo.GinkgoTB(), features.ResetRequeueStateOnPodsReady, true)
++			// Leaves time to mark the re-admitted workload PodsReady before this timeout evicts it again.
++			podsReadyTimeout = 3 * time.Second
++			requeueingBackoffLimitCount = new(int32(2))
++		})
++
++		ginkgo.It("Should reset the requeueState after sustained PodsReady and restart the requeue count", framework.SlowSpec, func() {
++			ginkgo.By("create the 'prod' workload")
++			prodWl := utiltestingapi.MakeWorkload("prod", ns.Name).Queue(kueue.LocalQueueName(prodQueue.Name)).Request(corev1.ResourceCPU, "2").Obj()
++			behavioral.MustCreate(ctx, k8sClient, prodWl)
++
++			ginkgo.By("checking the 'prod' workload is admitted")
++			behavioral.ExpectWorkloadsToHaveQuotaReservation(ctx, k8sClient, prodClusterQ.Name, prodWl)
++
++			ginkgo.By("wait for the 'prod' workload to be evicted by the PodsReady timeout")
++			behavioral.AwaitWorkloadEvictionByPodsReadyTimeout(ctx, k8sClient, client.ObjectKeyFromObject(prodWl), podsReadyTimeout)
++			integration.SetRequeuedConditionWithPodsReadyTimeout(ctx, k8sClient, client.ObjectKeyFromObject(prodWl))
++			behavioral.FinishEvictionForWorkloads(ctx, k8sClient, prodWl)
++			behavioral.ExpectWorkloadToHaveRequeueState(ctx, k8sClient, client.ObjectKeyFromObject(prodWl), &kueue.RequeueState{
++				Count: new(int32(1)),
++			}, false)
++
++			ginkgo.By("re-admit the 'prod' workload and mark it PodsReady")
++			behavioral.ExpectWorkloadsToHaveQuotaReservation(ctx, k8sClient, prodClusterQ.Name, prodWl)
++			gomega.Eventually(func(g gomega.Gomega) {
++				g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(prodWl), prodWl)).Should(gomega.Succeed())
++				g.Expect(workloadpatching.PatchAdmissionStatus(ctx, k8sClient, prodWl, behavioral.RealClock, func(wl *kueue.Workload) (bool, error) {
++					apimeta.SetStatusCondition(&wl.Status.Conditions, metav1.Condition{
++						Type:    kueue.WorkloadPodsReady,
++						Status:  metav1.ConditionTrue,
++						Reason:  kueue.WorkloadStarted,
++						Message: "All pods reached readiness and the workload is running",
++					})
++					return true, nil
++				})).Should(gomega.Succeed())
++			}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
++
++			ginkgo.By("the requeueState is cleared once PodsReady has been True for the timeout")
++			gomega.Eventually(func(g gomega.Gomega) {
++				g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(prodWl), prodWl)).Should(gomega.Succeed())
++				g.Expect(prodWl.Status.RequeueState).Should(gomega.BeNil())
++			}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
++
++			ginkgo.By("the next PodsReady timeout eviction restarts the requeue count at one")
++			gomega.Eventually(func(g gomega.Gomega) {
++				g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(prodWl), prodWl)).Should(gomega.Succeed())
++				g.Expect(workloadpatching.PatchAdmissionStatus(ctx, k8sClient, prodWl, behavioral.RealClock, func(wl *kueue.Workload) (bool, error) {
++					apimeta.SetStatusCondition(&wl.Status.Conditions, metav1.Condition{
++						Type:    kueue.WorkloadPodsReady,
++						Status:  metav1.ConditionFalse,
++						Reason:  kueue.WorkloadWaitForStart,
++						Message: "Not all pods are ready or succeeded",
++					})
++					return true, nil
++				})).Should(gomega.Succeed())
++			}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
++			behavioral.AwaitWorkloadEvictionByPodsReadyTimeout(ctx, k8sClient, client.ObjectKeyFromObject(prodWl), podsReadyTimeout)
++			integration.SetRequeuedConditionWithPodsReadyTimeout(ctx, k8sClient, client.ObjectKeyFromObject(prodWl))
++			behavioral.FinishEvictionForWorkloads(ctx, k8sClient, prodWl)
++			behavioral.ExpectWorkloadToHaveRequeueState(ctx, k8sClient, client.ObjectKeyFromObject(prodWl), &kueue.RequeueState{
++				Count: new(int32(1)),
++			}, false)
++		})
++	})
++
+ 	var _ = ginkgo.Context("Tiny PodsReady timeout", func() {
+ 		ginkgo.BeforeEach(func() {
+ 			podsReadyTimeout = behavioral.TinyTimeout

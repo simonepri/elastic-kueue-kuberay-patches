@@ -8,18 +8,10 @@ When Kueue admits multi-slice elastic workloads on dynamic capacity, long-lived 
 Strip per-attempt Karpenter node selectors and anti-theft tolerations from elastic job pod templates via deferKarpenterPlacementToPods so subsequent slices do not inherit stale placement. In ElasticJobUngater, inject admission check tolerations onto gated elastic pods before releasing their scheduling gates when KarpenterAdmissionCheck is enabled.
 ---
 diff --git a/pkg/controller/elasticjobs/elastic_job_ungater.go b/pkg/controller/elasticjobs/elastic_job_ungater.go
-index b824baae4..8606f60ad 100644
+index b51bdd768..3b48c3ba2 100644
 --- a/pkg/controller/elasticjobs/elastic_job_ungater.go
 +++ b/pkg/controller/elasticjobs/elastic_job_ungater.go
-@@ -45,6 +45,7 @@ import (
- 	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
- 	"sigs.k8s.io/kueue/pkg/constants"
- 	"sigs.k8s.io/kueue/pkg/controller/core"
-+	"sigs.k8s.io/kueue/pkg/features"
- 	"sigs.k8s.io/kueue/pkg/metrics"
- 	utilclient "sigs.k8s.io/kueue/pkg/util/client"
- 	"sigs.k8s.io/kueue/pkg/util/expectations"
-@@ -191,6 +192,7 @@ func (r *elasticJobUngater) Reconcile(ctx context.Context, req reconcile.Request
+@@ -208,6 +208,7 @@ func (r *elasticJobUngater) Reconcile(ctx context.Context, req reconcile.Request
  type podAdmissionUpdate struct {
  	annotations  map[string]string
  	nodeSelector map[string]string
@@ -27,7 +19,7 @@ index b824baae4..8606f60ad 100644
  }
  
  func admissionUpdateForPodSet(wl *kueue.Workload, podSetName kueue.PodSetReference) (podAdmissionUpdate, error) {
-@@ -224,6 +226,12 @@ func admissionUpdateForPodSet(wl *kueue.Workload, podSetName kueue.PodSetReferen
+@@ -241,6 +242,12 @@ func admissionUpdateForPodSet(wl *kueue.Workload, podSetName kueue.PodSetReferen
  				}
  				update.nodeSelector[key] = value
  			}
@@ -40,7 +32,7 @@ index b824baae4..8606f60ad 100644
  		}
  	}
  	return update, nil
-@@ -259,9 +267,25 @@ func refreshPodAdmission(pod *corev1.Pod, update podAdmissionUpdate) (bool, erro
+@@ -276,15 +283,32 @@ func refreshPodAdmission(pod *corev1.Pod, update podAdmissionUpdate) (bool, erro
  		utilmaps.Copy(&pod.Annotations, update.annotations)
  		utilmaps.Copy(&pod.Spec.NodeSelector, update.nodeSelector)
  	}
@@ -63,9 +55,16 @@ index b824baae4..8606f60ad 100644
 +	return changed
 +}
 +
- func (r *elasticJobUngater) podsToUngate(ctx context.Context, wl *kueue.Workload) ([]*corev1.Pod, error) {
- 	// All pods in the slice chain share the same WorkloadSliceNameAnnotation,
- 	// so the index lookup returns every pod created on behalf of this job.
+ // podsToUngate lists the slice's Pods once and returns the Pods to ungate plus the per-PodSet count
+ // of already-ungated non-terminal Pods (which consume quota). The caller feeds that count to
+ // releaseReclaimedQuota, so a reconcile lists the Pods only once.
+ func (r *elasticJobUngater) podsToUngate(ctx context.Context, wl *kueue.Workload) ([]*corev1.Pod, map[kueue.PodSetReference]int32, error) {
+ 	log := ctrl.LoggerFrom(ctx)
+ 	pods, err := workloadslicing.ListPodsForWorkloadSlice(ctx, r.client, wl.Namespace, workloadslicing.SliceName(wl))
++
+ 	if err != nil {
+ 		return nil, nil, fmt.Errorf("listing pods for workload slice: %w", err)
+ 	}
 diff --git a/pkg/controller/jobframework/karpenter_placement.go b/pkg/controller/jobframework/karpenter_placement.go
 new file mode 100644
 index 000000000..32e058554
@@ -141,10 +140,10 @@ index 000000000..32e058554
 +	}
 +}
 diff --git a/pkg/controller/jobframework/reconciler.go b/pkg/controller/jobframework/reconciler.go
-index d759eac1d..ffd941c63 100644
+index e96e43f2a..e841602d1 100644
 --- a/pkg/controller/jobframework/reconciler.go
 +++ b/pkg/controller/jobframework/reconciler.go
-@@ -1815,6 +1815,7 @@ func expectedRunningPodSets(ctx context.Context, c client.Client, wl *kueue.Work
+@@ -1940,6 +1940,7 @@ func expectedRunningPodSets(ctx context.Context, c client.Client, wl *kueue.Work
  	infoMap := slices.ToRefMap(info, func(psi *podset.PodSetInfo) kueue.PodSetReference { return psi.Name })
  	runningPodSets := wl.Spec.DeepCopy().PodSets
  	canBePartiallyAdmitted := workload.CanBePartiallyAdmitted(wl)
@@ -152,7 +151,7 @@ index d759eac1d..ffd941c63 100644
  	for i := range runningPodSets {
  		ps := &runningPodSets[i]
  		psi, found := infoMap[ps.Name]
-@@ -1929,6 +1930,7 @@ func (r *JobReconciler) startJob(ctx context.Context, job GenericJob, object cli
+@@ -2057,6 +2058,7 @@ func (r *JobReconciler) startJob(ctx context.Context, job GenericJob, object cli
  	if err != nil {
  		return err
  	}
@@ -161,10 +160,10 @@ index d759eac1d..ffd941c63 100644
  		if err := deferAdmissionCheckNodeSelectorsToPods(ctx, r.client, wl, info); err != nil {
  			return err
 diff --git a/pkg/controller/elasticjobs/elastic_job_ungater_test.go b/pkg/controller/elasticjobs/elastic_job_ungater_test.go
-index 2c0a3b149..5e54be7c5 100644
+index 4318a0e17..1447ff85f 100644
 --- a/pkg/controller/elasticjobs/elastic_job_ungater_test.go
 +++ b/pkg/controller/elasticjobs/elastic_job_ungater_test.go
-@@ -98,8 +98,13 @@ func makeElasticPodForPodSet(name string, podSet kueue.PodSetReference) *testing
+@@ -102,8 +102,13 @@ func makeElasticPodForPodSet(name string, podSet kueue.PodSetReference) *testing
  		Label(constants.PodSetLabel, string(podSet))
  }
  
@@ -178,7 +177,7 @@ index 2c0a3b149..5e54be7c5 100644
  	now := time.Now().Truncate(time.Second)
  	errPatchPod0 := errors.New("pod-0 patch error")
  	errPatchPod2 := errors.New("pod-2 patch error")
-@@ -974,6 +979,56 @@ func TestReconcile(t *testing.T) {
+@@ -978,6 +983,56 @@ func TestReconcile(t *testing.T) {
  					NodeSelector("cloud.example.com/provisioning-request", "current-booking").
  					Obj(),
  			},

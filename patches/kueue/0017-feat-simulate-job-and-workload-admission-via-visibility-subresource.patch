@@ -10,12 +10,10 @@ Determining admission feasibility in Kueue requires evaluating complex queue hie
 Expose a dry-run admission simulation endpoint under /apis/visibility.kueue.x-k8s.io/v1beta2/namespaces/{namespace}/localqueues/{localqueue}/simulate behind the PreSubmissionSimulator feature gate. Allow clients to POST hypothetical Job or Workload manifests and return simulated admission decisions, flavor allocations, pod set counts, and queue placement reasons without mutating cluster state.
 ---
 diff --git a/apis/visibility/openapi/zz_generated.openapi.go b/apis/visibility/openapi/zz_generated.openapi.go
-index f46c0887e..b8ecc9926 100644
+index 3e86c0da9..65b9ab2cb 100644
 --- a/apis/visibility/openapi/zz_generated.openapi.go
 +++ b/apis/visibility/openapi/zz_generated.openapi.go
-@@ -34,75 +34,82 @@ import (
- 
- func GetOpenAPIDefinitions(ref common.ReferenceCallback) map[string]common.OpenAPIDefinition {
+@@ -35,64 +35,71 @@ func GetOpenAPIDefinitions(ref common.ReferenceCallback) map[string]common.OpenA
  	return map[string]common.OpenAPIDefinition{
 -		resource.Quantity{}.OpenAPIModelName():               schema_apimachinery_pkg_api_resource_Quantity(ref),
 -		v1.APIGroup{}.OpenAPIModelName():                     schema_pkg_apis_meta_v1_APIGroup(ref),
@@ -72,13 +70,6 @@ index f46c0887e..b8ecc9926 100644
 -		runtime.TypeMeta{}.OpenAPIModelName():                schema_k8sio_apimachinery_pkg_runtime_TypeMeta(ref),
 -		runtime.Unknown{}.OpenAPIModelName():                 schema_k8sio_apimachinery_pkg_runtime_Unknown(ref),
 -		version.Info{}.OpenAPIModelName():                    schema_k8sio_apimachinery_pkg_version_Info(ref),
--		v1beta1.ClusterQueue{}.OpenAPIModelName():            schema_kueue_apis_visibility_v1beta1_ClusterQueue(ref),
--		v1beta1.ClusterQueueList{}.OpenAPIModelName():        schema_kueue_apis_visibility_v1beta1_ClusterQueueList(ref),
--		v1beta1.LocalQueue{}.OpenAPIModelName():              schema_kueue_apis_visibility_v1beta1_LocalQueue(ref),
--		v1beta1.LocalQueueList{}.OpenAPIModelName():          schema_kueue_apis_visibility_v1beta1_LocalQueueList(ref),
--		v1beta1.PendingWorkload{}.OpenAPIModelName():         schema_kueue_apis_visibility_v1beta1_PendingWorkload(ref),
--		v1beta1.PendingWorkloadOptions{}.OpenAPIModelName():  schema_kueue_apis_visibility_v1beta1_PendingWorkloadOptions(ref),
--		v1beta1.PendingWorkloadsSummary{}.OpenAPIModelName(): schema_kueue_apis_visibility_v1beta1_PendingWorkloadsSummary(ref),
 -		v1beta2.ClusterQueue{}.OpenAPIModelName():            schema_kueue_apis_visibility_v1beta2_ClusterQueue(ref),
 -		v1beta2.ClusterQueueList{}.OpenAPIModelName():        schema_kueue_apis_visibility_v1beta2_ClusterQueueList(ref),
 -		v1beta2.LocalQueue{}.OpenAPIModelName():              schema_kueue_apis_visibility_v1beta2_LocalQueue(ref),
@@ -141,13 +132,6 @@ index f46c0887e..b8ecc9926 100644
 +		runtime.TypeMeta{}.OpenAPIModelName():                    schema_k8sio_apimachinery_pkg_runtime_TypeMeta(ref),
 +		runtime.Unknown{}.OpenAPIModelName():                     schema_k8sio_apimachinery_pkg_runtime_Unknown(ref),
 +		version.Info{}.OpenAPIModelName():                        schema_k8sio_apimachinery_pkg_version_Info(ref),
-+		v1beta1.ClusterQueue{}.OpenAPIModelName():                schema_kueue_apis_visibility_v1beta1_ClusterQueue(ref),
-+		v1beta1.ClusterQueueList{}.OpenAPIModelName():            schema_kueue_apis_visibility_v1beta1_ClusterQueueList(ref),
-+		v1beta1.LocalQueue{}.OpenAPIModelName():                  schema_kueue_apis_visibility_v1beta1_LocalQueue(ref),
-+		v1beta1.LocalQueueList{}.OpenAPIModelName():              schema_kueue_apis_visibility_v1beta1_LocalQueueList(ref),
-+		v1beta1.PendingWorkload{}.OpenAPIModelName():             schema_kueue_apis_visibility_v1beta1_PendingWorkload(ref),
-+		v1beta1.PendingWorkloadOptions{}.OpenAPIModelName():      schema_kueue_apis_visibility_v1beta1_PendingWorkloadOptions(ref),
-+		v1beta1.PendingWorkloadsSummary{}.OpenAPIModelName():     schema_kueue_apis_visibility_v1beta1_PendingWorkloadsSummary(ref),
 +		v1beta2.ClusterQueue{}.OpenAPIModelName():                schema_kueue_apis_visibility_v1beta2_ClusterQueue(ref),
 +		v1beta2.ClusterQueueList{}.OpenAPIModelName():            schema_kueue_apis_visibility_v1beta2_ClusterQueueList(ref),
 +		v1beta2.LocalQueue{}.OpenAPIModelName():                  schema_kueue_apis_visibility_v1beta2_LocalQueue(ref),
@@ -163,11 +147,7 @@ index f46c0887e..b8ecc9926 100644
 +		v1beta2.WorkloadSimulationSpec{}.OpenAPIModelName():      schema_kueue_apis_visibility_v1beta2_WorkloadSimulationSpec(ref),
 +		v1beta2.WorkloadSimulationStatus{}.OpenAPIModelName():    schema_kueue_apis_visibility_v1beta2_WorkloadSimulationStatus(ref),
  	}
- }
- 
-@@ -3421,3 +3428,434 @@ func schema_kueue_apis_visibility_v1beta2_PendingWorkloadsSummary(ref common.Ref
- 			v1.ObjectMeta{}.OpenAPIModelName(), v1beta2.PendingWorkload{}.OpenAPIModelName()},
- 	}
+@@ -3094 +3101,432 @@ func schema_kueue_apis_visibility_v1beta2_PendingWorkloadsSummary(ref common.Ref
  }
 +
 +func schema_kueue_apis_visibility_v1beta2_SimulatedPodSetAssignment(ref common.ReferenceCallback) common.OpenAPIDefinition {
@@ -604,15 +584,11 @@ diff --git a/apis/visibility/v1beta2/groupversion_info.go b/apis/visibility/v1be
 index dc247c70d..7f0b532c5 100644
 --- a/apis/visibility/v1beta2/groupversion_info.go
 +++ b/apis/visibility/v1beta2/groupversion_info.go
-@@ -44,7 +44,7 @@ var (
- )
- 
+@@ -46,3 +46,3 @@ var (
  func addKnownTypes(scheme *runtime.Scheme) error {
 -	scheme.AddKnownTypes(SchemeGroupVersion, &PendingWorkloadsSummary{}, &PendingWorkloadOptions{})
 +	scheme.AddKnownTypes(SchemeGroupVersion, &PendingWorkloadsSummary{}, &PendingWorkloadOptions{}, &WorkloadSimulation{})
  	metav1.AddToGroupVersion(scheme, SchemeGroupVersion)
- 	return nil
- }
 diff --git a/apis/visibility/v1beta2/simulation_types.go b/apis/visibility/v1beta2/simulation_types.go
 new file mode 100644
 index 000000000..0b3ade4ec
@@ -851,19 +827,13 @@ diff --git a/apis/visibility/v1beta2/zz_generated.deepcopy.go b/apis/visibility/
 index 572a6a9dd..d74eaaa35 100644
 --- a/apis/visibility/v1beta2/zz_generated.deepcopy.go
 +++ b/apis/visibility/v1beta2/zz_generated.deepcopy.go
-@@ -21,7 +21,9 @@ limitations under the License.
- package v1beta2
- 
+@@ -23,3 +23,5 @@ package v1beta2
  import (
 +	"k8s.io/api/core/v1"
  	"k8s.io/apimachinery/pkg/runtime"
 +	kueuev1beta2 "sigs.k8s.io/kueue/apis/kueue/v1beta2"
  )
- 
- // DeepCopyInto is an autogenerated deepcopy function, copying the receiver, writing into out. in must be non-nil.
-@@ -211,3 +213,187 @@ func (in *PendingWorkloadsSummary) DeepCopyObject() runtime.Object {
- 	}
- 	return nil
+@@ -213 +215,185 @@ func (in *PendingWorkloadsSummary) DeepCopyObject() runtime.Object {
  }
 +
 +// DeepCopyInto is an autogenerated deepcopy function, copying the receiver, writing into out. in must be non-nil.
@@ -1053,9 +1023,7 @@ diff --git a/apis/visibility/v1beta2/zz_generated.model_name.go b/apis/visibilit
 index aebd424a8..3ac8d18ca 100644
 --- a/apis/visibility/v1beta2/zz_generated.model_name.go
 +++ b/apis/visibility/v1beta2/zz_generated.model_name.go
-@@ -55,3 +55,38 @@ func (in PendingWorkloadOptions) OpenAPIModelName() string {
- func (in PendingWorkloadsSummary) OpenAPIModelName() string {
- 	return "io.k8s.kueue.visibility.v1beta2.PendingWorkloadsSummary"
+@@ -57 +57,36 @@ func (in PendingWorkloadsSummary) OpenAPIModelName() string {
  }
 +
 +// OpenAPIModelName returns the OpenAPI model name for this type.
@@ -1093,28 +1061,18 @@ index aebd424a8..3ac8d18ca 100644
 +	return "io.k8s.kueue.visibility.v1beta2.WorkloadSimulationStatus"
 +}
 diff --git a/cmd/kueue/main.go b/cmd/kueue/main.go
-index a0f542cae..b5526c255 100644
+index e67574d73..729372ef8 100644
 --- a/cmd/kueue/main.go
 +++ b/cmd/kueue/main.go
-@@ -30,7 +30,6 @@ import (
- 	"go.uber.org/zap/zapcore"
- 	resourceapi "k8s.io/api/resource/v1"
+@@ -30,3 +30,2 @@ import (
  	schedulingv1 "k8s.io/api/scheduling/v1"
 -	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
  	"k8s.io/apimachinery/pkg/runtime"
- 	utilruntime "k8s.io/apimachinery/pkg/util/runtime"
- 	"k8s.io/apimachinery/pkg/util/sets"
-@@ -80,7 +79,6 @@ import (
- 	"sigs.k8s.io/kueue/pkg/scheduler/preemption/fairsharing"
- 	"sigs.k8s.io/kueue/pkg/util/cert"
+@@ -82,3 +81,2 @@ import (
  	utildra "sigs.k8s.io/kueue/pkg/util/dra"
 -	"sigs.k8s.io/kueue/pkg/util/expectations"
  	"sigs.k8s.io/kueue/pkg/util/kubeversion"
- 	utillogging "sigs.k8s.io/kueue/pkg/util/logging"
- 	"sigs.k8s.io/kueue/pkg/util/roletracker"
-@@ -450,7 +448,12 @@ func main() {
- 		ResourceSliceAPIAvailable: resourceSliceAPIAvailable,
- 		ClusterProfileCRDPresent:  clusterProfileCRDPresent,
+@@ -462,3 +460,8 @@ func main() {
  	}
 -	if err := setupControllers(ctx, mgr, cCache, queues, &cfg, serverVersionFetcher, integrationManager, controllerOpts); err != nil {
 +	jfOpts, err := jobFrameworkOptions(&cfg, serverVersionFetcher, integrationManager, cCache, queues, roleTracker, customLabels)
@@ -1124,13 +1082,9 @@ index a0f542cae..b5526c255 100644
 +	}
 +	if err := setupControllers(ctx, mgr, cCache, queues, &cfg, serverVersionFetcher, integrationManager, jfOpts, controllerOpts); err != nil {
  		setupLog.Error(err, "Unable to setup controllers")
- 		os.Exit(1)
- 	}
-@@ -463,16 +466,19 @@ func main() {
- 	go queues.CleanUpOnContext(ctx)
- 	go cCache.CleanUpOnContext(ctx)
+@@ -475,5 +478,8 @@ func main() {
  
-+	schedulerOpts := schedulerOptions(&cfg, roleTracker, preemptionExpectations, customLabels, resourceFormatter)
++	schedulerOpts := schedulerOptions(&cfg, roleTracker, preemptionExpectations, preemptionLimitTracker, customLabels, resourceFormatter)
  	if features.Enabled(features.VisibilityOnDemand) {
 +		simulator := scheduler.NewSimulator(queues, cCache, mgr.GetClient(), schedulerOpts...)
 +		jobs := jobframework.NewWorkloadBuilder(mgr.GetClient(), jfOpts...)
@@ -1138,29 +1092,18 @@ index a0f542cae..b5526c255 100644
 -			if err := visibility.CreateAndStartVisibilityServer(ctx, queues, &cfg, kubeConfig, parsedTLSConfig); err != nil {
 +			if err := visibility.CreateAndStartVisibilityServer(ctx, queues, simulator, jobs, &cfg, kubeConfig, parsedTLSConfig); err != nil {
  				setupLog.Error(err, "Unable to create and start visibility server")
- 				os.Exit(1)
- 			}
- 		}()
- 	}
+@@ -484,3 +490,3 @@ func main() {
  
--	if err := setupScheduler(mgr, cCache, queues, &cfg, roleTracker, preemptionExpectations, customLabels, resourceFormatter); err != nil {
+-	if err := setupScheduler(mgr, cCache, queues, &cfg, roleTracker, preemptionExpectations, preemptionLimitTracker, customLabels, resourceFormatter); err != nil {
 +	if err := setupScheduler(mgr, cCache, queues, schedulerOpts); err != nil {
  		setupLog.Error(err, "Could not setup scheduler")
- 		os.Exit(1)
- 	}
-@@ -543,6 +549,7 @@ func setupControllers(
- 	cfg *configapi.Configuration,
- 	serverVersionFetcher *kubeversion.ServerVersionFetcher,
+@@ -563,2 +569,3 @@ func setupControllers(
  	integrationManager *jobframework.IntegrationManager,
 +	jfOpts []jobframework.Option,
  	opts core.SetupControllersOpts,
- ) error {
- 	if failedCtrl, err := core.SetupControllers(mgr, queues, cCache, cfg, opts); err != nil {
-@@ -641,30 +648,6 @@ func setupControllers(
- 		}
- 	}
+@@ -667,26 +674,2 @@ func setupControllers(
  
--	labelKeysToCopy, annotationsToCopy := getLabelsAndAnnotationsToCopy(cfg)
+-	labelKeysToCopy, annotationsToCopy := jobframework.KeysToCopy(setupLog, cfg)
 -	jfOpts := []jobframework.Option{
 -		jobframework.WithIntegrationManager(integrationManager),
 -		jobframework.WithManageJobsWithoutQueueName(cfg.ManageJobsWithoutQueueName),
@@ -1185,11 +1128,7 @@ index a0f542cae..b5526c255 100644
 -	jfOpts = append(jfOpts, jobframework.WithManagedJobsNamespaceSelector(nsSelector))
 -
  	if err := integrationManager.SetupControllers(ctx, mgr, setupLog, jfOpts...); err != nil {
- 		return fmt.Errorf(
- 			"unable to create controller or webhook for kubernetesVersion %v: %w",
-@@ -713,30 +696,8 @@ func setupProbeEndpoints(mgr ctrl.Manager, certsReady <-chan struct{}) error {
- 	return nil
- }
+@@ -740,29 +723,4 @@ func setupProbeEndpoints(mgr ctrl.Manager) error {
  
 -func setupScheduler(
 -	mgr ctrl.Manager,
@@ -1198,6 +1137,7 @@ index a0f542cae..b5526c255 100644
 -	cfg *configapi.Configuration,
 -	roleTracker *roletracker.RoleTracker,
 -	preemptionExpectations *expectations.Store,
+-	preemptionLimitTracker *limits.PreemptionLimitTracker,
 -	customLabels *metrics.CustomLabels,
 -	resourceFormatter *resources.ResourceFormatter,
 -) error {
@@ -1212,20 +1152,20 @@ index a0f542cae..b5526c255 100644
 -		scheduler.WithQuotaCheckStrategy(quotaCheckStrategy(cfg)),
 -		scheduler.WithRoleTracker(roleTracker),
 -		scheduler.WithPreemptionExpectations(preemptionExpectations),
+-		scheduler.WithPreemptionLimitTracker(preemptionLimitTracker),
 -		scheduler.WithCustomLabels(customLabels),
 -		scheduler.WithResourceFormatter(resourceFormatter),
+-		scheduler.WithFailedTASReplacementRecoveryTimeout(waitforpodsready.RecoveryTimeout(cfg.WaitForPodsReady)),
 -	)
 +func setupScheduler(mgr ctrl.Manager, cCache *schdcache.Cache, queues *qcache.Manager, opts []scheduler.Option) error {
 +	sched := scheduler.New(queues, cCache, mgr.GetClient(), mgr.GetEventRecorder(constants.AdmissionName), opts...)
  	if err := mgr.Add(sched); err != nil {
- 		return fmt.Errorf("unable to add scheduler to manager: %w", err)
- 	}
 diff --git a/cmd/kueue/simulation_options.go b/cmd/kueue/simulation_options.go
 new file mode 100644
-index 000000000..a595161e0
+index 000000000..ef6639a23
 --- /dev/null
 +++ b/cmd/kueue/simulation_options.go
-@@ -0,0 +1,92 @@
+@@ -0,0 +1,97 @@
 +/*
 +Copyright The Kubernetes Authors.
 +
@@ -1257,9 +1197,11 @@ index 000000000..a595161e0
 +	"sigs.k8s.io/kueue/pkg/metrics"
 +	"sigs.k8s.io/kueue/pkg/resources"
 +	"sigs.k8s.io/kueue/pkg/scheduler"
++	"sigs.k8s.io/kueue/pkg/scheduler/preemption/limits"
 +	"sigs.k8s.io/kueue/pkg/util/expectations"
 +	"sigs.k8s.io/kueue/pkg/util/kubeversion"
 +	"sigs.k8s.io/kueue/pkg/util/roletracker"
++	"sigs.k8s.io/kueue/pkg/util/waitforpodsready"
 +)
 +
 +// schedulerOptions returns the options of the scheduler, which the visibility
@@ -1268,6 +1210,7 @@ index 000000000..a595161e0
 +	cfg *configapi.Configuration,
 +	roleTracker *roletracker.RoleTracker,
 +	preemptionExpectations *expectations.Store,
++	preemptionLimitTracker *limits.PreemptionLimitTracker,
 +	customLabels *metrics.CustomLabels,
 +	resourceFormatter *resources.ResourceFormatter,
 +) []scheduler.Option {
@@ -1278,8 +1221,10 @@ index 000000000..a595161e0
 +		scheduler.WithQuotaCheckStrategy(quotaCheckStrategy(cfg)),
 +		scheduler.WithRoleTracker(roleTracker),
 +		scheduler.WithPreemptionExpectations(preemptionExpectations),
++		scheduler.WithPreemptionLimitTracker(preemptionLimitTracker),
 +		scheduler.WithCustomLabels(customLabels),
 +		scheduler.WithResourceFormatter(resourceFormatter),
++		scheduler.WithFailedTASReplacementRecoveryTimeout(waitforpodsready.RecoveryTimeout(cfg.WaitForPodsReady)),
 +	}
 +}
 +
@@ -1299,7 +1244,7 @@ index 000000000..a595161e0
 +	if err != nil {
 +		return nil, fmt.Errorf("failed to parse managedJobsNamespaceSelector: %w", err)
 +	}
-+	labelKeysToCopy, annotationsToCopy := getLabelsAndAnnotationsToCopy(cfg)
++	labelKeysToCopy, annotationsToCopy := jobframework.KeysToCopy(setupLog, cfg)
 +	return []jobframework.Option{
 +		jobframework.WithIntegrationManager(integrationManager),
 +		jobframework.WithManageJobsWithoutQueueName(cfg.ManageJobsWithoutQueueName),
@@ -1442,10 +1387,10 @@ index 000000000..80e764c83
 +}
 diff --git a/pkg/controller/jobframework/simulate.go b/pkg/controller/jobframework/simulate.go
 new file mode 100644
-index 000000000..f6784753a
+index 000000000..08b650463
 --- /dev/null
 +++ b/pkg/controller/jobframework/simulate.go
-@@ -0,0 +1,284 @@
+@@ -0,0 +1,286 @@
 +/*
 +Copyright The Kubernetes Authors.
 +
@@ -1640,7 +1585,9 @@ index 000000000..f6784753a
 +func (b *WorkloadBuilder) build(ctx context.Context, job GenericJob) (wl *kueue.Workload, stored bool, err error) {
 +	defer func() {
 +		if r := recover(); r != nil {
-+			ctrl.LoggerFrom(ctx).V(2).Info("Kueue's job integration panicked on a simulated job", "panic", r, "stack", string(debug.Stack()))
++			if log := ctrl.LoggerFrom(ctx).V(5); log.Enabled() {
++				log.Info("Kueue's job integration panicked on a simulated job", "panic", r, "stack", string(debug.Stack()))
++			}
 +			wl, stored, err = nil, false, fmt.Errorf("%w: Kueue's integration failed on it (%v), so it is not the job as the API server stores it", ErrJobNotSimulatable, r)
 +		}
 +	}()
@@ -1731,65 +1678,45 @@ index 000000000..f6784753a
 +	return nil
 +}
 diff --git a/pkg/features/kube_features.go b/pkg/features/kube_features.go
-index b1b1db372..f542d033d 100644
+index 5ff0e9d65..5d40542f3 100644
 --- a/pkg/features/kube_features.go
 +++ b/pkg/features/kube_features.go
-@@ -215,6 +215,13 @@ const (
- 	// fit on the flavor of its running pods, through a split PodSet in the same Workload.
+@@ -204,2 +204,3 @@ const (
  	ElasticJobsViaWorkloadSlicesFlavorSplit featuregate.Feature = "ElasticJobsViaWorkloadSlicesFlavorSplit"
- 
-+	// owner: @kubernetes-sigs
-+	// kep: https://github.com/kubernetes-sigs/kueue/pull/15615
-+	//
-+	// Serves the localqueues/simulate subresource of the visibility API, which tells
-+	// what the scheduler would do with a Workload that is not created.
 +	PreSubmissionSimulator featuregate.Feature = "PreSubmissionSimulator"
-+
- 	// owner: @pbundyra
- 	// kep: https://github.com/kubernetes-sigs/kueue/tree/main/keps/2724-topology-aware-scheduling
- 	//
-@@ -1022,6 +1029,7 @@ var defaultFeatureGateDependencies = map[featuregate.Feature][]featuregate.Featu
- 	SchedulerLibraryIntegration:                         {TopologyAwareScheduling},
- 	FairSharingPreemptWithinClusterQueueFallback:        {FairSharingVerifyFinalTargets},
- 	PartialPreemption:                                   {ElasticJobsViaWorkloadSlices, ReclaimablePods},
+ 
+@@ -1161,2 +1162,3 @@ var defaultFeatureGateDependencies = map[featuregate.Feature][]featuregate.Featu
+ 	PartialWorkerPreemption:                             {ElasticJobsViaWorkloadSlices, ReclaimablePods},
 +	PreSubmissionSimulator:                              {VisibilityOnDemand},
  }
- 
- // defaultVersionedFeatureGates consists of all known Kueue-specific feature keys.
-@@ -1119,6 +1127,9 @@ var defaultVersionedFeatureGates = map[featuregate.Feature]featuregate.Versioned
- 	ElasticJobsViaWorkloadSlicesFlavorSplit: {
- 		{Version: version.MustParse("0.20"), Default: false, PreRelease: featuregate.Alpha},
+@@ -1256,2 +1258,5 @@ var defaultVersionedFeatureGates = map[featuregate.Feature]featuregate.Versioned
  	},
 +	PreSubmissionSimulator: {
 +		{Version: version.MustParse("0.20"), Default: false, PreRelease: featuregate.Alpha},
 +	},
  	TASFailedNodeReplacementFailFast: {
- 		{Version: version.MustParse("0.13"), Default: false, PreRelease: featuregate.Alpha},
- 		{Version: version.MustParse("0.14"), Default: true, PreRelease: featuregate.Beta},
 diff --git a/pkg/scheduler/scheduler.go b/pkg/scheduler/scheduler.go
-index 01dc1a930..475e9f1e3 100644
+index 61c407936..fcf05ea36 100644
 --- a/pkg/scheduler/scheduler.go
 +++ b/pkg/scheduler/scheduler.go
-@@ -361,12 +361,8 @@ func (s *Scheduler) schedule(ctx context.Context) wait.SpeedSignal {
- 	log.V(logLevelForSchedulerMainLoop()).Info("Obtained heads", "headCount", len(heads), "waitDuration", startTime.Sub(cycleStartTime))
+@@ -403,9 +403,5 @@ func (s *Scheduler) schedule(ctx context.Context) wait.SpeedSignal {
  
- 	// 2. Take a snapshot of the cache.
+-	// 2. Take a snapshot of the cache and the PreemptionLimits.
 -	var snapshotOpts []schdcache.SnapshotOption
 -	if afs.Enabled(s.admissionFairSharing) {
 -		snapshotOpts = append(snapshotOpts, schdcache.WithAfsUsageLedger(s.queues.AfsUsageLedger))
 -	}
++	// 2. Take a snapshot of the cache.
  	phaseStartTime := s.clock.Now()
 -	snapshot, err := s.cache.Snapshot(ctx, snapshotOpts...)
 +	snapshot, err := s.snapshot(ctx)
  	if err != nil {
- 		log.Error(err, "failed to build snapshot for scheduling")
- 		s.requeueHeadsAfterSnapshotError(ctx, heads)
 diff --git a/pkg/scheduler/simulate.go b/pkg/scheduler/simulate.go
 new file mode 100644
-index 000000000..42003b2ec
+index 000000000..7eb705a7d
 --- /dev/null
 +++ b/pkg/scheduler/simulate.go
-@@ -0,0 +1,348 @@
+@@ -0,0 +1,352 @@
 +/*
 +Copyright The Kubernetes Authors.
 +
@@ -1986,6 +1913,7 @@ index 000000000..42003b2ec
 +	if err != nil {
 +		return nil, fmt.Errorf("taking a snapshot of the cache: %w", err)
 +	}
++	s.preemptor.SnapshotPreemptionLimits()
 +	// The scheduling attempts that Kueue would make back to back, each on the
 +	// snapshot, which every attempt restores. The answer is the first attempt
 +	// that gets quota, or the last one.
@@ -2100,7 +2028,10 @@ index 000000000..42003b2ec
 +	}
 +	// No other entry of the cycle has booked usage or preemption targets, so this
 +	// only recomputes a TAS assignment that the fit check rejects.
-+	fits := s.updateAssignmentIfNeeded(ctx, log, &e, snapshot, e.clusterQueueSnapshot, make(preemption.PreemptedWorkloads))
++	fits, err := s.updateAssignmentIfNeeded(ctx, log, &e, snapshot, e.clusterQueueSnapshot, make(preemption.PreemptedWorkloads))
++	if err != nil {
++		return nil, fmt.Errorf("recomputing the assignment: %w", err)
++	}
 +	result.Assignment = e.assignment
 +	result.Message = e.inadmissibleMsg
 +	mode := e.assignment.RepresentativeMode()
@@ -2139,21 +2070,15 @@ index 000000000..42003b2ec
 +	return s.cache.Snapshot(ctx, snapshotOpts...)
 +}
 diff --git a/pkg/visibility/server.go b/pkg/visibility/server.go
-index b4ad830c9..7678d3ee5 100644
+index 278d11834..e7d181f1a 100644
 --- a/pkg/visibility/server.go
 +++ b/pkg/visibility/server.go
-@@ -45,6 +45,8 @@ import (
- 	generatedopenapi "sigs.k8s.io/kueue/apis/visibility/openapi"
- 	visibilityv1beta2 "sigs.k8s.io/kueue/apis/visibility/v1beta2"
+@@ -47,2 +47,4 @@ import (
  	qcache "sigs.k8s.io/kueue/pkg/cache/queue"
 +	"sigs.k8s.io/kueue/pkg/controller/jobframework"
 +	"sigs.k8s.io/kueue/pkg/scheduler"
- 	"sigs.k8s.io/kueue/pkg/util/tlsconfig"
- 	"sigs.k8s.io/kueue/pkg/visibility/storage"
- 
-@@ -76,8 +78,17 @@ func init() {
- // +kubebuilder:rbac:groups=flowcontrol.apiserver.k8s.io,resources=flowschemas,verbs=list;watch
- // +kubebuilder:rbac:groups=flowcontrol.apiserver.k8s.io,resources=flowschemas/status,verbs=patch
+ 	"sigs.k8s.io/kueue/pkg/util/cert"
+@@ -82,4 +84,13 @@ func init() {
  
 -// CreateAndStartVisibilityServer creates a visibility server injecting KueueManager and starts it
 -func CreateAndStartVisibilityServer(ctx context.Context, kueueMgr *qcache.Manager, cfg *configapi.Configuration, kubeConfig *rest.Config, tlsOpts *tlsconfig.TLS) error {
@@ -2169,20 +2094,12 @@ index b4ad830c9..7678d3ee5 100644
 +	tlsOpts *tlsconfig.TLS,
 +) error {
  	config := newVisibilityServerConfig(kubeConfig)
- 	if err := applyVisibilityServerOptions(config, cfg, tlsOpts); err != nil {
- 		return fmt.Errorf("unable to apply VisibilityServerOptions: %w", err)
-@@ -88,7 +99,7 @@ func CreateAndStartVisibilityServer(ctx context.Context, kueueMgr *qcache.Manage
- 		return fmt.Errorf("unable to create visibility server: %w", err)
- 	}
+@@ -94,3 +105,3 @@ func CreateAndStartVisibilityServer(ctx context.Context, kueueMgr *qcache.Manage
  
 -	if err := install(visibilityServer, kueueMgr); err != nil {
 +	if err := install(visibilityServer, kueueMgr, simulator, jobs); err != nil {
  		return fmt.Errorf("unable to install visibility.kueue.x-k8s.io API: %w", err)
- 	}
- 
-@@ -180,9 +191,9 @@ func newVisibilityServerConfig(kubeConfig *rest.Config) *genericapiserver.Recomm
- }
- 
+@@ -181,5 +192,5 @@ func newVisibilityServerConfig(kubeConfig *rest.Config) *genericapiserver.Recomm
  // install installs API scheme and registers storages
 -func install(server *genericapiserver.GenericAPIServer, kueueMgr *qcache.Manager) error {
 +func install(server *genericapiserver.GenericAPIServer, kueueMgr *qcache.Manager, simulator *scheduler.Simulator, jobs *jobframework.WorkloadBuilder) error {
@@ -2190,8 +2107,6 @@ index b4ad830c9..7678d3ee5 100644
 -	storage := storage.NewStorage(kueueMgr)
 +	storage := storage.NewStorage(kueueMgr, simulator, jobs, server.Authorizer)
  	apiGroupInfo.VersionedResourcesStorageMap[visibilityv1beta2.SchemeGroupVersion.Version] = storage
- 	apiGroupInfo.PrioritizedVersions = []schema.GroupVersion{visibilityv1beta2.SchemeGroupVersion}
- 	return server.InstallAPIGroups(&apiGroupInfo)
 diff --git a/pkg/visibility/storage/simulate.go b/pkg/visibility/storage/simulate.go
 new file mode 100644
 index 000000000..f2ebf2112
@@ -2665,13 +2580,11 @@ diff --git a/pkg/visibility/storage/storage.go b/pkg/visibility/storage/storage.
 index 6ac13e382..613b54efd 100644
 --- a/pkg/visibility/storage/storage.go
 +++ b/pkg/visibility/storage/storage.go
-@@ -17,16 +17,24 @@ limitations under the License.
- package storage
- 
+@@ -19,2 +19,3 @@ package storage
  import (
 +	"k8s.io/apiserver/pkg/authorization/authorizer"
  	"k8s.io/apiserver/pkg/registry/rest"
- 
+@@ -22,6 +23,9 @@ import (
  	qcache "sigs.k8s.io/kueue/pkg/cache/queue"
 +	"sigs.k8s.io/kueue/pkg/controller/jobframework"
 +	"sigs.k8s.io/kueue/pkg/features"
@@ -2683,9 +2596,7 @@ index 6ac13e382..613b54efd 100644
 +func NewStorage(mgr *qcache.Manager, simulator *scheduler.Simulator, jobs *jobframework.WorkloadBuilder, authz authorizer.UnconditionalAuthorizer) map[string]rest.Storage {
 +	storage := map[string]rest.Storage{
  		"clusterqueues":                  NewCqREST(),
- 		"clusterqueues/pendingworkloads": NewPendingWorkloadsInCqREST(mgr),
- 		"localqueues":                    NewLqREST(),
- 		"localqueues/pendingworkloads":   NewPendingWorkloadsInLqREST(mgr),
+@@ -31,2 +35,6 @@ func NewStorage(mgr *qcache.Manager) map[string]rest.Storage {
  	}
 +	if features.Enabled(features.PreSubmissionSimulator) {
 +		storage["localqueues/simulate"] = NewSimulateInLqREST(mgr, simulator, jobs, authz)
@@ -3309,7 +3220,7 @@ index 000000000..1d989dc3d
 +}
 diff --git a/pkg/scheduler/simulate_consistency_test.go b/pkg/scheduler/simulate_consistency_test.go
 new file mode 100644
-index 000000000..bd689c0bd
+index 000000000..dabbeb8c4
 --- /dev/null
 +++ b/pkg/scheduler/simulate_consistency_test.go
 @@ -0,0 +1,264 @@
@@ -3424,7 +3335,7 @@ index 000000000..bd689c0bd
 +			want:      outcome{Mode: "Preempt", Targets: []string{"borrower"}},
 +		},
 +		"shrinks an elastic workload": {
-+			gates:  map[featuregate.Feature]bool{features.PartialPreemption: true},
++			gates:  map[featuregate.Feature]bool{features.PartialWorkerPreemption: true},
 +			queues: []*kueue.ClusterQueue{cpuQueue("cq", "4").Preemption(lowerPriority).Obj()},
 +			workloads: []*kueue.Workload{utiltestingapi.MakeWorkload("elastic", "default").Queue("lq-cq").Priority(1).
 +				Annotation(constants.ReclaimMinCountsAnnotation, "main=1").
@@ -3579,7 +3490,7 @@ index 000000000..bd689c0bd
 +}
 diff --git a/pkg/scheduler/simulate_test.go b/pkg/scheduler/simulate_test.go
 new file mode 100644
-index 000000000..4a1fbc66d
+index 000000000..a04a466ef
 --- /dev/null
 +++ b/pkg/scheduler/simulate_test.go
 @@ -0,0 +1,252 @@
@@ -3638,7 +3549,7 @@ index 000000000..4a1fbc66d
 +// scheduling. With the race detector on, it checks that a simulation shares no
 +// state with the running scheduler that either side writes without a lock.
 +func TestSimulateWhileScheduling(t *testing.T) {
-+	features.SetFeatureGatesDuringTest(t, map[featuregate.Feature]bool{features.TopologyAwareScheduling: true, features.PartialPreemption: true})
++	features.SetFeatureGatesDuringTest(t, map[featuregate.Feature]bool{features.TopologyAwareScheduling: true, features.PartialWorkerPreemption: true})
 +	const pending = 6
 +	now := time.Now().Truncate(time.Second)
 +	ctx, log := utiltesting.ContextWithLog(t)
@@ -4425,7 +4336,7 @@ index 000000000..e5aa4cb2c
 +}
 diff --git a/pkg/visibility/storage/simulate_test.go b/pkg/visibility/storage/simulate_test.go
 new file mode 100644
-index 000000000..29f07d7a8
+index 000000000..bdae6f279
 --- /dev/null
 +++ b/pkg/visibility/storage/simulate_test.go
 @@ -0,0 +1,1132 @@
@@ -4868,7 +4779,7 @@ index 000000000..29f07d7a8
 +			},
 +		},
 +		"shrinks an elastic workload instead of evicting it": {
-+			gates: map[featuregate.Feature]bool{features.PartialPreemption: true},
++			gates: map[featuregate.Feature]bool{features.PartialWorkerPreemption: true},
 +			setup: simulationSetup{
 +				clusterQueues: []*kueue.ClusterQueue{cpuClusterQueue("cq-a", "4").Preemption(lowerPriority).Obj()},
 +				workloads: []*kueue.Workload{

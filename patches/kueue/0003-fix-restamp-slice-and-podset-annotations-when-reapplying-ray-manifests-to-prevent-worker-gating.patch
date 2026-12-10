@@ -10,45 +10,31 @@ Kueue's RayCluster defaulting webhook stamps the kueue.x-k8s.io/podset label, wo
 Register the RayCluster mutating webhook for UPDATE operations and re-stamp required slice annotations, podset labels, queue labels, scheduling gates, and flavor placement on each modification. Preserve existing slice assignments and first-slice workload annotations so template re-stamping operates idempotently across repeated manifest applications.
 ---
 diff --git a/charts/kueue/templates/webhook/manifests.yaml b/charts/kueue/templates/webhook/manifests.yaml
-index a78cb5cc3..a7815cf9b 100644
+index 35f828a68..51908565a 100644
 --- a/charts/kueue/templates/webhook/manifests.yaml
 +++ b/charts/kueue/templates/webhook/manifests.yaml
-@@ -397,6 +397,7 @@ webhooks:
-           - v1
-         operations:
+@@ -431,2 +431,3 @@ webhooks:
            - CREATE
 +          - UPDATE
          resources:
-           - rayclusters
-     sideEffects: None
 diff --git a/config/components/webhook/manifests.yaml b/config/components/webhook/manifests.yaml
-index 4852a10ae..386167467 100644
+index 3d6d6d252..25a2cd8ac 100644
 --- a/config/components/webhook/manifests.yaml
 +++ b/config/components/webhook/manifests.yaml
-@@ -231,6 +231,7 @@ webhooks:
-     - v1
-     operations:
+@@ -253,2 +253,3 @@ webhooks:
      - CREATE
 +    - UPDATE
      resources:
-     - rayclusters
-   sideEffects: None
 diff --git a/pkg/controller/jobframework/reconciler.go b/pkg/controller/jobframework/reconciler.go
-index f7584e508..d759eac1d 100644
+index 467ff7016..e96e43f2a 100644
 --- a/pkg/controller/jobframework/reconciler.go
 +++ b/pkg/controller/jobframework/reconciler.go
-@@ -2338,7 +2338,7 @@ func getPodSetsInfoFromStatus(ctx context.Context, c client.Client, w *kueue.Wor
- 		}
+@@ -2501,3 +2501,3 @@ func getPodSetsInfoFromStatus(ctx context.Context, c client.Client, w *kueue.Wor
  
- 		if features.Enabled(features.AssignQueueLabelsForPods) {
--			assignQueueLabels(ctx, info.Labels, w)
-+			AssignQueueLabels(ctx, info.Labels, w)
- 		}
+-		assignQueueLabels(ctx, info.Labels, w)
++		AssignQueueLabels(ctx, info.Labels, w)
  
- 		for _, admissionCheck := range w.Status.AdmissionChecks {
-@@ -2372,9 +2372,14 @@ func podSetAssignmentsInSpecOrder(wl *kueue.Workload) ([]kueue.PodSetAssignment,
- 	return ordered, nil
- }
+@@ -2548,5 +2548,10 @@ func podSetAssignmentsInSpecOrder(wl *kueue.Workload) ([]kueue.PodSetAssignment,
  
 -func assignQueueLabels(ctx context.Context, labels map[string]string, wl *kueue.Workload) {
 +// AssignQueueLabels sets the local-queue-name and cluster-queue-name labels on the
@@ -60,14 +46,12 @@ index f7584e508..d759eac1d 100644
 +		return
 +	}
  	clusterQueueName := string(wl.Status.Admission.ClusterQueue)
- 	labelValidationErrors := validation.IsDNS1123Label(clusterQueueName)
- 	if len(labelValidationErrors) == 0 {
 diff --git a/pkg/controller/jobs/raycluster/elastic_template_restamp.go b/pkg/controller/jobs/raycluster/elastic_template_restamp.go
 new file mode 100644
-index 000000000..b0515e733
+index 000000000..eda9a8ae5
 --- /dev/null
 +++ b/pkg/controller/jobs/raycluster/elastic_template_restamp.go
-@@ -0,0 +1,161 @@
+@@ -0,0 +1,159 @@
 +/*
 +Copyright The Kubernetes Authors.
 +
@@ -116,7 +100,7 @@ index 000000000..b0515e733
 +//
 +// Besides the label and the slice name, it puts back what the job reconciler stamped from the
 +// admission when it started the cluster: the Workload annotation when Pod scheduling is tracked,
-+// the queue labels when AssignQueueLabelsForPods is enabled, the topology scheduling gate and
++// the queue labels, the topology scheduling gate and
 +// annotation of a PodSet with a topology assignment, and the flavors' node labels and tolerations.
 +// Stamps from MultiKueue and admission-check PodSetUpdates are not restored.
 +func (w *RayClusterWebhook) restampElasticTemplates(ctx context.Context, obj *rayv1.RayCluster) error {
@@ -221,51 +205,37 @@ index 000000000..b0515e733
 +		template.Labels = make(map[string]string, 3)
 +	}
 +	template.Labels[constants.PodSetLabel] = string(podSet)
-+	if features.Enabled(features.AssignQueueLabelsForPods) {
-+		jobframework.AssignQueueLabels(ctx, template.Labels, active)
-+	}
++	jobframework.AssignQueueLabels(ctx, template.Labels, active)
 +	if template.Annotations == nil {
 +		template.Annotations = make(map[string]string, 1)
 +	}
 +	template.Annotations[kueue.WorkloadSliceNameAnnotation] = workloadslicing.SliceName(active)
 +}
 diff --git a/pkg/controller/jobs/raycluster/raycluster_webhook.go b/pkg/controller/jobs/raycluster/raycluster_webhook.go
-index 9d34e4475..3e1d6c51f 100644
+index d4166284a..3b815b757 100644
 --- a/pkg/controller/jobs/raycluster/raycluster_webhook.go
 +++ b/pkg/controller/jobs/raycluster/raycluster_webhook.go
-@@ -21,6 +21,7 @@ import (
- 	"slices"
- 
+@@ -23,2 +23,3 @@ import (
  	rayv1 "github.com/ray-project/kuberay/ray-operator/apis/ray/v1"
 +	admissionv1 "k8s.io/api/admission/v1"
  	corev1 "k8s.io/api/core/v1"
- 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
- 	"k8s.io/apimachinery/pkg/labels"
-@@ -81,7 +82,7 @@ func SetupRayClusterWebhook(mgr ctrl.Manager, opts ...jobframework.Option) error
- 		Complete()
- }
+@@ -81,3 +82,3 @@ func SetupRayClusterWebhook(mgr ctrl.Manager, opts ...jobframework.Option) error
  
 -// +kubebuilder:webhook:path=/mutate-ray-io-v1-raycluster,mutating=true,failurePolicy=fail,sideEffects=None,groups=ray.io,resources=rayclusters,verbs=create,versions=v1,name=mraycluster.kb.io,admissionReviewVersions=v1
 +// +kubebuilder:webhook:path=/mutate-ray-io-v1-raycluster,mutating=true,failurePolicy=fail,sideEffects=None,groups=ray.io,resources=rayclusters,verbs=create;update,versions=v1,name=mraycluster.kb.io,admissionReviewVersions=v1
  
- var _ admission.Defaulter[*rayv1.RayCluster] = &RayClusterWebhook{}
- 
-@@ -90,6 +91,9 @@ func (w *RayClusterWebhook) Default(ctx context.Context, obj *rayv1.RayCluster)
- 	job := fromObject(obj)
- 	log := ctrl.LoggerFrom(ctx).WithName("raycluster-webhook")
+@@ -90,2 +91,5 @@ func (w *RayClusterWebhook) Default(ctx context.Context, obj *rayv1.RayCluster)
  	log.V(10).Info("Applying defaults")
 +	if req, err := admission.RequestFromContext(ctx); err == nil && req.Operation == admissionv1.Update {
 +		return w.restampElasticTemplates(ctx, obj)
 +	}
  	if err := w.integrationManager.ApplyDefaultLocalQueue(ctx, w.client, job.Object(), w.queues.DefaultLocalQueueExist, w.managedJobsNamespaceSelector); err != nil {
- 		return err
- 	}
 diff --git a/pkg/controller/jobs/raycluster/elastic_template_restamp_test.go b/pkg/controller/jobs/raycluster/elastic_template_restamp_test.go
 new file mode 100644
-index 000000000..7cdb16036
+index 000000000..21458db61
 --- /dev/null
 +++ b/pkg/controller/jobs/raycluster/elastic_template_restamp_test.go
-@@ -0,0 +1,268 @@
+@@ -0,0 +1,252 @@
 +/*
 +Copyright The Kubernetes Authors.
 +
@@ -351,16 +321,6 @@ index 000000000..7cdb16036
 +					constants.LocalQueueLabel:   "lq",
 +					constants.ClusterQueueLabel: "cq",
 +				}
-+				t.Annotations = map[string]string{kueue.WorkloadSliceNameAnnotation: chain}
-+			}
-+			stamp(&c.Spec.HeadGroupSpec.Template, "head")
-+			stamp(&c.Spec.WorkerGroupSpecs[0].Template, "workers-group-0")
-+		}
-+	}
-+	unqueuedStamped := func(chain string) func(*rayv1.RayCluster) {
-+		return func(c *rayv1.RayCluster) {
-+			stamp := func(t *corev1.PodTemplateSpec, podSet string) {
-+				t.Labels = map[string]string{constants.PodSetLabel: podSet}
 +				t.Annotations = map[string]string{kueue.WorkloadSliceNameAnnotation: chain}
 +			}
 +			stamp(&c.Spec.HeadGroupSpec.Template, "head")
@@ -491,12 +451,6 @@ index 000000000..7cdb16036
 +			cluster:   with(original(true, false), gated, stamped("stale"), placed),
 +			workloads: []kueue.Workload{slice("origin", "", false)},
 +			want:      with(original(true, false), gated, stamped("origin"), placed),
-+		},
-+		"omit queue labels when AssignQueueLabelsForPods is disabled": {
-+			cluster:   original(true, false),
-+			workloads: []kueue.Workload{slice("origin", "", false)},
-+			gates:     map[featuregate.Feature]bool{features.AssignQueueLabelsForPods: false},
-+			want:      with(original(true, false), gated, unqueuedStamped("origin"), placed),
 +		},
 +	}
 +	for name, tc := range cases {

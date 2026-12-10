@@ -60,10 +60,10 @@ index 000000000..241041de5
 +	}
 +}
 diff --git a/pkg/workloadslicing/manager.go b/pkg/workloadslicing/manager.go
-index 52f022d6e..e9c1f831e 100644
+index 18edf762b..baec8455f 100644
 --- a/pkg/workloadslicing/manager.go
 +++ b/pkg/workloadslicing/manager.go
-@@ -111,6 +111,7 @@ func (r *Manager) EnsureWorkloadSlices(
+@@ -116,6 +116,7 @@ func (r *Manager) EnsureWorkloadSlices(
  		// b. It's a scale-down event.
  		if !workload.HasQuotaReservation(wl) || ScaledDown(wlPodSetsCounts, jobPodSetsCounts) {
  			workload.ApplyPodSetCounts(wl, jobPodSetsCounts)
@@ -71,7 +71,7 @@ index 52f022d6e..e9c1f831e 100644
  			if err := r.Client.Update(ctx, wl); err != nil {
  				return nil, true, fmt.Errorf("failed to update workload's pod sets counts: %w", err)
  			}
-@@ -141,6 +142,7 @@ func (r *Manager) EnsureWorkloadSlices(
+@@ -154,6 +155,7 @@ func (r *Manager) EnsureWorkloadSlices(
  
  		if !workload.HasQuotaReservation(selectedWorkload) || ScaledDown(selectedCounts, jobPodSetsCounts) {
  			workload.ApplyPodSetCounts(selectedWorkload, jobPodSetsCounts)
@@ -80,10 +80,10 @@ index 52f022d6e..e9c1f831e 100644
  				return nil, true, fmt.Errorf("failed to update workload pod set counts: %w", err)
  			}
 diff --git a/pkg/webhooks/workload_webhook_test.go b/pkg/webhooks/workload_webhook_test.go
-index 174c60ce7..18f74110f 100644
+index 14fca7265..34a78624b 100644
 --- a/pkg/webhooks/workload_webhook_test.go
 +++ b/pkg/webhooks/workload_webhook_test.go
-@@ -1699,6 +1699,7 @@ func TestValidateWorkloadUpdateScaleDownMinCount(t *testing.T) {
+@@ -2073,6 +2073,7 @@ func TestValidateWorkloadUpdateScaleDownMinCount(t *testing.T) {
  		newCount              int32
  		newMinCount           *int32
  		disablePartialScaleUp bool
@@ -91,7 +91,7 @@ index 174c60ce7..18f74110f 100644
  		nonElastic            bool
  		quotaReservedOnly     bool
  		changeTemplate        bool
-@@ -1714,6 +1715,20 @@ func TestValidateWorkloadUpdateScaleDownMinCount(t *testing.T) {
+@@ -2088,6 +2089,20 @@ func TestValidateWorkloadUpdateScaleDownMinCount(t *testing.T) {
  			newCount:    0,
  			newMinCount: new(int32(0)),
  		},
@@ -112,7 +112,7 @@ index 174c60ce7..18f74110f 100644
  		"reject changing the minimum without scaling down": {
  			oldMinCount:   new(int32(4)),
  			newCount:      4,
-@@ -1744,6 +1759,9 @@ func TestValidateWorkloadUpdateScaleDownMinCount(t *testing.T) {
+@@ -2118,6 +2133,9 @@ func TestValidateWorkloadUpdateScaleDownMinCount(t *testing.T) {
  			changeTemplate: true,
  			wantImmutable:  true,
  		},
@@ -122,7 +122,7 @@ index 174c60ce7..18f74110f 100644
  		"reject capping a stored minimum with partial scale-up disabled": {
  			oldMinCount:           new(int32(4)),
  			newCount:              1,
-@@ -1769,8 +1787,8 @@ func TestValidateWorkloadUpdateScaleDownMinCount(t *testing.T) {
+@@ -2143,8 +2161,8 @@ func TestValidateWorkloadUpdateScaleDownMinCount(t *testing.T) {
  	for name, tc := range testCases {
  		t.Run(name, func(t *testing.T) {
  			features.SetFeatureGatesDuringTest(t, map[featuregate.Feature]bool{
@@ -134,10 +134,10 @@ index 174c60ce7..18f74110f 100644
  			now := time.Now()
  			workloadBuilder := utiltestingapi.MakeWorkload(testWorkloadName, testWorkloadNamespace).
 diff --git a/pkg/workload/podsetscounts_test.go b/pkg/workload/podsetscounts_test.go
-index a6fa5a6dc..392d92ddc 100644
+index ad061a132..da0070c40 100644
 --- a/pkg/workload/podsetscounts_test.go
 +++ b/pkg/workload/podsetscounts_test.go
-@@ -379,6 +379,22 @@ func TestApplyPodSetCounts(t *testing.T) {
+@@ -378,6 +378,22 @@ func TestApplyPodSetCounts(t *testing.T) {
  				},
  			},
  		},
@@ -161,10 +161,18 @@ index a6fa5a6dc..392d92ddc 100644
  			args: args{
  				wl: elasticWorkload.Clone().PodSets(
 diff --git a/pkg/workloadslicing/workloadslicing_test.go b/pkg/workloadslicing/workloadslicing_test.go
-index 65ecf148e..331528b88 100644
+index 6d7f5854b..93e239b77 100644
 --- a/pkg/workloadslicing/workloadslicing_test.go
 +++ b/pkg/workloadslicing/workloadslicing_test.go
-@@ -48,6 +48,7 @@ import (
+@@ -38,6 +38,7 @@ import (
+ 	"k8s.io/apimachinery/pkg/util/uuid"
+ 	"k8s.io/component-base/featuregate"
+ 	testingclock "k8s.io/utils/clock/testing"
++	"k8s.io/utils/ptr"
+ 	"sigs.k8s.io/controller-runtime/pkg/client"
+ 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+ 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
+@@ -49,6 +50,7 @@ import (
  	"sigs.k8s.io/kueue/pkg/controller/core/indexer"
  	tasindexer "sigs.k8s.io/kueue/pkg/controller/tas/indexer"
  	"sigs.k8s.io/kueue/pkg/features"
@@ -172,7 +180,7 @@ index 65ecf148e..331528b88 100644
  	"sigs.k8s.io/kueue/pkg/scheduler/preemption"
  	utiltesting "sigs.k8s.io/kueue/pkg/util/testing"
  	utiltestingapi "sigs.k8s.io/kueue/pkg/util/testing/v1beta2"
-@@ -1732,6 +1733,198 @@ func TestEnsureWorkloadSlices(t *testing.T) {
+@@ -1733,6 +1735,198 @@ func TestEnsureWorkloadSlices(t *testing.T) {
  	}
  }
  

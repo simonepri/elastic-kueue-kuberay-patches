@@ -10,7 +10,7 @@ KUEUE_UPSTREAM="${KUEUE_UPSTREAM:-$(source "$ROOT/patches/kueue/upstream.env"; p
 KUBERAY_UPSTREAM="${KUBERAY_UPSTREAM:-$(source "$ROOT/patches/kuberay/upstream.env"; printf '%s' "$KUBERAY_UPSTREAM")}"
 KARPENTER_UPSTREAM="${KARPENTER_UPSTREAM:-v1.15.1}"
 KUEUE_LOG_LEVEL="${KUEUE_LOG_LEVEL:-}"
-KUEUE_FEATURE_GATES="${KUEUE_FEATURE_GATES:-ConcurrentAdmission=true,ElasticJobsViaWorkloadSlicesWithPartialReplicaScaleUp=true,ElasticJobsViaWorkloadSlicesFlavorChangeFromZero=true,PartialPreemption=true,ElasticJobsViaWorkloadSlicesFlavorSplit=true,KarpenterAdmissionCheck=true,MutableDeploymentQueue=true,VisibilityOnDemand=true,PreSubmissionSimulator=true}"
+KUEUE_FEATURE_GATES="${KUEUE_FEATURE_GATES:-ConcurrentAdmission=true,ElasticJobsViaWorkloadSlicesWithPartialReplicaScaleUp=true,ElasticJobsViaWorkloadSlicesFlavorChangeFromZero=true,PartialPreemption=false,PartialWorkerPreemption=true,ElasticJobsViaWorkloadSlicesFlavorSplit=true,KarpenterAdmissionCheck=true,VisibilityOnDemand=true,PreSubmissionSimulator=true}"
 
 # 1. Ensure container runtime is running (starts Colima on macOS if docker daemon is inactive)
 if ! docker info >/dev/null 2>&1; then

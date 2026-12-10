@@ -9,7 +9,7 @@ Defer flavor node selectors and tolerations from elastic job pod templates to in
 ---
 diff --git a/pkg/controller/elasticjobs/elastic_flavor_placement.go b/pkg/controller/elasticjobs/elastic_flavor_placement.go
 new file mode 100644
-index 000000000..628aee713
+index 000000000..05f5312b9
 --- /dev/null
 +++ b/pkg/controller/elasticjobs/elastic_flavor_placement.go
 @@ -0,0 +1,130 @@
@@ -135,7 +135,7 @@ index 000000000..628aee713
 +		}
 +		return false, nil
 +	}
-+	ctrl.LoggerFrom(ctx).Info("deleting gated elastic pod created from a template older than the active slice, whose node selector conflicts with the current flavor of its PodSet",
++	ctrl.LoggerFrom(ctx).V(4).Info("Deleting gated elastic pod created from a template older than the active slice, whose node selector conflicts with the current flavor of its PodSet",
 +		"pod", klog.KObj(pod), "podSet", podSetName)
 +	err := r.client.Delete(ctx, pod, client.Preconditions{UID: &pod.UID})
 +	if err != nil && !apierrors.IsNotFound(err) {
@@ -144,86 +144,55 @@ index 000000000..628aee713
 +	return true, nil
 +}
 diff --git a/pkg/controller/elasticjobs/elastic_job_ungater.go b/pkg/controller/elasticjobs/elastic_job_ungater.go
-index 8606f60ad..882c24e42 100644
+index 3b48c3ba2..9cb1b6432 100644
 --- a/pkg/controller/elasticjobs/elastic_job_ungater.go
 +++ b/pkg/controller/elasticjobs/elastic_job_ungater.go
-@@ -28,6 +28,7 @@ import (
- 	corev1 "k8s.io/api/core/v1"
- 	"k8s.io/apimachinery/pkg/types"
+@@ -31,2 +31,3 @@ import (
  	autoscaling "k8s.io/autoscaler/cluster-autoscaler/apis/provisioningrequest/autoscaling.x-k8s.io/v1"
 +	"k8s.io/client-go/tools/events"
  	"k8s.io/client-go/util/workqueue"
- 	"k8s.io/klog/v2"
- 	"k8s.io/utils/clock"
-@@ -71,12 +72,13 @@ type elasticJobUngater struct {
- 	expectationsStore *expectations.Store
- 	roleTracker       *roletracker.RoleTracker
+@@ -78,2 +79,3 @@ type elasticJobUngater struct {
  	customLabels      *metrics.CustomLabels
 +	record            events.EventRecorder
  }
- 
- var _ reconcile.Reconciler = (*elasticJobUngater)(nil)
- var _ predicate.TypedPredicate[*kueue.Workload] = (*elasticJobUngater)(nil)
+@@ -83,3 +85,3 @@ var _ predicate.TypedPredicate[*kueue.Workload] = (*elasticJobUngater)(nil)
  
 -// +kubebuilder:rbac:groups="",resources=pods,verbs=get;list;watch;update;patch
 +// +kubebuilder:rbac:groups="",resources=pods,verbs=get;list;watch;update;patch;delete
  // +kubebuilder:rbac:groups=kueue.x-k8s.io,resources=workloads,verbs=get;list;watch
- 
- func SetupWithManager(mgr ctrl.Manager, cfg *configapi.Configuration, roleTracker *roletracker.RoleTracker, customLabels *metrics.CustomLabels) (string, error) {
-@@ -86,6 +88,7 @@ func SetupWithManager(mgr ctrl.Manager, cfg *configapi.Configuration, roleTracke
- 		expectationsStore: expectations.NewStore(ControllerName),
- 		roleTracker:       roleTracker,
+@@ -93,2 +95,3 @@ func SetupWithManager(mgr ctrl.Manager, cfg *configapi.Configuration, roleTracke
  		customLabels:      customLabels,
 +		record:            mgr.GetEventRecorder(ControllerName),
  	}
- 	podHandler := elasticPodHandler{
- 		client:            r.client,
-@@ -161,7 +164,7 @@ func (r *elasticJobUngater) Reconcile(ctx context.Context, req reconcile.Request
- 		var ungated bool
- 		e := utilclient.Patch(ctx, r.client, pod, func() (bool, error) {
+@@ -179,3 +182,3 @@ func (r *elasticJobUngater) Reconcile(ctx context.Context, req reconcile.Request
  			podSetName := kueue.PodSetReference(pod.Labels[constants.PodSetLabel])
 -			update, err := admissionUpdateForPodSet(active, podSetName)
 +			update, err := r.admissionUpdate(ctx, active, podSetName)
  			if err != nil {
- 				return false, err
- 			}
-@@ -313,13 +316,18 @@ func (r *elasticJobUngater) podsToUngate(ctx context.Context, wl *kueue.Workload
- 			update, found := admissionUpdates[ps]
- 			if !found {
+@@ -327,3 +330,3 @@ func (r *elasticJobUngater) podsToUngate(ctx context.Context, wl *kueue.Workload
  				var err error
 -				update, err = admissionUpdateForPodSet(wl, ps)
 +				update, err = r.admissionUpdate(ctx, wl, ps)
  				if err != nil {
- 					return nil, err
- 				}
- 				admissionUpdates[ps] = update
- 			}
+@@ -334,2 +337,7 @@ func (r *elasticJobUngater) podsToUngate(ctx context.Context, wl *kueue.Workload
  			if !podAdmissionCompatible(p, update) {
 +				if recycled, err := r.recycleStalePod(ctx, wl, p, ps, update); err != nil {
-+					return nil, err
++					return nil, nil, err
 +				} else if recycled {
 +					continue
 +				}
  				log.V(1).Info("Leaving elastic pod gated because immutable admission metadata is stale; recycle the pod after its template refreshes",
- 					"pod", klog.KObj(p), "podSet", ps)
- 				continue
 diff --git a/pkg/controller/jobframework/reconciler.go b/pkg/controller/jobframework/reconciler.go
-index ffd941c63..5d5de82b7 100644
+index e841602d1..b86681e5c 100644
 --- a/pkg/controller/jobframework/reconciler.go
 +++ b/pkg/controller/jobframework/reconciler.go
-@@ -1812,6 +1812,9 @@ func expectedRunningPodSets(ctx context.Context, c client.Client, wl *kueue.Work
- 	if err != nil {
- 		return nil
+@@ -1939,2 +1939,5 @@ func expectedRunningPodSets(ctx context.Context, c client.Client, wl *kueue.Work
  	}
 +	if _, err := deferFlavorPlacementToPods(ctx, c, wl, info); err != nil {
 +		return nil
 +	}
  	infoMap := slices.ToRefMap(info, func(psi *podset.PodSetInfo) kueue.PodSetReference { return psi.Name })
- 	runningPodSets := wl.Spec.DeepCopy().PodSets
- 	canBePartiallyAdmitted := workload.CanBePartiallyAdmitted(wl)
-@@ -1936,6 +1939,20 @@ func (r *JobReconciler) startJob(ctx context.Context, job GenericJob, object cli
- 			return err
- 		}
+@@ -2066,2 +2069,16 @@ func (r *JobReconciler) startJob(ctx context.Context, job GenericJob, object cli
  	}
 +	deferred, err := deferFlavorPlacementToPods(ctx, r.client, wl, info)
 +	if err != nil {
@@ -240,16 +209,12 @@ index ffd941c63..5d5de82b7 100644
 +		}
 +	}
  	msg := fmt.Sprintf("Admitted by clusterQueue %v", wl.Status.Admission.ClusterQueue)
- 
- 	log := ctrl.LoggerFrom(ctx)
-@@ -1985,18 +2002,10 @@ func deferAdmissionCheckNodeSelectorsToPods(ctx context.Context, c client.Client
- 	for i := range info {
- 		infoByName[info[i].Name] = &info[i]
+@@ -2115,3 +2132,3 @@ func deferAdmissionCheckNodeSelectorsToPods(ctx context.Context, c client.Client
  	}
 -	assignments, err := podSetAssignmentsInSpecOrder(wl)
 +	baseByName, err := flavorInfoByPodSet(ctx, c, wl)
  	if err != nil {
- 		return err
+@@ -2119,10 +2136,2 @@ func deferAdmissionCheckNodeSelectorsToPods(ctx context.Context, c client.Client
  	}
 -	baseByName := make(map[kueue.PodSetReference]podset.PodSetInfo, len(assignments))
 -	for i := range assignments {
@@ -260,11 +225,7 @@ index ffd941c63..5d5de82b7 100644
 -		baseByName[base.Name] = base
 -	}
  	for _, check := range wl.Status.AdmissionChecks {
- 		for _, update := range check.PodSetUpdates {
- 			podSetInfo := infoByName[update.Name]
-@@ -2015,6 +2024,100 @@ func deferAdmissionCheckNodeSelectorsToPods(ctx context.Context, c client.Client
- 	return nil
- }
+@@ -2145,2 +2154,96 @@ func deferAdmissionCheckNodeSelectorsToPods(ctx context.Context, c client.Client
  
 +// deferFlavorPlacementToPods removes the node labels and tolerations of the
 +// assigned ResourceFlavors from info when the ElasticJobUngater adds them to
@@ -361,50 +322,32 @@ index ffd941c63..5d5de82b7 100644
 +}
 +
  // stopJob will suspend the job, and also restore node affinity, reset job status if needed.
- // Returns whether any operation was done to stop the job or an error.
- func (r *JobReconciler) stopJob(ctx context.Context, job GenericJob, wl *kueue.Workload, stopReason StopReason, eventMsg string) error {
-@@ -2192,6 +2295,7 @@ func prepareWorkloadSlice(ctx context.Context, clnt client.Client, job GenericJo
- 	// associated Job object. This is particularly useful in contexts such as the
- 	// MultiKueue workload controller, where the Job may not be immediately available.
+@@ -2322,2 +2425,3 @@ func prepareWorkloadSlice(ctx context.Context, clnt client.Client, job GenericJo
  	metav1.SetMetaDataAnnotation(&wl.ObjectMeta, workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue)
 +	markFlavorPlacementOnPods(wl)
  
- 	// Lookup existing slice for a given job.
- 	workloadSlices, err := workloadslicing.FindNotFinishedWorkloads(ctx, clnt, job.Object(), job.GVK())
-@@ -2213,6 +2317,9 @@ func prepareWorkloadSlice(ctx context.Context, clnt client.Client, job GenericJo
- 			originName = oldSlice.Name
- 		}
+@@ -2343,2 +2447,5 @@ func prepareWorkloadSlice(ctx context.Context, clnt client.Client, job GenericJo
  		metav1.SetMetaDataAnnotation(&wl.ObjectMeta, kueue.WorkloadSliceNameAnnotation, originName)
 +		if oldSlice.Annotations[workloadslicing.FlavorPlacementOnPodsAnnotation] == "true" {
 +			metav1.SetMetaDataAnnotation(&wl.ObjectMeta, workloadslicing.FlavorPlacementOnPodsAnnotation, "true")
 +		}
  		return nil
- 	default:
- 		// Any other slices length is invalid. I.E, we expect to have at most 1 "current/old" workload slice.
 diff --git a/pkg/controller/jobs/raycluster/elastic_template_restamp.go b/pkg/controller/jobs/raycluster/elastic_template_restamp.go
-index b0515e733..181f7b12b 100644
+index 22d659cd7..fa1e8b26a 100644
 --- a/pkg/controller/jobs/raycluster/elastic_template_restamp.go
 +++ b/pkg/controller/jobs/raycluster/elastic_template_restamp.go
-@@ -105,7 +105,8 @@ func podsScheduledTracking() bool {
- 
- // stampAdmission puts back what the job reconciler took from the admission when it started
+@@ -107,3 +107,4 @@ func podsScheduledTracking() bool {
  // the cluster: the topology scheduling gate and annotation of a PodSet with a topology
 -// assignment, which keep its Pods from running outside their domains, and the flavors' node
 +// assignment, which keep its Pods from running outside their domains, and, unless the ungater
 +// owns the placement of the chain (workloadslicing.FlavorPlacementOnPods), the flavors' node
  // labels and tolerations. It keeps a value the template already sets.
- func (w *RayClusterWebhook) stampAdmission(ctx context.Context, active *kueue.Workload, podSetName kueue.PodSetReference, template *corev1.PodTemplateSpec) error {
- 	if active.Status.Admission == nil {
-@@ -130,6 +131,9 @@ func (w *RayClusterWebhook) stampAdmission(ctx context.Context, active *kueue.Wo
- 			}
- 		}
+@@ -132,2 +133,5 @@ func (w *RayClusterWebhook) stampAdmission(ctx context.Context, active *kueue.Wo
  	}
 +	if workloadslicing.FlavorPlacementOnPods(active) {
 +		return nil
 +	}
  	for key, value := range info.NodeSelector {
- 		if _, found := template.Spec.NodeSelector[key]; !found {
- 			if template.Spec.NodeSelector == nil {
 diff --git a/pkg/workloadslicing/flavor_placement.go b/pkg/workloadslicing/flavor_placement.go
 new file mode 100644
 index 000000000..4d90e570c
@@ -901,12 +844,10 @@ index 000000000..ecc902ef6
 +	}
 +}
 diff --git a/pkg/controller/jobs/raycluster/elastic_template_restamp_test.go b/pkg/controller/jobs/raycluster/elastic_template_restamp_test.go
-index 7cdb16036..64b3a4ae9 100644
+index 21458db61..cefc005b3 100644
 --- a/pkg/controller/jobs/raycluster/elastic_template_restamp_test.go
 +++ b/pkg/controller/jobs/raycluster/elastic_template_restamp_test.go
-@@ -154,6 +154,19 @@ func TestRestampElasticTemplatesOnUpdate(t *testing.T) {
- 			workloads: []kueue.Workload{placementOnTemplates()},
- 			want:      with(original(true, false), gated, stamped("origin"), placed),
+@@ -146,2 +146,15 @@ func TestRestampElasticTemplatesOnUpdate(t *testing.T) {
  		},
 +		"leave flavor placement off templates when FlavorPlacementOnPods is active": {
 +			cluster: original(true, false),
@@ -922,8 +863,6 @@ index 7cdb16036..64b3a4ae9 100644
 +			want: with(original(true, false), gated, stamped("origin")),
 +		},
  		"keep a node selector value the template sets": {
- 			cluster: with(original(true, false), func(c *rayv1.RayCluster) {
- 				c.Spec.WorkerGroupSpecs[0].Template.Spec.NodeSelector = map[string]string{"example.com/class": "mine"}
 diff --git a/test/integration/singlecluster/controller/jobs/raycluster/raycluster_controller_elastic_flavor_test.go b/test/integration/singlecluster/controller/jobs/raycluster/raycluster_controller_elastic_flavor_test.go
 new file mode 100644
 index 000000000..b14ff5722
@@ -1146,9 +1085,7 @@ diff --git a/test/integration/singlecluster/controller/jobs/raycluster/reapply/r
 index b51c82806..fb270434a 100644
 --- a/test/integration/singlecluster/controller/jobs/raycluster/reapply/raycluster_reapply_test.go
 +++ b/test/integration/singlecluster/controller/jobs/raycluster/reapply/raycluster_reapply_test.go
-@@ -42,7 +42,10 @@ import (
- // Re-applying the manifest replaces the atomic workerGroupSpecs list, which drops what Kueue
- // stamped on the templates, and every worker KubeRay creates from them afterwards must still
+@@ -44,3 +44,6 @@ import (
  // be ungated: up to the admitted count, and never beyond it.
 -var _ = reapplySpecs("RayCluster elastic template re-apply")
 +var _ = reapplySpecs("RayCluster elastic template re-apply", false)
@@ -1156,29 +1093,17 @@ index b51c82806..fb270434a 100644
 +// With the flavor placement on the pods, the templates never carry it and the ungater adds it.
 +var _ = reapplySpecs("RayCluster elastic template re-apply with the flavor placement on the pods", true)
  
- const (
- 	workerGroup = "workers-group-0"
-@@ -51,7 +54,7 @@ const (
- 
- var classToleration = corev1.Toleration{Key: classLabel, Operator: corev1.TolerationOpEqual, Value: "test", Effect: corev1.TaintEffectNoSchedule}
+@@ -53,3 +56,3 @@ var classToleration = corev1.Toleration{Key: classLabel, Operator: corev1.Tolera
  
 -func reapplySpecs(name string) bool {
 +func reapplySpecs(name string, placementOnPods bool) bool {
  	return ginkgo.Describe(name, ginkgo.Label("job:ray", "area:jobs"), ginkgo.Ordered, ginkgo.ContinueOnFailure, func() {
- 		var (
- 			ns             *corev1.Namespace
-@@ -62,7 +65,7 @@ func reapplySpecs(name string) bool {
- 
- 		ginkgo.BeforeAll(func() {
+@@ -64,3 +67,3 @@ func reapplySpecs(name string) bool {
  			features.SetFeatureGateDuringTest(ginkgo.GinkgoTB(), features.ElasticJobsViaWorkloadSlices, true)
 -			features.SetFeatureGateDuringTest(ginkgo.GinkgoTB(), features.ElasticJobsViaWorkloadSlicesFlavorChangeFromZero, false)
 +			features.SetFeatureGateDuringTest(ginkgo.GinkgoTB(), features.ElasticJobsViaWorkloadSlicesFlavorChangeFromZero, placementOnPods)
  			fwk.StartManager(ctx, cfg, managerAndSchedulerSetup())
- 		})
- 		ginkgo.AfterAll(func() {
-@@ -180,9 +183,13 @@ func reapplySpecs(name string) bool {
- 			gomega.Expect(template.Labels).Should(gomega.HaveKeyWithValue(constants.ClusterQueueLabel, clusterQueue.Name))
- 			gomega.Expect(template.Annotations).Should(gomega.HaveKeyWithValue(kueue.WorkloadSliceNameAnnotation, sliceName))
+@@ -182,5 +185,9 @@ func reapplySpecs(name string) bool {
  
 -			ginkgo.By("keeping the flavor placement on the template, which nothing else adds to the workers")
 -			gomega.Expect(template.Spec.NodeSelector).Should(gomega.HaveKeyWithValue(classLabel, "test"))
@@ -1191,5 +1116,3 @@ index b51c82806..fb270434a 100644
 +				gomega.Expect(template.Spec.Tolerations).Should(gomega.ContainElement(classToleration))
 +			}
  
- 			ginkgo.By("ungating the replacements of two lost workers, and no third worker")
- 			for _, name := range []string{"first-0", "first-1"} {

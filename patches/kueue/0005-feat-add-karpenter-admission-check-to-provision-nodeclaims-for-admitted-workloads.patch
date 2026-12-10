@@ -8,20 +8,14 @@ Admitted workloads scheduled onto dynamic cloud capacity experience prolonged sc
 Implement a Karpenter AdmissionCheck controller in Kueue that reconciles admitted Workloads against Karpenter NodePool and NodeClaim custom resources. Provision dedicated NodeClaim objects matching the workload's admitted flavor and pod count, holding workload admission checks in a pending state until NodeClaims become Launched (or Registered when configured), and inject anti-theft taints, tolerations, and node selectors to isolate provisioned capacity.
 ---
 diff --git a/charts/kueue/templates/rbac/role.yaml b/charts/kueue/templates/rbac/role.yaml
-index 6678ae822..db3c9aaee 100644
+index fd0eea96e..58444c9f9 100644
 --- a/charts/kueue/templates/rbac/role.yaml
 +++ b/charts/kueue/templates/rbac/role.yaml
-@@ -32,6 +32,7 @@ rules:
-     verbs:
-       - get
+@@ -34,2 +34,3 @@ rules:
        - list
 +      - patch
        - watch
-   - apiGroups:
-       - ""
-@@ -123,6 +124,13 @@ rules:
-     verbs:
-       - get
+@@ -147,2 +148,9 @@ rules:
        - update
 +  - apiGroups:
 +      - apps
@@ -31,11 +25,7 @@ index 6678ae822..db3c9aaee 100644
 +      - get
 +      - list
    - apiGroups:
-       - apps
-     resources:
-@@ -133,6 +141,22 @@ rules:
-       - get
-       - list
+@@ -157,2 +165,18 @@ rules:
        - watch
 +  - apiGroups:
 +      - karpenter.sh
@@ -54,23 +44,15 @@ index 6678ae822..db3c9aaee 100644
 +    verbs:
 +      - get
    - apiGroups:
-       - autoscaling.x-k8s.io
-     resources:
 diff --git a/cmd/kueue/main.go b/cmd/kueue/main.go
-index 3c397f1b1..a0f542cae 100644
+index 8edaac7ff..e67574d73 100644
 --- a/cmd/kueue/main.go
 +++ b/cmd/kueue/main.go
-@@ -55,6 +55,7 @@ import (
- 	"sigs.k8s.io/kueue/pkg/cache/scheduler/was"
- 	"sigs.k8s.io/kueue/pkg/config"
- 	"sigs.k8s.io/kueue/pkg/constants"
+@@ -56,2 +56,3 @@ import (
+ 	"sigs.k8s.io/kueue/pkg/controller/admissionchecks/capacitybuffer"
 +	"sigs.k8s.io/kueue/pkg/controller/admissionchecks/karpenter"
  	"sigs.k8s.io/kueue/pkg/controller/admissionchecks/multikueue"
- 	"sigs.k8s.io/kueue/pkg/controller/admissionchecks/multikueue/externalframeworks"
- 	"sigs.k8s.io/kueue/pkg/controller/admissionchecks/provisioning"
-@@ -569,6 +570,12 @@ func setupControllers(
- 		}
- 	}
+@@ -595,2 +596,8 @@ func setupControllers(
  
 +	if features.Enabled(features.KarpenterAdmissionCheck) {
 +		if err := karpenter.SetupWithManager(mgr); err != nil {
@@ -79,23 +61,15 @@ index 3c397f1b1..a0f542cae 100644
 +	}
 +
  	if features.Enabled(features.MultiKueue) {
- 		adapters, err := integrationManager.GetMultiKueueAdapters(sets.New(cfg.Integrations.Frameworks...))
- 		if err != nil {
 diff --git a/config/components/rbac/role.yaml b/config/components/rbac/role.yaml
-index ce2e16975..92b5f30c9 100644
+index e35f1079e..a1cc42c51 100644
 --- a/config/components/rbac/role.yaml
 +++ b/config/components/rbac/role.yaml
-@@ -13,6 +13,7 @@ rules:
-   verbs:
-   - get
+@@ -15,2 +15,3 @@ rules:
    - list
 +  - patch
    - watch
- - apiGroups:
-   - ""
-@@ -104,6 +105,29 @@ rules:
-   verbs:
-   - get
+@@ -128,2 +129,25 @@ rules:
    - update
 +- apiGroups:
 +  - apps
@@ -121,22 +95,18 @@ index ce2e16975..92b5f30c9 100644
 +  verbs:
 +  - get
  - apiGroups:
-   - apps
-   resources:
 diff --git a/pkg/cache/queue/cluster_queue.go b/pkg/cache/queue/cluster_queue.go
-index 37e6401fd..5966fea83 100644
+index 3f739c25b..e0d6e2a42 100644
 --- a/pkg/cache/queue/cluster_queue.go
 +++ b/pkg/cache/queue/cluster_queue.go
-@@ -406,6 +406,9 @@ func (c *ClusterQueue) PushOrUpdate(wInfo *workload.Info) {
- 		if !specChangedSinceEval &&
+@@ -42,2 +42,3 @@ import (
+ 	queueafs "sigs.k8s.io/kueue/pkg/cache/queue/afs"
++	controllerconstants "sigs.k8s.io/kueue/pkg/controller/constants"
+ 	"sigs.k8s.io/kueue/pkg/features"
+@@ -406,2 +407,3 @@ func (c *ClusterQueue) PushOrUpdate(wInfo *workload.Info) {
  			equality.Semantic.DeepEqual(oldInfo.Obj.Spec, wInfo.Obj.Spec) &&
- 			!priorityBoostAnnotationChanged(oldInfo, wInfo) &&
-+			// The Karpenter admission check widens the allowed flavors of a waiting Workload when a flavor exclusion
-+			// expires; the change bumps no generation, so without this check the Workload would wait for an unrelated event.
 +			oldInfo.Obj.Annotations[controllerconstants.WorkloadAllowedResourceFlavorAnnotation] == wInfo.Obj.Annotations[controllerconstants.WorkloadAllowedResourceFlavorAnnotation] &&
  			equality.Semantic.DeepEqual(oldInfo.Obj.Status.ReclaimablePods, wInfo.Obj.Status.ReclaimablePods) &&
- 			equality.Semantic.DeepEqual(oldInfo.Obj.Status.RequeueState, wInfo.Obj.Status.RequeueState) &&
- 			equality.Semantic.DeepEqual(apimeta.FindStatusCondition(oldInfo.Obj.Status.Conditions, kueue.WorkloadEvicted),
 diff --git a/pkg/constants/karpenter.go b/pkg/constants/karpenter.go
 new file mode 100644
 index 000000000..f678d98be
@@ -170,7 +140,7 @@ index 000000000..f678d98be
 +)
 diff --git a/pkg/controller/admissionchecks/karpenter/controller.go b/pkg/controller/admissionchecks/karpenter/controller.go
 new file mode 100644
-index 000000000..df8019af6
+index 000000000..a205d4b3b
 --- /dev/null
 +++ b/pkg/controller/admissionchecks/karpenter/controller.go
 @@ -0,0 +1,1446 @@
@@ -507,7 +477,7 @@ index 000000000..df8019af6
 +	patch := client.MergeFrom(wl.DeepCopy())
 +	delete(wl.Annotations, ProvisionedAttemptAnnotation)
 +	delete(wl.Annotations, HoldsReleasedAnnotation)
-+	log.FromContext(ctx).Info("Released NodeClaims of a Workload without a reservation")
++	log.FromContext(ctx).V(4).Info("Released NodeClaims of a Workload without a reservation")
 +	return client.IgnoreNotFound(c.Patch(ctx, wl, patch))
 +}
 +
@@ -570,7 +540,7 @@ index 000000000..df8019af6
 +				continue
 +			}
 +		}
-+		log.FromContext(ctx).Info("Deleting orphaned NodeClaim", "nodeClaim", claim.GetName(), "workload", klog.KRef(namespace, name))
++		log.FromContext(ctx).V(4).Info("Deleting orphaned NodeClaim", "nodeClaim", claim.GetName(), "workload", klog.KRef(namespace, name))
 +		if err := c.Delete(ctx, claim); client.IgnoreNotFound(err) != nil {
 +			return err
 +		}
@@ -598,7 +568,7 @@ index 000000000..df8019af6
 +}
 +
 +func (c *Controller) reconcileCheck(ctx context.Context, wl *kueue.Workload, checkName kueue.AdmissionCheckReference, cfg config) (ctrl.Result, error) {
-+	logger := log.FromContext(ctx).WithValues("check", checkName)
++	logger := log.FromContext(ctx).WithValues("admissionCheck", checkName)
 +	reservedAt := apimeta.FindStatusCondition(wl.Status.Conditions, kueue.WorkloadQuotaReserved).LastTransitionTime.Time
 +	attempt := attemptID(wl, reservedAt)
 +
@@ -713,7 +683,7 @@ index 000000000..df8019af6
 +		for i := range claims {
 +			current[claims[i].GetName()] = &claims[i]
 +		}
-+		logger.Info("Cannot provision NodeClaims on this flavor, retrying on another flavor", "reason", problem)
++		logger.V(3).Info("Cannot provision NodeClaims on this flavor, retrying on another flavor", "reason", problem)
 +		return ctrl.Result{}, c.fail(ctx, wl, checkName, cfg, current, problem)
 +	}
 +	if len(expected) == 0 {
@@ -756,12 +726,12 @@ index 000000000..df8019af6
 +			return ctrl.Result{}, err
 +		}
 +		if problem != "" {
-+			logger.Info("Cannot provision NodeClaims on this flavor, retrying on another flavor", "reason", problem)
++			logger.V(3).Info("Cannot provision NodeClaims on this flavor, retrying on another flavor", "reason", problem)
 +			return ctrl.Result{}, c.fail(ctx, wl, checkName, cfg, current, problem)
 +		}
 +		for _, nc := range missing {
 +			if _, ok := nc.GetLabels()[NodePoolLabelKey]; !ok {
-+				logger.Info("Warning: the flavor names no NodePool in node label "+NodePoolLabelKey+
++				logger.V(3).Info("Warning: the flavor names no NodePool in node label "+NodePoolLabelKey+
 +					", so Karpenter does not apply NodePool limits, drift, or repair to the NodeClaim", "nodeClaim", nc.GetName())
 +			}
 +			if err := c.Create(ctx, nc); client.IgnoreAlreadyExists(err) != nil {
@@ -773,7 +743,7 @@ index 000000000..df8019af6
 +		if err := c.Patch(ctx, wl, patch); err != nil {
 +			return ctrl.Result{}, err
 +		}
-+		logger.Info("Created NodeClaims", "count", len(expected), "attempt", attempt)
++		logger.V(3).Info("Created NodeClaims", "count", len(expected), "attempt", attempt)
 +		return ctrl.Result{RequeueAfter: min(pollInterval, cfg.launchTimeout)}, nil
 +	}
 +
@@ -803,7 +773,7 @@ index 000000000..df8019af6
 +		failure = fmt.Sprintf("%d of %d NodeClaims became %s within %s", ready, len(expected), cfg.waitFor, cfg.launchTimeout)
 +	}
 +	if failure != "" {
-+		logger.Info("Karpenter could not provide capacity, retrying on another flavor", "reason", failure)
++		logger.V(3).Info("Karpenter could not provide capacity, retrying on another flavor", "reason", failure)
 +		return ctrl.Result{}, c.fail(ctx, wl, checkName, cfg, current, failure)
 +	}
 +	if err := c.setCheck(ctx, wl, checkName, kueue.CheckStatePending,
@@ -845,7 +815,7 @@ index 000000000..df8019af6
 +	}
 +	_, owned := wl.Annotations[ExcludedFlavorsAnnotation]
 +	if _, foreign := wl.Annotations[controllerconstants.WorkloadAllowedResourceFlavorAnnotation]; foreign && !owned {
-+		log.FromContext(ctx).Info("Not excluding flavors because another controller set the allowed flavors", "check", checkName)
++		log.FromContext(ctx).V(3).Info("Not excluding flavors because another controller set the allowed flavors", "admissionCheck", checkName)
 +	} else {
 +		flavors, err := c.guardedFlavors(ctx, wl, checkName, cfg)
 +		if err != nil {
@@ -1410,7 +1380,7 @@ index 000000000..df8019af6
 +		if err := c.Patch(ctx, claim, release); client.IgnoreNotFound(err) != nil {
 +			return ctrl.Result{}, err
 +		}
-+		log.FromContext(ctx).V(2).Info("Released the disruption hold of a NodeClaim", "nodeClaim", claim.GetName(), "node", nodeName)
++		log.FromContext(ctx).V(3).Info("Released the disruption hold of a NodeClaim", "nodeClaim", claim.GetName(), "node", nodeName)
 +	}
 +	if held > 0 {
 +		return ctrl.Result{RequeueAfter: pollInterval}, nil
@@ -2177,46 +2147,29 @@ index 000000000..1568bf689
 +	return ordered, ""
 +}
 diff --git a/pkg/features/kube_features.go b/pkg/features/kube_features.go
-index 9631bdafc..08e2b50c1 100644
+index 49b6cf751..79d85c7a2 100644
 --- a/pkg/features/kube_features.go
 +++ b/pkg/features/kube_features.go
-@@ -959,6 +959,10 @@ const (
- 	// Enables updating queue and priority on running Deployments by relaxing
- 	// immutability checks in the Deployment validation webhook.
- 	MutableDeploymentQueue featuregate.Feature = "MutableDeploymentQueue"
-+
-+	// Enables the Karpenter AdmissionCheck controller to provision NodeClaims
-+	// for admitted Workloads.
-+	KarpenterAdmissionCheck featuregate.Feature = "KarpenterAdmissionCheck"
+@@ -1097,2 +1097,3 @@ const (
+ 	PodGroupValidateTotalCountAnnotation featuregate.Feature = "PodGroupValidateTotalCountAnnotation"
++	KarpenterAdmissionCheck              featuregate.Feature = "KarpenterAdmissionCheck"
  )
- 
- func init() {
-@@ -1396,6 +1400,10 @@ var defaultVersionedFeatureGates = map[featuregate.Feature]featuregate.Versioned
- 		{Version: version.MustParse("0.20"), Default: false, PreRelease: featuregate.Alpha},
- 	},
+@@ -1545,2 +1546,6 @@ var defaultVersionedFeatureGates = map[featuregate.Feature]featuregate.Versioned
  
 +	KarpenterAdmissionCheck: {
 +		{Version: version.MustParse("0.20"), Default: false, PreRelease: featuregate.Alpha},
 +	},
 +
  	RecomputeAssignmentUponPreemptionTargetsOverlap: {
- 		{Version: version.MustParse("0.20"), Default: true, PreRelease: featuregate.Beta},
- 	},
 diff --git a/pkg/cache/queue/cluster_queue_test.go b/pkg/cache/queue/cluster_queue_test.go
-index e0b24b1be..606d7df79 100644
+index 0b193b263..9322f9691 100644
 --- a/pkg/cache/queue/cluster_queue_test.go
 +++ b/pkg/cache/queue/cluster_queue_test.go
-@@ -37,6 +37,7 @@ import (
- 	config "sigs.k8s.io/kueue/apis/config/v1beta2"
- 	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
+@@ -39,2 +39,3 @@ import (
  	queueafs "sigs.k8s.io/kueue/pkg/cache/queue/afs"
 +	controllerconstants "sigs.k8s.io/kueue/pkg/controller/constants"
  	"sigs.k8s.io/kueue/pkg/features"
- 	"sigs.k8s.io/kueue/pkg/metrics"
- 	"sigs.k8s.io/kueue/pkg/resources"
-@@ -337,6 +338,33 @@ func TestPushOrUpdateGenerationChanged(t *testing.T) {
- 	}
- }
+@@ -339,2 +340,29 @@ func TestPushOrUpdateGenerationChanged(t *testing.T) {
  
 +func TestPushOrUpdateAllowedFlavorsChanged(t *testing.T) {
 +	features.SetFeatureGateDuringTest(t, features.ConcurrentAdmission, true)
@@ -2246,8 +2199,6 @@ index e0b24b1be..606d7df79 100644
 +}
 +
  func Test_Delete(t *testing.T) {
- 	ctx, log := utiltesting.ContextWithLog(t)
- 	cq := newClusterQueueImpl(ctx, nil, defaultOrdering, testingclock.NewFakeClock(time.Now()))
 diff --git a/pkg/controller/admissionchecks/karpenter/controller_test.go b/pkg/controller/admissionchecks/karpenter/controller_test.go
 new file mode 100644
 index 000000000..3b0389648

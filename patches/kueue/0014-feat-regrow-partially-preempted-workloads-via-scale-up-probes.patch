@@ -1,16 +1,21 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Patch Maintainers <patches@example.com>
+Date: Sat, 7 Nov 2026 12:00:00 +01:00
+Subject: [PATCH] feat: regrow partially preempted workloads via scale up probes
+
+Partially preempted elastic workloads remain permanently at their reduced worker floors even after preemptor workloads finish and release quota back to the ClusterQueue.
+
+Implement scale-up probes in the workload slicing controller and queue cache that monitor ClusterQueue capacity following workload departures. Automatically issue scale-up probes to nominate partially preempted workloads for capacity expansion, regrowing worker groups back toward their target counts as cluster resources become available.
+---
 diff --git a/pkg/cache/queue/cluster_queue.go b/pkg/cache/queue/cluster_queue.go
-index 5966fea83..f5965f498 100644
+index e0d6e2a42..4b526a071 100644
 --- a/pkg/cache/queue/cluster_queue.go
 +++ b/pkg/cache/queue/cluster_queue.go
-@@ -862,7 +862,7 @@ func (c *ClusterQueue) RequeueIfNotPresent(ctx context.Context, wInfo *workload.
- 	log := ctrl.LoggerFrom(ctx)
- 	var immediate bool
+@@ -855,3 +855,3 @@ func (c *ClusterQueue) RequeueIfNotPresent(ctx context.Context, wInfo *workload.
  	if c.queueingStrategy == kueue.StrictFIFO {
 -		immediate = reason != RequeueReasonNamespaceMismatch
 +		immediate = reason != RequeueReasonNamespaceMismatch && reason != RequeueReasonRegrowthHeld
  	} else {
- 		immediate = reason == RequeueReasonFailedAfterNomination ||
- 			reason == RequeueReasonSnapshotFailed ||
 diff --git a/pkg/cache/queue/regrow_after_reclaim.go b/pkg/cache/queue/regrow_after_reclaim.go
 new file mode 100644
 index 000000000..f9ea8bb7c
@@ -42,29 +47,19 @@ index 000000000..f9ea8bb7c
 +// queues too, so it does not block the workloads behind it while it waits.
 +const RequeueReasonRegrowthHeld RequeueReason = "RegrowthHeld"
 diff --git a/pkg/controller/jobframework/partial_stop.go b/pkg/controller/jobframework/partial_stop.go
-index 30e8210e8..889f2d3f2 100644
+index daab2057f..889f2d3f2 100644
 --- a/pkg/controller/jobframework/partial_stop.go
 +++ b/pkg/controller/jobframework/partial_stop.go
-@@ -26,7 +26,6 @@ import (
- 	"sigs.k8s.io/controller-runtime/pkg/client"
- 
+@@ -28,3 +28,2 @@ import (
  	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
 -	"sigs.k8s.io/kueue/pkg/features"
  	clientutil "sigs.k8s.io/kueue/pkg/util/client"
- 	"sigs.k8s.io/kueue/pkg/workload"
- 	workloadevict "sigs.k8s.io/kueue/pkg/workload/evict"
-@@ -56,7 +55,7 @@ const partialStopRequeueAfter = 5 * time.Second
- // the reconcile ends here and is requeued until the ElasticJobUngater releases the quota.
- func (r *JobReconciler) stopJobPartially(ctx context.Context, job GenericJob, wl *kueue.Workload) (ctrl.Result, bool, error) {
+@@ -58,3 +57,3 @@ func (r *JobReconciler) stopJobPartially(ctx context.Context, job GenericJob, wl
  	partialJob, ok := job.(JobWithPartialStop)
--	if !ok || !features.Enabled(features.PartialPreemption) || job.IsSuspended() || workloadevict.IsEvicted(wl) {
+-	if !ok || !features.Enabled(features.PartialWorkerPreemption) || job.IsSuspended() || workloadevict.IsEvicted(wl) {
 +	if !ok || job.IsSuspended() || workloadevict.IsEvicted(wl) {
  		return ctrl.Result{}, false, nil
- 	}
- 	targetWl, err := r.podsReadyWorkload(ctx, job, wl)
-@@ -67,16 +66,29 @@ func (r *JobReconciler) stopJobPartially(ctx context.Context, job GenericJob, wl
- 		return ctrl.Result{}, false, nil
- 	}
+@@ -69,3 +68,15 @@ func (r *JobReconciler) stopJobPartially(ctx context.Context, job GenericJob, wl
  	// The workers stop once per reclaim request, which a mark on the Workload records.
 -	if !workload.ReclaimStopPending(targetWl) {
 +	// While Pods still run above the targets, the stop is asserted again, since the job
@@ -81,23 +76,18 @@ index 30e8210e8..889f2d3f2 100644
 +	}
 +	if !markPending && !running {
  		return ctrl.Result{}, false, nil
- 	}
- 	// The quota may be released before this reconcile looks at the job, when no worker
+@@ -74,4 +85,2 @@ func (r *JobReconciler) stopJobPartially(ctx context.Context, job GenericJob, wl
  	// ran above the target; the job's replicas still go down to it.
 -	targets := workload.PendingReclaimTargetCounts(targetWl)
 -	pending := len(targets) > 0
  	if !pending {
- 		targets = workload.ReclaimTargetCounts(targetWl)
+@@ -79,2 +88,5 @@ func (r *JobReconciler) stopJobPartially(ctx context.Context, job GenericJob, wl
  	}
 +	// The mark covers the request the workers are stopped for, not a deeper one that
 +	// arrives while they stop.
 +	request := workload.ReclaimRequest(targetWl)
  	stopped, err := partialJob.StopPartially(ctx, r.client, targetWl, targets)
- 	if stopped {
- 		r.record.Eventf(job.Object(), nil, corev1.EventTypeNormal, ReasonPartiallyStopped, "PartiallyStopped",
-@@ -85,12 +97,26 @@ func (r *JobReconciler) stopJobPartially(ctx context.Context, job GenericJob, wl
- 	if err != nil {
- 		return ctrl.Result{}, true, err
+@@ -87,4 +99,14 @@ func (r *JobReconciler) stopJobPartially(ctx context.Context, job GenericJob, wl
  	}
 +	if !markPending {
 +		// The request is marked stopped already: the job's own changes wake the reconcile
@@ -113,63 +103,46 @@ index 30e8210e8..889f2d3f2 100644
 +		}
 +		workload.SetReclaimStoppedFor(targetWl, request)
  		return true, nil
- 	}, clientutil.WithRetryOnConflict()); err != nil {
- 		return ctrl.Result{}, true, client.IgnoreNotFound(err)
+@@ -93,2 +115,6 @@ func (r *JobReconciler) stopJobPartially(ctx context.Context, job GenericJob, wl
  	}
 +	if superseded {
 +		// A deeper request arrived, which nothing stopped for yet: look again at once.
 +		return ctrl.Result{Requeue: true}, true, nil
 +	}
  	if !pending {
- 		return ctrl.Result{}, false, nil
- 	}
 diff --git a/pkg/controller/jobframework/reconciler.go b/pkg/controller/jobframework/reconciler.go
-index 482254579..02f09bf24 100644
+index 0348e8c39..e5f0a0005 100644
 --- a/pkg/controller/jobframework/reconciler.go
 +++ b/pkg/controller/jobframework/reconciler.go
-@@ -1344,7 +1344,7 @@ func (r *JobReconciler) ensureOneWorkload(ctx context.Context, job GenericJob, o
- 					return nil, err
- 				}
+@@ -1428,3 +1428,3 @@ func (r *JobReconciler) ensureOneWorkload(ctx context.Context, job GenericJob, o
  			}
 -			return wl, nil
 +			return sliceToReconcile(ctx, r.client, job.IsSuspended(), wl)
  		}
- 		// Fallback.
- 	}
-@@ -2272,7 +2272,7 @@ func prepareWorkloadSliceForScaleUp(ctx context.Context, c client.Client, job Ge
- 			// Matched by name, not position: predecessor PodSets can be reordered, added,
- 			// or removed, so index-aligned comparison (including a same-length check) would misfire.
+@@ -2402,3 +2402,4 @@ func prepareWorkloadSliceForScaleUp(ctx context.Context, c client.Client, job Ge
  			prevPodSet := prevPodSets[podSets[i].Name]
 -			if prevPodSet != nil && prevPodSet.Count != podSets[i].Count {
-+			if prevPodSet != nil && prevPodSet.Count < podSets[i].Count {
++			if prevPodSet != nil && prevPodSet.Count != podSets[i].Count &&
++				(!features.Enabled(features.PartialWorkerPreemption) || prevPodSet.Count < podSets[i].Count) {
  				extra = ""
- 			}
- 			// The baseline is copied forward from the matching predecessor's own floor, not
-@@ -2282,14 +2282,16 @@ func prepareWorkloadSliceForScaleUp(ctx context.Context, c client.Client, job Ge
- 			// predecessor's live grant while it's still around (see getInitialAssignments).
- 			// Capped at the new Count in case this PodSet shrank while another grew.
+@@ -2412,3 +2413,5 @@ func prepareWorkloadSliceForScaleUp(ctx context.Context, c client.Client, job Ge
  			if prevPodSet != nil && prevPodSet.MinCount != nil {
 -				podSets[i].MinCount = new(min(*prevPodSet.MinCount, podSets[i].Count))
 +				minCount := min(*prevPodSet.MinCount, podSets[i].Count)
 +				minCount = afterReclaimMinCount(prevWl, podSets[i].Name, minCount)
 +				podSets[i].MinCount = &minCount
  			}
- 		}
- 		if extra != "" {
- 			// The admitted level the probe is issued against. It grows with every partial
- 			// admission, so successive probes within one scale event get distinct names,
+@@ -2419,3 +2422,3 @@ func prepareWorkloadSliceForScaleUp(ctx context.Context, c client.Client, job Ge
  			// while a retry against an unchanged level reuses the same one.
 -			extra = fmt.Sprintf("%s-%d", extra, admitted)
 +			extra = scaleUpProbeName(extra, admitted, prevWl)
  		}
- 	}
- 	return extra, nil
 diff --git a/pkg/controller/jobframework/regrow_after_reclaim.go b/pkg/controller/jobframework/regrow_after_reclaim.go
 new file mode 100644
-index 000000000..017515ac9
+index 000000000..7e78dd015
 --- /dev/null
 +++ b/pkg/controller/jobframework/regrow_after_reclaim.go
-@@ -0,0 +1,97 @@
+@@ -0,0 +1,95 @@
 +/*
 +Copyright The Kubernetes Authors.
 +
@@ -209,12 +182,12 @@ index 000000000..017515ac9
 +)
 +
 +// scaleUpProbeName returns the name part of a scale-up probe for predecessor prevWl. While
-+// PartialPreemption is on, or prevWl carries a reclaim target, it is the predecessor's UID,
++// PartialWorkerPreemption is on, or prevWl carries a reclaim target, it is the predecessor's UID,
 +// which no other slice shares: a reclaim lowers a slice chain's admitted level, so a later
 +// probe can reach a level an earlier probe of the chain was named after. Otherwise it is
 +// upstream's admitted level.
 +func scaleUpProbeName(prefix string, admitted int32, prevWl *kueue.Workload) string {
-+	if features.Enabled(features.PartialPreemption) || workload.IsPartiallyPreempted(prevWl) {
++	if features.Enabled(features.PartialWorkerPreemption) || workload.IsPartiallyPreempted(prevWl) {
 +		return fmt.Sprintf("%s-%s", prefix, prevWl.UID)
 +	}
 +	return fmt.Sprintf("%s-%d", prefix, admitted)
@@ -238,8 +211,6 @@ index 000000000..017515ac9
 +// job whose slice was admitted with fewer pods than it asks for then starts with that slice
 +// instead of waiting, suspended and holding the quota, for its scale-up probe; and the job
 +// reconciler stops the pods above a pending reclaim target on the slice that holds the quota.
-+// Neither depends on PartialPreemption: a Workload admitted by an older release keeps a
-+// minCount that allows a partial readmission, and a target outlives the gate being turned off.
 +func sliceToReconcile(ctx context.Context, c client.Client, suspended bool, wl *kueue.Workload) (*kueue.Workload, error) {
 +	if wl == nil || workload.HasQuotaReservation(wl) {
 +		return wl, nil
@@ -259,7 +230,7 @@ index 000000000..017515ac9
 +		}
 +		return nil, err
 +	}
-+	if !workload.IsAdmitted(replaced) || workloadevict.IsEvicted(replaced) || workloadfinish.IsFinished(replaced) {
++	if !replaced.DeletionTimestamp.IsZero() || !workload.IsAdmitted(replaced) || workloadevict.IsEvicted(replaced) || workloadfinish.IsFinished(replaced) {
 +		return wl, nil
 +	}
 +	if !suspended && len(workload.PendingReclaimTargetCounts(replaced)) == 0 {
@@ -269,7 +240,7 @@ index 000000000..017515ac9
 +}
 diff --git a/pkg/scheduler/regrow_after_reclaim.go b/pkg/scheduler/regrow_after_reclaim.go
 new file mode 100644
-index 000000000..446af4b65
+index 000000000..4dc17ae7b
 --- /dev/null
 +++ b/pkg/scheduler/regrow_after_reclaim.go
 @@ -0,0 +1,180 @@
@@ -348,7 +319,7 @@ index 000000000..446af4b65
 +// that is still pending is not waited for, so a probe admitted ahead of it may cost it
 +// another reclaim round.
 +//
-+// The hold follows the reclaim annotations rather than the PartialPreemption gate, so a
++// The hold follows the reclaim annotations rather than the PartialWorkerPreemption gate, so a
 +// target written before the gate was turned off is still respected.
 +func (s *Scheduler) regrowthHoldReason(ctx context.Context, wl *workload.Info, snapshot *schdcache.Snapshot) string {
 +	_, replaced := workloadslicing.ReplacedWorkloadSlice(wl, snapshot)
@@ -454,54 +425,36 @@ index 000000000..446af4b65
 +	}
 +}
 diff --git a/pkg/scheduler/scheduler.go b/pkg/scheduler/scheduler.go
-index eaf4a0e13..5458abd0b 100644
+index e879d8d47..63433ed6e 100644
 --- a/pkg/scheduler/scheduler.go
 +++ b/pkg/scheduler/scheduler.go
-@@ -105,6 +105,9 @@ type Scheduler struct {
- 	// schedulingCycle identifies the number of scheduling
- 	// attempts since the last restart.
+@@ -104,2 +104,5 @@ type Scheduler struct {
  	schedulingCycle int64
 +
 +	// regrowth tracks the workload slices held back after a partial preemption reclaim.
 +	regrowth regrowthHolds
  }
- 
- type options struct {
-@@ -413,6 +416,7 @@ func (s *Scheduler) schedule(ctx context.Context) wait.SpeedSignal {
- 	for _, e := range refill.refilledInadmissible() {
- 		s.finishEntry(ctx, log, e)
+@@ -457,2 +460,3 @@ func (s *Scheduler) schedule(ctx context.Context) wait.SpeedSignal {
  	}
 +	s.regrowth.retry(ctx, s.queues, result == metrics.AdmissionResultSuccess)
  
- 	log.V(logLevelForSchedulerMainLoop()).Info("Workload processing done", "duration", s.clock.Since(phaseStartTime))
- 	s.reportSkippedPreemptions(skippedPreemptions)
-@@ -863,6 +867,10 @@ func (s *Scheduler) nominateWorkload(ctx context.Context, log logr.Logger, h qca
- 				e.requeueReason = qcache.RequeueReasonNamespaceMismatch
- 			}
+@@ -1029,2 +1033,6 @@ func (s *Scheduler) nominateWorkload(ctx context.Context, log logr.Logger, h qca
  		}
 +	} else if msg := s.regrowthHoldReason(ctx, &h.Info, snap); msg != "" {
 +		e.inadmissibleMsg = msg
 +		e.quotaReservedReason = kueue.WorkloadQuotaReservedReasonWaitingForQuota
 +		e.requeueReason = qcache.RequeueReasonRegrowthHeld
- 	} else {
- 		assignment, targets := s.getAssignments(ctx, &e.Info, snap)
- 		e.recordAssignment(assignment, targets)
-@@ -1643,7 +1651,7 @@ func effectiveReducerPodSets(podSets []kueue.PodSet, replaceableWorkloadSlice *w
- 	if !mustGrow {
- 		return podSets
+ 	} else if result, err := s.getAssignments(ctx, log, &e.Info, snap); err != nil {
+@@ -1903,3 +1911,3 @@ func effectiveReducerPodSets(podSets []kueue.PodSet, replaceableWorkloadSlice *w
  	}
 -	liveGrants := workload.ExtractGrantedPodSetCounts(replaceableWorkloadSlice.Obj)
 +	liveGrants := workloadslicing.AfterReclaimBaseline(replaceableWorkloadSlice.Obj)
  	if len(liveGrants) == 0 {
- 		return podSets
- 	}
 diff --git a/pkg/workloadslicing/manager.go b/pkg/workloadslicing/manager.go
-index 4c868090f..ac4c42c14 100644
+index 908860ad9..7d7f024e9 100644
 --- a/pkg/workloadslicing/manager.go
 +++ b/pkg/workloadslicing/manager.go
-@@ -96,35 +96,19 @@ func (r *Manager) EnsureWorkloadSlices(
- 			return nil, false, nil
- 		}
+@@ -99,26 +99,2 @@ func (r *Manager) EnsureWorkloadSlices(
  
 -		isScaleDown := !jobPodSetsCounts.EqualTo(wlPodSetsCounts) && (!workload.HasQuotaReservation(wl) || ScaledDown(wlPodSetsCounts, jobPodSetsCounts))
 -		if !isScaleDown {
@@ -515,6 +468,10 @@ index 4c868090f..ac4c42c14 100644
 -			if workload.IsAdmitted(wl) {
 -				for _, psa := range wl.Status.Admission.PodSetAssignments {
 -					if wlPodSetsCounts[psa.Name] > *psa.Count {
+-						if workload.HasPendingPreemptionRetainedCount(wl) {
+-							klog.FromContext(ctx).V(3).Info("Deferring scale-up probe while a partial-preemption request is pending", "workload", klog.KObj(wl))
+-							return wl, true, nil
+-						}
 -						// The workload was partially admitted, create the full scale up probe
 -						return nil, true, nil
 -					}
@@ -524,25 +481,23 @@ index 4c868090f..ac4c42c14 100644
 -		}
 -
  		// Allow updating the existing slice if:
- 		// a. It hasn't been admitted (no quota reserved), or
+@@ -126,2 +102,3 @@ func (r *Manager) EnsureWorkloadSlices(
  		// b. It's a scale-down event.
 +		isScaleDown := !jobPodSetsCounts.EqualTo(wlPodSetsCounts) && (!workload.HasQuotaReservation(wl) || ScaledDown(wlPodSetsCounts, jobPodSetsCounts))
  		if isScaleDown {
- 			if reachesPendingTargets(wl, jobPodSetsCounts) {
- 				return wl, true, nil
- 			}
- 			reclaim := newReclaimScaleDown(wl, jobPodSetsCounts)
+@@ -132,2 +109,5 @@ func (r *Manager) EnsureWorkloadSlices(
  			if reclaim.keepsSlice(wlPodSetsCounts, jobPodSetsCounts) {
 +				if regrowsAfterReclaim(jobObject, wl, jobPodSetsCounts) {
 +					return nil, true, nil
 +				}
  				if options.apply(wl) {
- 					if err := r.Client.Update(ctx, wl); err != nil {
- 						return nil, true, fmt.Errorf("failed to update workload slice steps: %w", err)
-@@ -145,6 +129,27 @@ func (r *Manager) EnsureWorkloadSlices(
- 			return wl, true, nil
- 		}
+@@ -152,7 +132,23 @@ func (r *Manager) EnsureWorkloadSlices(
  
+-		// Scale-up on an admitted workload. A pending partial-preemption reclaim target means a
+-		// preemptor already asked this workload to scale down; keep the current slice until the
+-		// reclaim completes instead of creating a larger one.
+-		if workload.HasPendingPreemptionRetainedCount(wl) {
+-			klog.FromContext(ctx).V(3).Info("Deferring workload slice scale-up while a partial-preemption reclaim target is still pending", "workload", klog.KObj(wl))
 +		if regrowsAfterReclaim(jobObject, wl, jobPodSetsCounts) {
 +			return nil, true, nil
 +		}
@@ -556,30 +511,29 @@ index 4c868090f..ac4c42c14 100644
 +			if workload.IsAdmitted(wl) {
 +				for _, psa := range wl.Status.Admission.PodSetAssignments {
 +					if wlPodSetsCounts[psa.Name] > *psa.Count {
++						if workload.HasPendingPreemptionRetainedCount(wl) {
++							return wl, true, nil
++						}
 +						// The workload was partially admitted, create the full scale up probe
 +						return nil, true, nil
 +					}
 +				}
 +			}
+ 			return wl, true, nil
+@@ -160,2 +156,5 @@ func (r *Manager) EnsureWorkloadSlices(
+ 
++		if workload.HasPendingPreemptionRetainedCount(wl) {
 +			return wl, true, nil
 +		}
-+
  		// Scale-up on admitted workload → create a new slice.
- 		return nil, true, nil
- 
-@@ -156,20 +161,18 @@ func (r *Manager) EnsureWorkloadSlices(
- 		if selectedWorkload == nil {
- 			return nil, true, nil
+@@ -171,2 +170,6 @@ func (r *Manager) EnsureWorkloadSlices(
  		}
 +		selectedWorkload, err = r.dropProbeAfterScaleDown(ctx, workloads, selectedWorkload, jobObject, jobPodSetsCounts)
 +		if err != nil {
 +			return nil, true, err
 +		}
  
- 		selectedCounts := workload.ExtractPodSetCountsFromWorkload(selectedWorkload)
- 		if !jobPodSetsCounts.HasSamePodSetKeys(selectedCounts) {
- 			return nil, false, nil
- 		}
+@@ -177,10 +180,4 @@ func (r *Manager) EnsureWorkloadSlices(
  
 -		latestWithQuotaReservation, pendingReplacement, _, _ := ClassifySlices(workloads)
  		var scaleDownTarget *kueue.Workload
@@ -591,11 +545,7 @@ index 4c868090f..ac4c42c14 100644
 -		} else if !jobPodSetsCounts.EqualTo(selectedCounts) && (!workload.HasQuotaReservation(selectedWorkload) || ScaledDown(selectedCounts, jobPodSetsCounts)) {
 +		if !jobPodSetsCounts.EqualTo(selectedCounts) && (!workload.HasQuotaReservation(selectedWorkload) || ScaledDown(selectedCounts, jobPodSetsCounts)) {
  			scaleDownTarget = selectedWorkload
- 		}
- 
-@@ -177,42 +180,8 @@ func (r *Manager) EnsureWorkloadSlices(
- 			return nil, true, err
- 		}
+@@ -192,39 +189,4 @@ func (r *Manager) EnsureWorkloadSlices(
  
 -		if latestWithQuotaReservation != nil && workload.IsPartiallyPreempted(latestWithQuotaReservation) {
 -			targetWorkload := latestWithQuotaReservation
@@ -622,7 +572,8 @@ index 4c868090f..ac4c42c14 100644
 -					}
 -					return targetWorkload, true, nil
 -				}
--				applyPodSetCounts(targetWorkload)
+-				workload.ApplyPodSetCounts(targetWorkload, jobPodSetsCounts)
+-				syncInitialMinCounts(targetWorkload, jobPodSets)
 -				options.apply(targetWorkload)
 -				reclaim.apply(targetWorkload)
 -				if err := r.Client.Update(ctx, targetWorkload); err != nil {
@@ -636,32 +587,22 @@ index 4c868090f..ac4c42c14 100644
 +		if regrowsAfterReclaim(jobObject, selectedWorkload, jobPodSetsCounts) {
 +			return nil, true, nil
  		}
- 
- 		if jobPodSetsCounts.EqualTo(selectedCounts) {
 diff --git a/pkg/workloadslicing/partial_preemption.go b/pkg/workloadslicing/partial_preemption.go
-index 61448699d..c755e4326 100644
+index d0bc867cc..c755e4326 100644
 --- a/pkg/workloadslicing/partial_preemption.go
 +++ b/pkg/workloadslicing/partial_preemption.go
-@@ -34,7 +34,6 @@ import (
- 	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
- 	"sigs.k8s.io/kueue/pkg/constants"
+@@ -36,3 +36,2 @@ import (
  	indexer "sigs.k8s.io/kueue/pkg/controller/core/indexer"
 -	"sigs.k8s.io/kueue/pkg/features"
  	clientutil "sigs.k8s.io/kueue/pkg/util/client"
- 	"sigs.k8s.io/kueue/pkg/util/parallelize"
- 	utilpod "sigs.k8s.io/kueue/pkg/util/pod"
-@@ -472,7 +471,7 @@ type reclaimScaleDown struct {
- // newReclaimScaleDown returns the reclaim changes for scaling wl down to jobCounts,
- // or nil when wl has no reclaim target to keep right.
+@@ -474,3 +473,3 @@ type reclaimScaleDown struct {
  func newReclaimScaleDown(wl *kueue.Workload, jobCounts workload.PodSetsCounts) *reclaimScaleDown {
--	if !features.Enabled(features.PartialPreemption) || !workload.HasQuotaReservation(wl) {
+-	if !features.Enabled(features.PartialWorkerPreemption) || !workload.HasQuotaReservation(wl) {
 +	if !workload.HasQuotaReservation(wl) {
  		return nil
- 	}
- 	targets := workload.ReclaimTargetCounts(wl)
 diff --git a/pkg/workloadslicing/regrow_after_reclaim.go b/pkg/workloadslicing/regrow_after_reclaim.go
 new file mode 100644
-index 000000000..192b689eb
+index 000000000..d752ab480
 --- /dev/null
 +++ b/pkg/workloadslicing/regrow_after_reclaim.go
 @@ -0,0 +1,128 @@
@@ -706,7 +647,7 @@ index 000000000..192b689eb
 +// It compares the job's count with the target, not with the slice's spec count, which a
 +// scale-down after the reclaim may leave above the job's count. Only jobs that take the
 +// partial scale-up path regrow, since only their probes may be admitted below the full count.
-+// It follows the reclaim target rather than the PartialPreemption gate, so a slice shrunk
++// It follows the reclaim target rather than the PartialWorkerPreemption gate, so a slice shrunk
 +// before the gate was turned off still regrows.
 +func regrowsAfterReclaim(jobObject client.Object, wl *kueue.Workload, jobCounts workload.PodSetsCounts) bool {
 +	if !partialScaleUpEnabled(jobObject) ||
@@ -733,18 +674,18 @@ index 000000000..192b689eb
 +// dropProbeAfterScaleDown finishes the pending replacement selected for the job when the job
 +// no longer asks for more pods than the admitted slice it replaces runs, and returns that
 +// admitted slice, so the scale-down lowers the slice holding the quota instead of a probe that
-+// can never grow past it. Otherwise it returns selected unchanged. With PartialPreemption off,
++// can never grow past it. Otherwise it returns selected unchanged. With PartialWorkerPreemption off,
 +// it acts only on a slice that partial preemption shrank before the gate was turned off.
 +func (r *Manager) dropProbeAfterScaleDown(ctx context.Context, workloads []kueue.Workload, selected *kueue.Workload, jobObject client.Object, jobCounts workload.PodSetsCounts) (*kueue.Workload, error) {
 +	if workload.HasQuotaReservation(selected) {
 +		return selected, nil
 +	}
 +	replaced := admittedPredecessor(workloads, selected)
-+	if replaced == nil || !features.Enabled(features.PartialPreemption) && !workload.IsPartiallyPreempted(replaced) ||
++	if replaced == nil || !features.Enabled(features.PartialWorkerPreemption) && !workload.IsPartiallyPreempted(replaced) ||
 +		growsPast(jobObject, jobCounts, replaced) {
 +		return selected, nil
 +	}
-+	ctrl.LoggerFrom(ctx).V(2).Info("Finishing the pending workload slice after a scale-down",
++	ctrl.LoggerFrom(ctx).V(3).Info("Finishing the pending workload slice after a scale-down",
 +		"workload", workload.Key(selected), "replaced", workload.Key(replaced))
 +	if err := workloadfinish.Finish(ctx, r.Client, selected, kueue.WorkloadFinishedReasonOutOfSync,
 +		"The job scaled down to at most the replaced workload slice's admitted count", r.Clock); err != nil {
@@ -795,7 +736,7 @@ index 000000000..192b689eb
 +}
 diff --git a/pkg/controller/jobframework/regrow_after_reclaim_external_test.go b/pkg/controller/jobframework/regrow_after_reclaim_external_test.go
 new file mode 100644
-index 000000000..926399379
+index 000000000..e8f26e0ee
 --- /dev/null
 +++ b/pkg/controller/jobframework/regrow_after_reclaim_external_test.go
 @@ -0,0 +1,145 @@
@@ -918,7 +859,7 @@ index 000000000..926399379
 +			features.SetFeatureGatesDuringTest(t, map[featuregate.Feature]bool{
 +				features.ElasticJobsViaWorkloadSlices:                          true,
 +				features.ElasticJobsViaWorkloadSlicesWithPartialReplicaScaleUp: true,
-+				features.PartialPreemption:                                     tc.gate,
++				features.PartialWorkerPreemption:                                     tc.gate,
 +			})
 +			ctx, _ := utiltesting.ContextWithLog(t)
 +			mockctrl := gomock.NewController(t)
@@ -946,10 +887,10 @@ index 000000000..926399379
 +}
 diff --git a/pkg/controller/jobframework/regrow_after_reclaim_test.go b/pkg/controller/jobframework/regrow_after_reclaim_test.go
 new file mode 100644
-index 000000000..51e898a1c
+index 000000000..0870a68a9
 --- /dev/null
 +++ b/pkg/controller/jobframework/regrow_after_reclaim_test.go
-@@ -0,0 +1,129 @@
+@@ -0,0 +1,136 @@
 +/*
 +Copyright The Kubernetes Authors.
 +
@@ -1041,6 +982,13 @@ index 000000000..51e898a1c
 +		"with the gate off a running job keeps the probe": {
 +			replaced: admitted, want: "probe",
 +		},
++		"a terminating admitted slice is not started": {
++			gate: true, suspended: true, replaced: slice().
++				ReserveQuotaAt(utiltestingapi.MakeAdmission("cq").PodSets(
++					utiltestingapi.MakePodSetAssignment("workers").Count(6).Obj()).Obj(), now).
++				AdmittedAt(true, now).Finalizers(kueue.ResourceInUseFinalizerName).DeletionTimestamp(now).Obj(),
++			want: "probe",
++		},
 +		"a slice that is only pending is not started": {
 +			gate: true, suspended: true, replaced: slice().Obj(), want: "probe",
 +		},
@@ -1063,7 +1011,7 @@ index 000000000..51e898a1c
 +	}
 +	for name, tc := range cases {
 +		t.Run(name, func(t *testing.T) {
-+			features.SetFeatureGateDuringTest(t, features.PartialPreemption, tc.gate)
++			features.SetFeatureGateDuringTest(t, features.PartialWorkerPreemption, tc.gate)
 +			ctx, _ := utiltesting.ContextWithLog(t)
 +			builder := utiltesting.NewClientBuilder()
 +			if tc.replaced != nil {
@@ -1079,30 +1027,103 @@ index 000000000..51e898a1c
 +		})
 +	}
 +}
+diff --git a/pkg/controller/jobframework/regrow_scale_down_test.go b/pkg/controller/jobframework/regrow_scale_down_test.go
+new file mode 100644
+index 000000000..c0f40c272
+--- /dev/null
++++ b/pkg/controller/jobframework/regrow_scale_down_test.go
+@@ -0,0 +1,71 @@
++/*
++Copyright The Kubernetes Authors.
++
++Licensed under the Apache License, Version 2.0 (the "License");
++you may not use this file except in compliance with the License.
++You may obtain a copy of the License at
++
++    http://www.apache.org/licenses/LICENSE-2.0
++
++Unless required by applicable law or agreed to in writing, software
++distributed under the License is distributed on an "AS IS" BASIS,
++WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++See the License for the specific language governing permissions and
++limitations under the License.
++*/
++
++package jobframework_test
++
++import (
++	"testing"
++	"time"
++
++	"go.uber.org/mock/gomock"
++	batchv1 "k8s.io/api/batch/v1"
++	corev1 "k8s.io/api/core/v1"
++
++	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
++	mocks "sigs.k8s.io/kueue/internal/mocks/controller/jobframework"
++	"sigs.k8s.io/kueue/pkg/constants"
++	"sigs.k8s.io/kueue/pkg/controller/core/indexer"
++	"sigs.k8s.io/kueue/pkg/controller/jobframework"
++	"sigs.k8s.io/kueue/pkg/features"
++	utiltesting "sigs.k8s.io/kueue/pkg/util/testing"
++	utiltestingapi "sigs.k8s.io/kueue/pkg/util/testing/v1beta2"
++	testingjob "sigs.k8s.io/kueue/pkg/util/testingjobs/job"
++	"sigs.k8s.io/kueue/pkg/workloadslicing"
++)
++
++func TestScaleDownPreservesUpstreamSliceNamingWithWorkerGateOff(t *testing.T) {
++	for _, tc := range []struct {
++		gate  bool
++		extra string
++	}{{false, "0"}, {true, "0-scale-up-probe-old-uid"}} {
++		t.Run(tc.extra, func(t *testing.T) {
++			features.SetFeatureGateDuringTest(t, features.ElasticJobsViaWorkloadSlicesWithPartialReplicaScaleUp, true)
++			features.SetFeatureGateDuringTest(t, features.PartialWorkerPreemption, tc.gate)
++			ctx, _ := utiltesting.ContextWithLog(t)
++			gvk := batchv1.SchemeGroupVersion.WithKind("Job")
++			job := testingjob.MakeJob("job", "ns").UID("job-uid").Queue("cq").
++				SetAnnotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
++				SetAnnotation(constants.ElasticJobScaleUpStrategyAnnotationKey, constants.ElasticJobScaleUpStrategyPartial).Obj()
++			prev := utiltestingapi.MakeWorkload("old", "ns").UID("old-uid").ControllerReference(gvk, job.Name, string(job.UID)).
++				PodSets(*utiltestingapi.MakePodSet("workers", 4).SetMinimumCount(2).Request(corev1.ResourceCPU, "1").Obj()).
++				ReserveQuotaAt(utiltestingapi.MakeAdmission("cq").PodSets(utiltestingapi.MakePodSetAssignment("workers").Count(3).Assignment(corev1.ResourceCPU, "default", "3").Obj()).Obj(), time.Now()).Obj()
++			cl := utiltesting.NewClientBuilder().WithObjects(job, prev).
++				WithIndex(&kueue.Workload{}, indexer.OwnerReferenceIndexKey(gvk), indexer.WorkloadOwnerIndexFunc(gvk)).Build()
++			j := mocks.NewMockGenericJob(gomock.NewController(t))
++			j.EXPECT().Object().Return(job).AnyTimes()
++			j.EXPECT().GVK().Return(gvk).AnyTimes()
++			j.EXPECT().PodSets(gomock.Any(), gomock.Any()).Return([]kueue.PodSet{*utiltestingapi.MakePodSet("workers", 2).Obj()}, nil).AnyTimes()
++			got, err := jobframework.ConstructWorkload(ctx, cl, j, nil, nil)
++			if err != nil {
++				t.Fatal(err)
++			}
++			want := jobframework.GenerateWorkloadNameWithExtra(job.Name, job.UID, gvk, tc.extra)
++			if got.Name != want {
++				t.Errorf("workload name = %q, want %q", got.Name, want)
++			}
++		})
++	}
++}
 diff --git a/pkg/controller/jobs/raycluster/partial_stop_test.go b/pkg/controller/jobs/raycluster/partial_stop_test.go
-index 9ca5d52a5..7d1f61611 100644
+index e327a5ed3..4bb851307 100644
 --- a/pkg/controller/jobs/raycluster/partial_stop_test.go
 +++ b/pkg/controller/jobs/raycluster/partial_stop_test.go
-@@ -56,9 +56,11 @@ func TestReconcileStopsWorkersAboveReclaimTargets(t *testing.T) {
- 			wantWorkersToDelete: []string{"w-2", "w-3"},
- 			wantRequeue:         true,
+@@ -58,5 +58,7 @@ func TestReconcileStopsWorkersAboveReclaimTargets(t *testing.T) {
  		},
 -		"without the gate no worker is stopped": {
 +		"with the gate off a target written before still stops the workers above it": {
- 			disablePartialPreemption: true,
--			wantReplicas:             4,
-+			wantReplicas:             2,
-+			wantWorkersToDelete:      []string{"w-2", "w-3"},
-+			wantRequeue:              true,
+ 			disablePartialWorkerPreemption: true,
+-			wantReplicas:                   4,
++			wantReplicas:                   2,
++			wantWorkersToDelete:            []string{"w-2", "w-3"},
++			wantRequeue:                    true,
  		},
- 	}
- 	for name, tc := range testCases {
 diff --git a/pkg/scheduler/regrow_after_reclaim_test.go b/pkg/scheduler/regrow_after_reclaim_test.go
 new file mode 100644
-index 000000000..34c2ffc72
+index 000000000..d7cdaa087
 --- /dev/null
 +++ b/pkg/scheduler/regrow_after_reclaim_test.go
-@@ -0,0 +1,296 @@
+@@ -0,0 +1,300 @@
 +/*
 +Copyright The Kubernetes Authors.
 +
@@ -1332,7 +1353,7 @@ index 000000000..34c2ffc72
 +		t.Run(name, func(t *testing.T) {
 +			features.SetFeatureGatesDuringTest(t, map[featuregate.Feature]bool{
 +				features.ElasticJobsViaWorkloadSlices: true,
-+				features.PartialPreemption:            tc.gate,
++				features.PartialWorkerPreemption:      tc.gate,
 +			})
 +			ctx, log := utiltesting.ContextWithLog(t)
 +			f := newRegrowFixture(t, now, tc.slice, tc.cached, tc.objects...)
@@ -1376,9 +1397,9 @@ index 000000000..34c2ffc72
 +			features.SetFeatureGatesDuringTest(t, map[featuregate.Feature]bool{
 +				features.ElasticJobsViaWorkloadSlices:                          true,
 +				features.ElasticJobsViaWorkloadSlicesWithPartialReplicaScaleUp: true,
-+				features.PartialPreemption:                                     tc.gate,
++				features.PartialWorkerPreemption:                               tc.gate,
 +			})
-+			ctx, _ := utiltesting.ContextWithLog(t)
++			ctx, log := utiltesting.ContextWithLog(t)
 +			// The shrunk slice is charged 4 CPUs; another workload takes 3, so the probe
 +			// that replaces the slice has 5 CPUs.
 +			other := utiltestingapi.MakeWorkload("other", "default").
@@ -1389,7 +1410,11 @@ index 000000000..34c2ffc72
 +			f := newRegrowFixture(t, now, shrunkSlice(now, "", now, 4), []client.Object{other}, other)
 +			e := f.probe(t, 4)
 +
-+			assignment, _ := f.scheduler.getAssignments(ctx, &e.Info, f.snapshot)
++			result, err := f.scheduler.getAssignments(ctx, log, &e.Info, f.snapshot)
++			if err != nil {
++				t.Fatalf("getAssignments() error: %v", err)
++			}
++			assignment := result.assignment
 +			if got := assignment.RepresentativeMode() == flavorassigner.Fit; got != tc.wantFit {
 +				t.Errorf("getAssignments() fits = %v (mode %v), want %v", got, assignment.RepresentativeMode(), tc.wantFit)
 +			}
@@ -1400,36 +1425,28 @@ index 000000000..34c2ffc72
 +	}
 +}
 diff --git a/pkg/workloadslicing/partial_preemption_test.go b/pkg/workloadslicing/partial_preemption_test.go
-index e4a6d2e0f..7ea1ea9e8 100644
+index 88d13acf6..97be4b03b 100644
 --- a/pkg/workloadslicing/partial_preemption_test.go
 +++ b/pkg/workloadslicing/partial_preemption_test.go
-@@ -125,11 +125,12 @@ func TestEnsureWorkloadSlicesReclaimScaleDown(t *testing.T) {
- 			jobCount:  4,
- 			wantCount: 4, wantTarget: 4, wantReclaimable: 4, wantCharged: 4,
+@@ -127,3 +127,3 @@ func TestEnsureWorkloadSlicesReclaimScaleDown(t *testing.T) {
  		},
 -		"with the gate off the scale-down follows upstream and the target keeps the charge": {
 +		"with the gate off a target written before still keeps a slice at its admitted count": {
- 			disablePartialPreemption: true,
- 			count:                    8, admitted: 6, target: 4, reclaimable: 4,
+ 			disablePartialWorkerPreemption: true,
+@@ -131,3 +131,4 @@ func TestEnsureWorkloadSlicesReclaimScaleDown(t *testing.T) {
  			jobCount:  6,
 -			wantCount: 6, wantTarget: 4, wantReclaimable: 4, wantCharged: 4,
 +			wantCount: 8, wantTarget: 4, wantReclaimable: 4, wantCharged: 4,
 +			wantUnchanged: true,
  		},
- 	}
- 	for name, tc := range testCases {
-@@ -155,7 +156,7 @@ func TestEnsureWorkloadSlicesReclaimScaleDown(t *testing.T) {
- 				probe = utiltestingapi.MakeWorkload(testJobObject.Name+"-probe", testJobObject.Namespace).
- 					OwnerReference(testJobGVK, testJobObject.Name, string(testJobObject.UID)).
+@@ -157,3 +158,3 @@ func TestEnsureWorkloadSlicesReclaimScaleDown(t *testing.T) {
  					Creation(now.Add(time.Minute)).
 -					Annotation(constants.WorkloadSliceReplacementForAnnotation, wl.Name).
 +					Annotation(constants.WorkloadSliceReplacementForAnnotation, string(workload.Key(wl))).
  					PodSets(*utiltestingapi.MakePodSet("workers", int(tc.count)).Request(corev1.ResourceCPU, "1").Obj()).
- 					Obj()
- 				objects = append(objects, probe)
 diff --git a/pkg/workloadslicing/regrow_after_reclaim_test.go b/pkg/workloadslicing/regrow_after_reclaim_test.go
 new file mode 100644
-index 000000000..842ffba41
+index 000000000..01e959121
 --- /dev/null
 +++ b/pkg/workloadslicing/regrow_after_reclaim_test.go
 @@ -0,0 +1,319 @@
@@ -1558,7 +1575,7 @@ index 000000000..842ffba41
 +		t.Run(name, func(t *testing.T) {
 +			features.SetFeatureGatesDuringTest(t, map[featuregate.Feature]bool{
 +				features.ElasticJobsViaWorkloadSlicesWithPartialReplicaScaleUp: true,
-+				features.PartialPreemption:                                     tc.gate,
++				features.PartialWorkerPreemption:                                     tc.gate,
 +			})
 +			ctx, _ := utiltesting.ContextWithLog(t)
 +			clnt := testWorkloadClientBuilder().WithObjects(tc.slice).Build()
@@ -1667,7 +1684,7 @@ index 000000000..842ffba41
 +		t.Run(name, func(t *testing.T) {
 +			features.SetFeatureGatesDuringTest(t, map[featuregate.Feature]bool{
 +				features.ElasticJobsViaWorkloadSlicesWithPartialReplicaScaleUp: true,
-+				features.PartialPreemption:                                     tc.gate,
++				features.PartialWorkerPreemption:                                     tc.gate,
 +			})
 +			ctx, _ := utiltesting.ContextWithLog(t)
 +			activeSlice := slice
@@ -1741,7 +1758,7 @@ index 000000000..842ffba41
 +	}
 +	for name, tc := range cases {
 +		t.Run(name, func(t *testing.T) {
-+			features.SetFeatureGateDuringTest(t, features.PartialPreemption, tc.gate)
++			features.SetFeatureGateDuringTest(t, features.PartialWorkerPreemption, tc.gate)
 +			obj := wl.Clone().Obj()
 +			if tc.reclaim {
 +				workload.SetReclaimTargetCounts(obj, workload.PodSetsCounts{"workers": 4})
@@ -1752,13 +1769,16 @@ index 000000000..842ffba41
 +		})
 +	}
 +}
-diff --git a/test/integration/singlecluster/controller/jobs/raycluster/raycluster_controller_partial_preemption_test.go b/test/integration/singlecluster/controller/jobs/raycluster/raycluster_controller_partial_preemption_test.go
-index 37ed3d588..cd3b2a4ae 100644
---- a/test/integration/singlecluster/controller/jobs/raycluster/raycluster_controller_partial_preemption_test.go
-+++ b/test/integration/singlecluster/controller/jobs/raycluster/raycluster_controller_partial_preemption_test.go
-@@ -346,18 +346,40 @@ var _ = ginkgo.Describe("RayCluster with partial preemption", ginkgo.Label("job:
- 		expectPodsUsage(7)
- 		probe := behavioral.ExpectNewWorkloadSlice(ctx, k8sClient, wl)
+diff --git a/test/integration/singlecluster/controller/jobs/raycluster/raycluster_controller_reclaim_targets_test.go b/test/integration/singlecluster/controller/jobs/raycluster/raycluster_controller_reclaim_targets_test.go
+index 023b462f5..5fce2bded 100644
+--- a/test/integration/singlecluster/controller/jobs/raycluster/raycluster_controller_reclaim_targets_test.go
++++ b/test/integration/singlecluster/controller/jobs/raycluster/raycluster_controller_reclaim_targets_test.go
+@@ -134,3 +134,3 @@ var _ = ginkgo.Describe("RayCluster with partial preemption", ginkgo.Label("job:
+ 			features.ElasticJobsViaWorkloadSlicesWithPartialReplicaScaleUp: true,
+-			features.PartialWorkerPreemption:                                     true,
++			features.PartialWorkerPreemption:                               true,
+ 		})
+@@ -348,8 +348,3 @@ var _ = ginkgo.Describe("RayCluster with partial preemption", ginkgo.Label("job:
  
 -		ginkgo.By("shrinking the victim to four workers; no worker runs, so the quota is released at once")
 -		setReclaimTarget(wl, 4, true)
@@ -1768,10 +1788,7 @@ index 37ed3d588..cd3b2a4ae 100644
 -		ginkgo.By("admitting a preemptor into the released quota")
 +		ginkgo.By("a preemptor waits for the quota")
  		preemptor := testingraycluster.MakeCluster("preemptor", ns.Name).
- 			Queue(localQueue.Name).
- 			RequestWorkerGroup(corev1.ResourceCPU, "1").
- 			ScaleFirstWorkerGroup(1).
- 			Obj()
+@@ -360,2 +355,29 @@ var _ = ginkgo.Describe("RayCluster with partial preemption", ginkgo.Label("job:
  		behavioral.MustCreate(ctx, k8sClient, preemptor)
 +		preemptorWl := &kueue.Workload{}
 +		gomega.Eventually(func(g gomega.Gomega) {
@@ -1801,11 +1818,7 @@ index 37ed3d588..cd3b2a4ae 100644
 +		ginkgo.By("admitting the preemptor into the released quota")
 +		behavioral.ExpectWorkloadsToBeAdmitted(ctx, k8sClient, preemptorWl)
  		expectPodsUsage(7)
- 
- 		ginkgo.By("scaling the victim to six workers, its admitted count, as the autoscaler does")
-@@ -368,12 +390,16 @@ var _ = ginkgo.Describe("RayCluster with partial preemption", ginkgo.Label("job:
- 			g.Expect(workload.ReclaimableCounts(wl)[workersGroupName]).Should(gomega.Equal(int32(4)))
- 			g.Expect(workload.IsAdmitted(wl)).Should(gomega.BeTrue())
+@@ -370,8 +392,12 @@ var _ = ginkgo.Describe("RayCluster with partial preemption", ginkgo.Label("job:
  		}, behavioral.ConsistentDuration, behavioral.ShortInterval).Should(gomega.Succeed())
 -		behavioral.ExpectWorkloadToFinish(ctx, k8sClient, client.ObjectKeyFromObject(probe))
 +		gomega.Eventually(func(g gomega.Gomega) {
@@ -1822,11 +1835,9 @@ index 37ed3d588..cd3b2a4ae 100644
 +		behavioral.ExpectWorkloadToFinish(ctx, k8sClient, client.ObjectKeyFromObject(probe))
 +		expectSlice(wl, 4, 4, 0)
  		expectPodsUsage(7)
- 		gomega.Expect(workload.IsAdmitted(wl)).Should(gomega.BeTrue())
- 	})
 diff --git a/test/integration/singlecluster/controller/jobs/raycluster/raycluster_controller_regrow_after_reclaim_test.go b/test/integration/singlecluster/controller/jobs/raycluster/raycluster_controller_regrow_after_reclaim_test.go
 new file mode 100644
-index 000000000..25a5d5e40
+index 000000000..67bbc9045
 --- /dev/null
 +++ b/test/integration/singlecluster/controller/jobs/raycluster/raycluster_controller_regrow_after_reclaim_test.go
 @@ -0,0 +1,587 @@
@@ -1899,7 +1910,7 @@ index 000000000..25a5d5e40
 +		features.SetFeatureGatesDuringTest(ginkgo.GinkgoTB(), map[featuregate.Feature]bool{
 +			features.ElasticJobsViaWorkloadSlices:                          true,
 +			features.ElasticJobsViaWorkloadSlicesWithPartialReplicaScaleUp: true,
-+			features.PartialPreemption:                                     partialPreemption,
++			features.PartialWorkerPreemption:                                     partialPreemption,
 +		})
 +		fwk.StartManager(ctx, cfg, managerAndSchedulerSetup())
 +	})
@@ -2414,6 +2425,6 @@ index 000000000..25a5d5e40
 +	regrowAfterReclaimSpecs(true)
 +})
 +
-+var _ = ginkgo.Describe("RayCluster regrowth after a partial preemption reclaim with PartialPreemption off", ginkgo.Label("job:ray", "area:jobs"), ginkgo.Ordered, ginkgo.ContinueOnFailure, func() {
++var _ = ginkgo.Describe("RayCluster regrowth after a partial preemption reclaim with PartialWorkerPreemption off", ginkgo.Label("job:ray", "area:jobs"), ginkgo.Ordered, ginkgo.ContinueOnFailure, func() {
 +	regrowAfterReclaimSpecs(false)
 +})

@@ -11,7 +11,7 @@ jq = "1.8.2"
 python = "3.15.3"
 
 [env]
-_.file = ["patches/kueue/upstream.env", "patches/kuberay/upstream.env", "patches/ray/upstream.env"]
+_.file = ["patches/kueue/upstream.env", "patches/kuberay/upstream.env", "patches/interlink/upstream.env", "patches/ray/upstream.env"]
 CLUSTER_NAME = "elastic-scale-lab"
 # Cluster tasks use only this kubeconfig, never the default one, so they cannot reach a cluster other than the lab.
 KUBECONFIG = "{{config_root}}/.local/kind/kubeconfig"
@@ -21,10 +21,12 @@ RAY_PYTHON = "py313"
 RAY_VARIANT = "{{ get_env(name='RAY_VARIANT', default='') }}"
 KUEUE_PATCH_VERSION = "2.0.0"
 KUBERAY_PATCH_VERSION = "1.2.0"
+INTERLINK_PATCH_VERSION = "1.2.1"
 RAY_PATCH_VERSION = "1.2.0"
 
 KUEUE_IMAGE_TAG = "{{env.KUEUE_UPSTREAM}}-p{{env.KUEUE_PATCH_VERSION}}"
 KUBERAY_IMAGE_TAG = "{{env.KUBERAY_UPSTREAM}}-p{{env.KUBERAY_PATCH_VERSION}}"
+INTERLINK_IMAGE_TAG = "{{env.INTERLINK_UPSTREAM}}-p{{env.INTERLINK_PATCH_VERSION}}"
 RAY_BASE_IMAGE = "rayproject/ray:{{env.RAY_UPSTREAM}}-{{env.RAY_PYTHON}}{{env.RAY_VARIANT}}"
 RAY_IMAGE_TAG = "{{env.RAY_UPSTREAM}}-{{env.RAY_PYTHON}}{{env.RAY_VARIANT}}-p{{env.RAY_PATCH_VERSION}}"
 RAY_LOCAL_VERSION = "{{ get_env(name='RAY_LOCAL_VERSION', default='') }}"
@@ -41,13 +43,17 @@ run = "build/kueue/patch.sh"
 description = "Apply patches to third_party/kuberay"
 run = "build/kuberay/patch.sh"
 
+[tasks."patch:interlink"]
+description = "Apply patches to third_party/interlink"
+run = "build/interlink/patch.sh"
+
 [tasks."patch:ray"]
 description = "Apply patches to third_party/ray"
 run = "build/ray/patch.sh"
 
 [tasks.patch]
 description = "Apply all patches to third_party upstreams"
-depends = ["patch:kueue", "patch:kuberay", "patch:ray"]
+depends = ["patch:kueue", "patch:kuberay", "patch:interlink", "patch:ray"]
 
 [tasks."build:kueue"]
 description = "Build patched Kueue image"
@@ -58,6 +64,11 @@ run = "build/kueue/build.sh"
 description = "Build patched KubeRay image"
 depends = ["patch:kuberay"]
 run = "build/kuberay/build.sh"
+
+[tasks."build:interlink"]
+description = "Build patched interLink virtual kubelet image"
+depends = ["patch:interlink"]
+run = "build/interlink/build.sh"
 
 [tasks."build:ray"]
 description = "Build patched Ray images"
@@ -71,7 +82,7 @@ run = "build/ray/build-wheel.sh"
 
 [tasks.build]
 description = "Build all patched images"
-depends = ["build:kueue", "build:kuberay", "build:ray"]
+depends = ["build:kueue", "build:kuberay", "build:interlink", "build:ray"]
 
 [tasks."publish:kueue"]
 description = "Publish patched Kueue image to GHCR"
@@ -81,13 +92,17 @@ run = "build/kueue/publish.sh"
 description = "Publish patched KubeRay image to GHCR"
 run = "build/kuberay/publish.sh"
 
+[tasks."publish:interlink"]
+description = "Publish patched interLink image to GHCR"
+run = "build/interlink/publish.sh"
+
 [tasks."publish:ray"]
 description = "Publish patched Ray images and wheel to GitHub Release"
 run = "build/ray/publish.sh"
 
 [tasks.publish]
 description = "Publish all patched images"
-depends = ["publish:kueue", "publish:kuberay", "publish:ray"]
+depends = ["publish:kueue", "publish:kuberay", "publish:interlink", "publish:ray"]
 
 [tasks."cluster:up"]
 description = "Spin up Kind cluster, install CRDs, and deploy patched controllers"
@@ -105,6 +120,12 @@ python3 tests/checks/check-kueue-setup-rbac.py
 python3 tests/checks/check-delayed-topology-bounds.py
 bash tests/checks/check-ray-release-order.sh
 """
+
+[tasks."test:interlink"]
+description = "Run patched interLink unit tests"
+dir = "third_party/interlink"
+depends = ["patch:interlink"]
+run = "go test ./pkg/virtualkubelet/..."
 
 [tasks."test:kuberay"]
 description = "Run patched KubeRay unit tests"

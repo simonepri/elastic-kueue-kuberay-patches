@@ -18,6 +18,7 @@ jobs:
       releases_created: ${{ steps.release.outputs.releases_created }}
       kueue_release_created: ${{ steps.release.outputs['patches/kueue--release_created'] }}
       kuberay_release_created: ${{ steps.release.outputs['patches/kuberay--release_created'] }}
+      interlink_release_created: ${{ steps.release.outputs['patches/interlink--release_created'] }}
       ray_release_created: ${{ steps.release.outputs['patches/ray--release_created'] }}
       ray_tag_name: ${{ steps.release.outputs['patches/ray--tag_name'] }}
     steps:
@@ -29,7 +30,7 @@ jobs:
 
   publish-images:
     needs: [release-please]
-    if: ${{ always() && (needs.release-please.outputs.kueue_release_created == 'true' || needs.release-please.outputs.kuberay_release_created == 'true' || github.event_name == 'workflow_dispatch') }}
+    if: ${{ always() && (needs.release-please.outputs.kueue_release_created == 'true' || needs.release-please.outputs.kuberay_release_created == 'true' || needs.release-please.outputs.interlink_release_created == 'true' || github.event_name == 'workflow_dispatch') }}
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -62,6 +63,10 @@ jobs:
       - name: Build and Publish Patched KubeRay Image to GHCR
         if: ${{ needs.release-please.outputs.kuberay_release_created == 'true' || github.event_name == 'workflow_dispatch' }}
         run: "mise run publish:kuberay"
+
+      - name: Build and Publish Patched interLink Image to GHCR
+        if: ${{ needs.release-please.outputs.interlink_release_created == 'true' || github.event_name == 'workflow_dispatch' }}
+        run: "mise run publish:interlink"
 
   ray-wheels-build:
     name: Build Ray Wheel (${{ matrix.arch }})

@@ -8,7 +8,7 @@
 <!-- renovate: datasource=github-releases depName=ray-project/kuberay -->
 [![Tested on KubeRay](https://img.shields.io/badge/tested%20on%20kuberay-v1.8.0-blue)](https://github.com/ray-project/kuberay/releases/tag/v1.8.0)
 <!-- renovate: datasource=github-releases depName=kubernetes-sigs/karpenter -->
-[![Tested on Karpenter](https://img.shields.io/badge/tested%20on%20karpenter-v1.15.1-blue)](https://github.com/kubernetes-sigs/karpenter/releases/tag/v1.15.1)
+[![Tested on Karpenter](https://img.shields.io/badge/tested%20on%20karpenter-v1.15.2-blue)](https://github.com/kubernetes-sigs/karpenter/releases/tag/v1.15.2)
 <!-- renovate: datasource=github-releases depName=ray-project/ray -->
 [![Tested on Ray](https://img.shields.io/badge/tested%20on%20ray-2.61.0-blue)](https://github.com/ray-project/ray/releases/tag/ray-2.61.0)
 

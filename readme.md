@@ -86,6 +86,8 @@ All Ray patches address core cluster stability in high-churn and multi-region en
 | **0004** | Upstreamed | **P2 (Medium)** | Running Deployments could not update queue or priority labels. | Upstream permits [queue changes](https://github.com/kubernetes-sigs/kueue/pull/17575) and [priority changes](https://github.com/kubernetes-sigs/kueue/pull/18287). | Upstream Deployment webhook tests |
 | **0018** | [`0018-fix-allow-unconstrained-and-preferred-topology-requests-to-match-non-tas-flavors.patch`](patches/kueue/0018-fix-allow-unconstrained-and-preferred-topology-requests-to-match-non-tas-flavors.patch) | **P1 (High)** | Workloads requesting unconstrained topology or preferred topology levels are rejected against non-TAS resource flavors, preventing admission onto non-topology capacity. | Permits non-TAS flavors when PodSets lack required topology constraints and spreading rules. | `pkg/scheduler/flavorassigner/flavorassigner_test.go` |
 
+| **0025** | [`0025-fix-guard-reclaimable-pod-counts-after-job-scale-down.patch`](patches/kueue/0025-fix-guard-reclaimable-pod-counts-after-job-scale-down.patch) | **Compatibility (P1)** | A suspended Job scaled to zero could report succeeded Pods as reclaimable above its Workload PodSet size ([upstream issue](https://github.com/kubernetes-sigs/kueue/issues/12670)). | Protects the upstream Job calculation and Workload-size cap with regressions; the runtime fixes already ship in Kueue v0.21.0. | `pkg/controller/jobs/job/reclaim_zero_regression_test.go`, `pkg/webhooks/reclaim_zero_regression_test.go` |
+
 #### Part 2: Features (Ordered by Architectural Layer)
 | # | Patch File | Layer & Priority | Upstream Problem / Feature Role | Solution | Validating Tests |
 | :-: | :--- | :---: | :--- | :--- | :--- |

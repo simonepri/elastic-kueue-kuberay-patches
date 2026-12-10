@@ -1,0 +1,1435 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Simone Primarosa <simone.primarosa@gmail.com>
+Date: Thu, 10 Dec 2026 22:25:00 +0100
+Subject: [PATCH] fix: rescan flavors when resumed flavor scan ends in NoFit
+
+With FlavorFungibilityPreserveScanProgress enabled, a workload whose first
+flavor evaluates to DeferredFit (for example while waiting for evicted
+victims' Pods to leave TAS nodes) or Preempt retains its flavor scan progress
+so the next scheduling cycle can probe remaining flavors. If every remaining
+flavor mismatches node affinity or has zero quota and the resumed scan ends in
+NoFit, that cycle:
+- drops any DeferredFit capacity booking, allowing lower-priority workloads or
+  just-evicted victims to claim the freed capacity and forcing the preemptor
+  to alternate between DeferredFit and NoFit with repeated preemption churn;
+- skips preemption on the first flavor instead of preempting when remaining
+  flavors fail; and
+- triggers upstream kubernetes-sigs/kueue#20868, building the QuotaReserved
+  reason and message exclusively from the remaining flavors and reporting a
+  misleading ExceedsMaxQuota or NoMatchingFlavor instead of the first flavor's
+  actual failure.
+
+Add the Alpha feature gate FlavorFungibilityRescanOnNoFit (default false) and
+rescan all flavors once from scratch within the same scheduling cycle whenever
+a flavor scan resumed from preserved progress ends in NoFit (excluding
+greedy-split refusal proposals). Because the rescan re-evaluates earlier
+flavors in the same cycle, the workload keeps its DeferredFit capacity booking
+continuously, preempts on its first flavor when preemptible, reports accurate
+full-scan QuotaReserved reasons and messages (resolving
+kubernetes-sigs/kueue#20868 and superseding the one-line fix in
+kubernetes-sigs/kueue#20882), and preserves alternate-flavor discovery
+whenever a remaining flavor fits.
+---
+diff --git a/pkg/features/kube_features.go b/pkg/features/kube_features.go
+index 5d40542..b3e7512 100644
+--- a/pkg/features/kube_features.go
++++ b/pkg/features/kube_features.go
+@@ -742,6 +742,12 @@ const (
+ 	// the first flavor indefinitely.
+ 	FlavorFungibilityPreserveScanProgress featuregate.Feature = "FlavorFungibilityPreserveScanProgress"
+ 
++	// Rescans all flavors from scratch within the same scheduling cycle when a flavor scan
++	// resumed from preserved progress ends in NoFit. Prevents a workload that skipped an
++	// earlier flavor from dropping DeferredFit capacity bookings, skipping preemption on
++	// the earlier flavor, or reporting partial-scan NoFit reasons when remaining flavors fail.
++	FlavorFungibilityRescanOnNoFit featuregate.Feature = "FlavorFungibilityRescanOnNoFit"
++
+ 	// owner: @iaalm
+ 	//
+ 	// pr: https://github.com/kubernetes-sigs/kueue/pull/10009
+@@ -1144,6 +1150,7 @@ var defaultFeatureGateDependencies = map[featuregate.Feature][]featuregate.Featu
+ 	KueueDRAIntegrationConsumableCapacity:               {KueueDRAIntegration},
+ 	KueueDRAIntegrationPrioritizedList:                  {KueueDRAIntegration},
+ 	FlavorFungibilityPreserveScanProgress:               {FlavorFungibility},
++	FlavorFungibilityRescanOnNoFit:                      {FlavorFungibility, FlavorFungibilityPreserveScanProgress},
+ 	SchedulingEquivalenceHashingIgnorePodSetName:        {SchedulingEquivalenceHashing},
+ 	MultiKueueReuseClientConnectionConfigForWorkers:     {MultiKueue},
+ 	TASTopologySpreading:                                {TopologyAwareScheduling},
+@@ -1544,6 +1551,10 @@ var defaultVersionedFeatureGates = map[featuregate.Feature]featuregate.Versioned
+ 		{Version: version.MustParse("0.20"), Default: true, PreRelease: featuregate.Beta},
+ 	},
+ 
++	FlavorFungibilityRescanOnNoFit: {
++		{Version: version.MustParse("0.21"), Default: false, PreRelease: featuregate.Alpha},
++	},
++
+ 	SkipAncestorCheckForDeletedWorkloads: {
+ 		{Version: version.MustParse("0.20"), Default: true, PreRelease: featuregate.Beta},
+ 	},
+diff --git a/pkg/scheduler/flavor_scan_rescan.go b/pkg/scheduler/flavor_scan_rescan.go
+new file mode 100644
+index 0000000..643080f
+--- /dev/null
++++ b/pkg/scheduler/flavor_scan_rescan.go
+@@ -0,0 +1,76 @@
++/*
++Copyright The Kubernetes Authors.
++
++Licensed under the Apache License, Version 2.0 (the "License");
++you may not use this file except in compliance with the License.
++You may obtain a copy of the License at
++
++    http://www.apache.org/licenses/LICENSE-2.0
++
++Unless required by applicable law or agreed to in writing, software
++distributed under the License is distributed on an "AS IS" BASIS,
++WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++See the License for the specific language governing permissions and
++limitations under the License.
++*/
++
++package scheduler
++
++import (
++	"context"
++
++	"github.com/go-logr/logr"
++
++	"sigs.k8s.io/kueue/pkg/features"
++	"sigs.k8s.io/kueue/pkg/scheduler/assignment"
++	"sigs.k8s.io/kueue/pkg/scheduler/flavorassigner"
++	"sigs.k8s.io/kueue/pkg/workload"
++)
++
++// planInitialAssignment runs the initial flavor scan and assignment planner,
++// retrying once from scratch in the same cycle when a scan that resumed from
++// preserved progress ends in NoFit.
++//
++// Without this rescan, a workload that skipped an earlier flavor (for example
++// waiting in DeferredFit for residual TAS Pods, or in Preempt mode) probes
++// only the remaining flavors on the next cycle. When those remaining flavors
++// end in NoFit, the cycle drops any DeferredFit capacity booking (letting
++// lower-priority workloads or victims re-admit and churn), skips preemption on
++// the earlier flavor, and reports partial-scan NoFit reasons built only from
++// the remaining flavors.
++//
++// PendingFlavors() can be true when TriedFlavors already covers every current
++// flavor (for example after a flavor was removed), in which case the rescan
++// repeats the same scan; that only costs extra work. Preemptor.retryAt and
++// blockingLimit merge across the two attempts by design.
++func planInitialAssignment(
++	ctx context.Context,
++	log logr.Logger,
++	wl *workload.Info,
++	flvAssigner *flavorassigner.FlavorAssigner,
++	planner assignment.Planner,
++) (flavorassigner.Assignment, assignment.Plan) {
++	resumedScan := wl.FlavorScanState.PendingFlavors()
++	initialAssignment := flvAssigner.AssignFlavors(ctx, log, nil)
++	assignmentPlan := planner.Plan(ctx, &initialAssignment)
++	if !shouldRescanFlavorsOnNoFit(resumedScan, assignmentPlan) {
++		return initialAssignment, assignmentPlan
++	}
++	log.V(5).Info("Resumed flavor scan ended in NoFit; rescanning flavors from scratch")
++	wl.FlavorScanState = nil
++	rescanned := flvAssigner.AssignFlavors(ctx, log, nil)
++	rescannedPlan := planner.Plan(ctx, &rescanned)
++	return rescanned, rescannedPlan
++}
++
++func shouldRescanFlavorsOnNoFit(resumedScan bool, plan assignment.Plan) bool {
++	if !features.Enabled(features.FlavorFungibilityRescanOnNoFit) || !resumedScan {
++		return false
++	}
++	if plan.Error != nil || plan.Assignment == nil ||
++		plan.Assignment.RepresentativeMode() != flavorassigner.NoFit {
++		return false
++	}
++	_, isGreedySplit := flavorassigner.ParseGreedySplit(plan.Assignment.Message())
++	return !isGreedySplit
++}
+diff --git a/pkg/scheduler/scheduler.go b/pkg/scheduler/scheduler.go
+index 1d34f39..e1be568 100644
+--- a/pkg/scheduler/scheduler.go
++++ b/pkg/scheduler/scheduler.go
+@@ -1854,8 +1854,7 @@ func (s *Scheduler) computeAssignmentPlan(ctx context.Context, log logr.Logger,
+ 		return assignment.Plan{}, fmt.Errorf("failed to resolve assignment planner for workload %s: %w", client.ObjectKeyFromObject(wl.Obj), err)
+ 	}
+ 
+-	initialAssignment := flvAssigner.AssignFlavors(ctx, log, nil)
+-	assignmentPlan := planner.Plan(ctx, &initialAssignment)
++	initialAssignment, assignmentPlan := planInitialAssignment(ctx, log, wl, flvAssigner, planner)
+ 	topologyRetry := assignmentPlan.TopologyRetry
+ 
+ 	_, needsGreedySplit := flavorassigner.ParseGreedySplit(initialAssignment.Message())
+diff --git a/pkg/scheduler/scheduler_flavor_scan_rescan_test.go b/pkg/scheduler/scheduler_flavor_scan_rescan_test.go
+new file mode 100644
+index 0000000..2a42628
+--- /dev/null
++++ b/pkg/scheduler/scheduler_flavor_scan_rescan_test.go
+@@ -0,0 +1,950 @@
++/*
++Copyright The Kubernetes Authors.
++
++Licensed under the Apache License, Version 2.0 (the "License");
++you may not use this file except in compliance with the License.
++You may obtain a copy of the License at
++
++    http://www.apache.org/licenses/LICENSE-2.0
++
++Unless required by applicable law or agreed to in writing, software
++distributed under the License is distributed on an "AS IS" BASIS,
++WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++See the License for the specific language governing permissions and
++limitations under the License.
++*/
++
++package scheduler
++
++import (
++	"context"
++	"errors"
++	"strings"
++	"sync"
++	"testing"
++	"time"
++
++	"github.com/google/go-cmp/cmp"
++	corev1 "k8s.io/api/core/v1"
++	apimeta "k8s.io/apimachinery/pkg/api/meta"
++	"k8s.io/apimachinery/pkg/api/resource"
++	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
++	"k8s.io/apimachinery/pkg/types"
++	"k8s.io/apimachinery/pkg/util/sets"
++	"k8s.io/component-base/featuregate"
++	testingclock "k8s.io/utils/clock/testing"
++	"sigs.k8s.io/controller-runtime/pkg/client"
++	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
++
++	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
++	qcache "sigs.k8s.io/kueue/pkg/cache/queue"
++	schdcache "sigs.k8s.io/kueue/pkg/cache/scheduler"
++	tasindexer "sigs.k8s.io/kueue/pkg/controller/tas/indexer"
++	"sigs.k8s.io/kueue/pkg/features"
++	"sigs.k8s.io/kueue/pkg/scheduler/assignment"
++	"sigs.k8s.io/kueue/pkg/scheduler/assignment/plannerfactory"
++	"sigs.k8s.io/kueue/pkg/scheduler/flavorassigner"
++	"sigs.k8s.io/kueue/pkg/scheduler/preemption"
++	preemptexpectations "sigs.k8s.io/kueue/pkg/scheduler/preemption/expectations"
++	"sigs.k8s.io/kueue/pkg/util/routine"
++	utiltesting "sigs.k8s.io/kueue/pkg/util/testing"
++	utiltestingapi "sigs.k8s.io/kueue/pkg/util/testing/v1beta2"
++	testingnode "sigs.k8s.io/kueue/pkg/util/testingjobs/node"
++	testingpod "sigs.k8s.io/kueue/pkg/util/testingjobs/pod"
++	"sigs.k8s.io/kueue/pkg/workload"
++)
++
++const residualTASWaitMessage = "Workload will fit after bound Pods from released TAS reservations terminate or are deleted"
++
++// TestScheduleFlavorScanRescanWithResidualTASPods drives real scheduling cycles
++// across a cohort with a TAS node holding a terminating residual Pod, a
++// high-priority workload whose first flavor fits (waiting for the residual Pod)
++// and whose second flavor mismatches node affinity, and a lower-priority pending
++// workload in another ClusterQueue of the cohort.
++//
++// With FlavorFungibilityRescanOnNoFit enabled, the preemptor stays in
++// DeferredFit on every cycle and keeps the cohort capacity booked, so the
++// lower-priority workload is never admitted while the residual Pod lingers, and
++// the preemptor is admitted as soon as the residual Pod leaves. With the gate
++// disabled, the second cycle resumes the scan past the first flavor, ends in
++// NoFit without booking capacity, and admits the lower-priority workload.
++func TestScheduleFlavorScanRescanWithResidualTASPods(t *testing.T) {
++	cases := map[string]struct {
++		rescanGate bool
++	}{
++		"gate enabled keeps preemptor deferred and blocks lower-priority admission": {
++			rescanGate: true,
++		},
++		"gate disabled flips preemptor to NoFit and admits lower-priority workload": {
++			rescanGate: false,
++		},
++	}
++
++	for name, tc := range cases {
++		t.Run(name, func(t *testing.T) {
++			features.SetFeatureGatesDuringTest(t, map[featuregate.Feature]bool{
++				features.FlavorFungibility:                     true,
++				features.FlavorFungibilityPreserveScanProgress: true,
++				features.FlavorFungibilityRescanOnNoFit:        tc.rescanGate,
++				features.TASResidualPodAccounting:              true,
++				features.UnadmittedWorkloadsObservability:      true,
++			})
++
++			now := time.Now().Truncate(time.Second)
++			ctx, log := utiltesting.ContextWithLog(t)
++
++			topology := *utiltestingapi.MakeDefaultOneLevelTopology("topology")
++			nodes := []corev1.Node{
++				*testingnode.MakeNode("node-a").
++					Label("group", "a").
++					Label(corev1.LabelHostname, "node-a").
++					StatusAllocatable(corev1.ResourceList{
++						corev1.ResourceCPU:  resource.MustParse("2"),
++						corev1.ResourcePods: resource.MustParse("10"),
++					}).
++					Ready().
++					Obj(),
++				*testingnode.MakeNode("node-b").
++					Label("group", "b").
++					Label(corev1.LabelHostname, "node-b").
++					StatusAllocatable(corev1.ResourceList{
++						corev1.ResourceCPU:  resource.MustParse("2"),
++						corev1.ResourcePods: resource.MustParse("10"),
++					}).
++					Ready().
++					Obj(),
++			}
++			flavors := []kueue.ResourceFlavor{
++				*utiltestingapi.MakeResourceFlavor("a").NodeLabel("group", "a").TopologyName("topology").Obj(),
++				*utiltestingapi.MakeResourceFlavor("b").NodeLabel("group", "b").TopologyName("topology").Obj(),
++			}
++
++			preemptorCQ := utiltestingapi.MakeClusterQueue("preemptor-cq").
++				Cohort("cohort").
++				FlavorFungibility(kueue.FlavorFungibility{
++					WhenCanBorrow:  kueue.MayStopSearch,
++					WhenCanPreempt: kueue.TryNextFlavor,
++				}).
++				Preemption(kueue.ClusterQueuePreemption{
++					ReclaimWithinCohort: kueue.PreemptionPolicyAny,
++					WithinClusterQueue:  kueue.PreemptionPolicyLowerPriority,
++				}).
++				ResourceGroup(
++					*utiltestingapi.MakeFlavorQuotas("a").Resource(corev1.ResourceCPU, "2").Obj(),
++					*utiltestingapi.MakeFlavorQuotas("b").Resource(corev1.ResourceCPU, "2").Obj(),
++				).
++				Obj()
++			borrowerCQ := utiltestingapi.MakeClusterQueue("borrower-cq").
++				Cohort("cohort").
++				ResourceGroup(
++					*utiltestingapi.MakeFlavorQuotas("a").Resource(corev1.ResourceCPU, "0").Obj(),
++				).
++				Obj()
++
++			queues := []kueue.LocalQueue{
++				*utiltestingapi.MakeLocalQueue("preemptor-lq", "default").ClusterQueue("preemptor-cq").Obj(),
++				*utiltestingapi.MakeLocalQueue("borrower-lq", "default").ClusterQueue("borrower-cq").Obj(),
++			}
++
++			preemptor := utiltestingapi.MakeWorkload("preemptor", "default").
++				Queue("preemptor-lq").
++				Creation(now).
++				Priority(100).
++				PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 1).
++					NodeSelector(map[string]string{"group": "a"}).
++					RequiredTopologyRequest(corev1.LabelHostname).
++					Request(corev1.ResourceCPU, "2").
++					Obj()).
++				Obj()
++			low := utiltestingapi.MakeWorkload("low", "default").
++				Queue("borrower-lq").
++				Creation(now).
++				Priority(1).
++				PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 1).
++					NodeSelector(map[string]string{"group": "a"}).
++					RequiredTopologyRequest(corev1.LabelHostname).
++					Request(corev1.ResourceCPU, "1").
++					Obj()).
++				Obj()
++
++			clientBuilder := utiltesting.NewClientBuilder().
++				WithLists(
++					&kueue.WorkloadList{Items: []kueue.Workload{*preemptor, *low}},
++					&kueue.TopologyList{Items: []kueue.Topology{topology}},
++					&corev1.NodeList{Items: nodes},
++					&kueue.LocalQueueList{Items: queues},
++				).
++				WithObjects(utiltesting.MakeNamespace("default")).
++				WithInterceptorFuncs(interceptor.Funcs{
++					SubResourceApply: utiltesting.TreatSSAAsStrategicMergeForApplyConfiguration,
++				}).
++				WithStatusSubresource(&kueue.Workload{})
++			_ = tasindexer.SetupIndexes(ctx, utiltesting.AsIndexer(clientBuilder))
++			cl := clientBuilder.Build()
++
++			cqCache := schdcache.New(cl)
++			qManager, requeuer := qcache.NewManagerForUnitTestsWithRequeuer(cl, cqCache)
++			for i := range nodes {
++				cqCache.TASCache().SyncNode(&nodes[i])
++			}
++			cqCache.AddOrUpdateTopology(log, &topology)
++			for i := range flavors {
++				cqCache.AddOrUpdateResourceFlavor(log, &flavors[i])
++			}
++			for _, cq := range []*kueue.ClusterQueue{preemptorCQ, borrowerCQ} {
++				if err := cqCache.AddClusterQueue(ctx, cq); err != nil {
++					t.Fatalf("adding ClusterQueue %s to cache: %v", cq.Name, err)
++				}
++				if err := qManager.AddClusterQueue(ctx, cq); err != nil {
++					t.Fatalf("adding ClusterQueue %s to queue manager: %v", cq.Name, err)
++				}
++				cqCopy := cq.DeepCopy()
++				cqCopy.ResourceVersion = ""
++				if err := cl.Create(ctx, cqCopy); err != nil {
++					t.Fatalf("creating ClusterQueue %s: %v", cq.Name, err)
++				}
++			}
++			for i := range queues {
++				if err := qManager.AddLocalQueue(ctx, &queues[i]); err != nil {
++					t.Fatalf("adding LocalQueue %s: %v", queues[i].Name, err)
++				}
++			}
++
++			deletingAt := metav1.NewTime(now)
++			residualPod := testingpod.MakePod("old", "default").
++				NodeName("node-a").
++				Request(corev1.ResourceCPU, "1").
++				Annotation(kueue.WorkloadAnnotation, "released").
++				Obj()
++			residualPod.DeletionTimestamp = &deletingAt
++			cqCache.TASCache().UpdateTASPodUsage(residualPod, log)
++
++			scheduler := New(qManager, cqCache, cl, &utiltesting.EventRecorder{},
++				WithClock(t, testingclock.NewFakeClock(now)),
++				WithPreemptionExpectations(preemptexpectations.New()))
++			wg := sync.WaitGroup{}
++			scheduler.setAdmissionRoutineWrapper(routine.NewWrapper(
++				func() { wg.Add(1) },
++				func() { wg.Done() },
++			))
++
++			ctx, cancel := context.WithTimeout(ctx, queueingTimeout)
++			go qManager.CleanUpOnContext(ctx)
++			defer cancel()
++
++			getWorkload := func(name string) *kueue.Workload {
++				t.Helper()
++				var wl kueue.Workload
++				if err := cl.Get(ctx, client.ObjectKey{Namespace: "default", Name: name}, &wl); err != nil {
++					t.Fatalf("getting workload %q: %v", name, err)
++				}
++				return &wl
++			}
++
++			var observedReasons []string
++			var lowAdmittedCycle int
++			const holdCycles = 4
++			for cycle := 1; cycle <= holdCycles; cycle++ {
++				scheduler.schedule(ctx)
++				wg.Wait()
++
++				gotPreemptor := getWorkload("preemptor")
++				gotLow := getWorkload("low")
++				qrCond := apimeta.FindStatusCondition(gotPreemptor.Status.Conditions, kueue.WorkloadQuotaReserved)
++				if qrCond == nil {
++					t.Fatalf("cycle %d: preemptor missing QuotaReserved condition", cycle)
++				}
++				observedReasons = append(observedReasons, qrCond.Reason)
++
++				if workload.HasQuotaReservation(gotPreemptor) {
++					t.Fatalf("cycle %d: preemptor unexpectedly admitted while residual Pod still exists", cycle)
++				}
++				if tc.rescanGate {
++					if qrCond.Reason != kueue.WorkloadQuotaReservedReasonWaitingForPreemptedWorkloads || qrCond.Message != residualTASWaitMessage {
++						t.Errorf("cycle %d: preemptor QuotaReserved=(%q, %q), want (%q, %q)",
++							cycle, qrCond.Reason, qrCond.Message, kueue.WorkloadQuotaReservedReasonWaitingForPreemptedWorkloads, residualTASWaitMessage)
++					}
++					if workload.HasQuotaReservation(gotLow) {
++						t.Errorf("cycle %d: lower-priority workload unexpectedly admitted while preemptor holds capacity", cycle)
++					}
++				} else if lowAdmittedCycle == 0 && workload.HasQuotaReservation(gotLow) {
++					lowAdmittedCycle = cycle
++				}
++
++				requeuer.ProcessRequeues(ctx)
++				for _, cq := range []*kueue.ClusterQueue{preemptorCQ, borrowerCQ} {
++					if err := qManager.UpdateClusterQueue(cq, true); err != nil {
++						t.Fatalf("requeuing inadmissible workloads for %s: %v", cq.Name, err)
++					}
++				}
++			}
++
++			if tc.rescanGate {
++				cqCache.TASCache().DeleteTASPodUsageByKey(client.ObjectKeyFromObject(residualPod), log)
++				scheduler.schedule(ctx)
++				wg.Wait()
++
++				if got := admittedFlavorForPodSet(ctx, t, cl, "preemptor"); got != "a" {
++					t.Errorf("after residual Pod removal: preemptor admitted flavor = %q, want %q", got, "a")
++				}
++				if got := admittedFlavorForPodSet(ctx, t, cl, "low"); got != "" {
++					t.Errorf("after residual Pod removal: low admitted flavor = %q, want unadmitted", got)
++				}
++			} else {
++				if lowAdmittedCycle != 2 {
++					t.Errorf("gate disabled: low admitted on cycle %d, want cycle 2 (reasons=%v)", lowAdmittedCycle, observedReasons)
++				}
++				if len(observedReasons) < 2 ||
++					observedReasons[0] != kueue.WorkloadQuotaReservedReasonWaitingForPreemptedWorkloads ||
++					observedReasons[1] != kueue.WorkloadQuotaReservedReasonNoMatchingFlavor {
++					t.Errorf("gate disabled: cycle 1-2 reasons = %v, want [%s %s]",
++						observedReasons[:min(2, len(observedReasons))],
++						kueue.WorkloadQuotaReservedReasonWaitingForPreemptedWorkloads,
++						kueue.WorkloadQuotaReservedReasonNoMatchingFlavor)
++				}
++			}
++		})
++	}
++}
++
++// TestFlavorScanRescanAlternation verifies the cycle-to-cycle assignment mode
++// sequence directly: with the gate disabled, a workload waiting for a residual
++// TAS Pod alternates between DeferredFit and NoFit across cycles; with the gate
++// enabled, it stays DeferredFit on every cycle.
++func TestFlavorScanRescanAlternation(t *testing.T) {
++	cases := map[string]struct {
++		rescanGate bool
++		wantModes  []flavorassigner.FlavorAssignmentMode
++	}{
++		"gate enabled stays DeferredFit every cycle": {
++			rescanGate: true,
++			wantModes: []flavorassigner.FlavorAssignmentMode{
++				flavorassigner.DeferredFit,
++				flavorassigner.DeferredFit,
++				flavorassigner.DeferredFit,
++				flavorassigner.DeferredFit,
++			},
++		},
++		"gate disabled alternates DeferredFit and NoFit": {
++			rescanGate: false,
++			wantModes: []flavorassigner.FlavorAssignmentMode{
++				flavorassigner.DeferredFit,
++				flavorassigner.NoFit,
++				flavorassigner.DeferredFit,
++				flavorassigner.NoFit,
++			},
++		},
++	}
++
++	for name, tc := range cases {
++		t.Run(name, func(t *testing.T) {
++			features.SetFeatureGatesDuringTest(t, map[featuregate.Feature]bool{
++				features.FlavorFungibility:                     true,
++				features.FlavorFungibilityPreserveScanProgress: true,
++				features.FlavorFungibilityRescanOnNoFit:        tc.rescanGate,
++				features.TASResidualPodAccounting:              true,
++			})
++
++			ctx, log := utiltesting.ContextWithLog(t)
++			cl := utiltesting.NewFakeClient()
++			cache := schdcache.New(cl)
++			cache.AddOrUpdateTopology(log, utiltestingapi.MakeDefaultOneLevelTopology("topology"))
++			for _, flv := range []string{"a", "b"} {
++				cache.AddOrUpdateResourceFlavor(log, utiltestingapi.MakeResourceFlavor(flv).
++					NodeLabel("group", flv).TopologyName("topology").Obj())
++				cache.TASCache().SyncNode(testingnode.MakeNode(flv).
++					Label("group", flv).Label(corev1.LabelHostname, flv).
++					StatusAllocatable(corev1.ResourceList{
++						corev1.ResourceCPU:  resource.MustParse("2"),
++						corev1.ResourcePods: resource.MustParse("10"),
++					}).Ready().Obj())
++			}
++			cq := utiltestingapi.MakeClusterQueue("cq").
++				FlavorFungibility(kueue.FlavorFungibility{
++					WhenCanBorrow:  kueue.MayStopSearch,
++					WhenCanPreempt: kueue.TryNextFlavor,
++				}).
++				ResourceGroup(
++					*utiltestingapi.MakeFlavorQuotas("a").Resource(corev1.ResourceCPU, "2").Obj(),
++					*utiltestingapi.MakeFlavorQuotas("b").Resource(corev1.ResourceCPU, "2").Obj(),
++				).Obj()
++			if err := cache.AddClusterQueue(ctx, cq); err != nil {
++				t.Fatalf("adding ClusterQueue: %v", err)
++			}
++
++			now := metav1.Now()
++			pod := testingpod.MakePod("old", "ns").NodeName("a").Request(corev1.ResourceCPU, "1").
++				Annotation(kueue.WorkloadAnnotation, "released").Obj()
++			pod.DeletionTimestamp = &now
++			cache.TASCache().UpdateTASPodUsage(pod, log)
++
++			wl := utiltestingapi.MakeWorkload("incoming", "ns").
++				PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 1).
++					Request(corev1.ResourceCPU, "2").
++					NodeSelector(map[string]string{"group": "a"}).
++					RequiredTopologyRequest(corev1.LabelHostname).Obj()).Obj()
++			incoming := workload.NewInfo(log, wl)
++			incoming.ClusterQueue = "cq"
++
++			s := New(nil, cache, cl, &utiltesting.EventRecorder{})
++			gotModes := make([]flavorassigner.FlavorAssignmentMode, 0, len(tc.wantModes))
++			for range len(tc.wantModes) {
++				s.schedulingCycle++
++				snap, err := cache.Snapshot(ctx)
++				if err != nil {
++					t.Fatalf("snapshot: %v", err)
++				}
++				result, err := s.getAssignments(ctx, log, incoming, snap)
++				if err != nil {
++					t.Fatalf("getAssignments: %v", err)
++				}
++				e := entry{Info: *incoming, clusterQueueSnapshot: snap.ClusterQueue("cq")}
++				e.recordAssignment(result)
++				s.processEntry(ctx, &e, snap, preemption.PreemptedWorkloads{}, nil)
++				gotModes = append(gotModes, e.assignment.RepresentativeMode())
++				incoming.FlavorScanState = e.FlavorScanState
++			}
++
++			if diff := cmp.Diff(tc.wantModes, gotModes); diff != "" {
++				t.Errorf("modes across cycles (-want,+got):\n%s", diff)
++			}
++		})
++	}
++}
++
++type countingPlanner struct {
++	inner          assignment.Planner
++	calls          int
++	injectErr      error
++	injectNoFitMsg string
++	onCall         func(call int)
++}
++
++func (p *countingPlanner) Plan(ctx context.Context, asgn *flavorassigner.Assignment, opts ...assignment.PlannerOption) assignment.Plan {
++	p.calls++
++	if p.onCall != nil {
++		p.onCall(p.calls)
++	}
++	if p.injectErr != nil {
++		asgn.SetRepresentativeMode(flavorassigner.NoFit)
++		return assignment.Plan{Assignment: asgn, Error: p.injectErr}
++	}
++	if p.injectNoFitMsg != "" && p.calls == 1 {
++		asgn.PodSets[0].Status = *flavorassigner.NewStatus(p.injectNoFitMsg)
++		asgn.SetRepresentativeMode(flavorassigner.NoFit)
++		return assignment.Plan{Assignment: asgn}
++	}
++	return p.inner.Plan(ctx, asgn, opts...)
++}
++
++func TestPlanInitialAssignmentRescanOnNoFit(t *testing.T) {
++	errInjected := errors.New("planner failure")
++
++	cases := map[string]struct {
++		rescanGate      bool
++		scanState       *workload.FlavorScanState
++		nodeSelector    map[string]string
++		residualFlavors []string
++		admittedOnB     bool
++		injectErr       error
++		injectNoFitMsg  string
++		clearInFirst    bool
++		wantPlanCalls   int
++		wantMode        flavorassigner.FlavorAssignmentMode
++		wantFlavor      kueue.ResourceFlavorReference
++		wantErr         error
++		wantGreedySplit bool
++	}{
++		"resumed scan ending NoFit rescans once and recovers DeferredFit": {
++			rescanGate: true,
++			scanState: &workload.FlavorScanState{
++				TriedFlavors: []map[corev1.ResourceName]sets.Set[kueue.ResourceFlavorReference]{
++					{corev1.ResourceCPU: sets.New[kueue.ResourceFlavorReference]("a")},
++				},
++			},
++			nodeSelector:    map[string]string{"group": "a"},
++			residualFlavors: []string{"a"},
++			wantPlanCalls:   2,
++			wantMode:        flavorassigner.DeferredFit,
++			wantFlavor:      "a",
++		},
++		"resumed scan ending NoFit rescans once and recovers Fit": {
++			rescanGate: true,
++			scanState: &workload.FlavorScanState{
++				TriedFlavors: []map[corev1.ResourceName]sets.Set[kueue.ResourceFlavorReference]{
++					{corev1.ResourceCPU: sets.New[kueue.ResourceFlavorReference]("a")},
++				},
++			},
++			nodeSelector:  map[string]string{"group": "a"},
++			wantPlanCalls: 2,
++			wantMode:      flavorassigner.Fit,
++			wantFlavor:    "a",
++		},
++		"resumed scan ending NoFit rescans at most once when all flavors fail": {
++			rescanGate: true,
++			scanState: &workload.FlavorScanState{
++				TriedFlavors: []map[corev1.ResourceName]sets.Set[kueue.ResourceFlavorReference]{
++					{corev1.ResourceCPU: sets.New[kueue.ResourceFlavorReference]("a")},
++				},
++			},
++			nodeSelector:  map[string]string{"group": "missing"},
++			wantPlanCalls: 2,
++			wantMode:      flavorassigner.NoFit,
++		},
++		"resumed scan decision uses state before first attempt": {
++			rescanGate: true,
++			scanState: &workload.FlavorScanState{
++				TriedFlavors: []map[corev1.ResourceName]sets.Set[kueue.ResourceFlavorReference]{
++					{corev1.ResourceCPU: sets.New[kueue.ResourceFlavorReference]("a")},
++				},
++			},
++			nodeSelector:    map[string]string{"group": "a"},
++			residualFlavors: []string{"a"},
++			clearInFirst:    true,
++			wantPlanCalls:   2,
++			wantMode:        flavorassigner.DeferredFit,
++			wantFlavor:      "a",
++		},
++		"resumed scan ending Fit on alternate flavor is unchanged": {
++			rescanGate: true,
++			scanState: &workload.FlavorScanState{
++				TriedFlavors: []map[corev1.ResourceName]sets.Set[kueue.ResourceFlavorReference]{
++					{corev1.ResourceCPU: sets.New[kueue.ResourceFlavorReference]("a")},
++				},
++			},
++			residualFlavors: []string{"a"},
++			wantPlanCalls:   1,
++			wantMode:        flavorassigner.Fit,
++			wantFlavor:      "b",
++		},
++		"resumed scan ending DeferredFit on alternate flavor is unchanged": {
++			rescanGate: true,
++			scanState: &workload.FlavorScanState{
++				TriedFlavors: []map[corev1.ResourceName]sets.Set[kueue.ResourceFlavorReference]{
++					{corev1.ResourceCPU: sets.New[kueue.ResourceFlavorReference]("a")},
++				},
++			},
++			residualFlavors: []string{"a", "b"},
++			wantPlanCalls:   1,
++			wantMode:        flavorassigner.DeferredFit,
++			wantFlavor:      "b",
++		},
++		"resumed scan ending Preempt on alternate flavor is unchanged": {
++			rescanGate: true,
++			scanState: &workload.FlavorScanState{
++				TriedFlavors: []map[corev1.ResourceName]sets.Set[kueue.ResourceFlavorReference]{
++					{corev1.ResourceCPU: sets.New[kueue.ResourceFlavorReference]("a")},
++				},
++			},
++			admittedOnB:   true,
++			wantPlanCalls: 1,
++			wantMode:      flavorassigner.Preempt,
++			wantFlavor:    "b",
++		},
++		"nil scan state ending NoFit does not rescan": {
++			rescanGate:    true,
++			scanState:     nil,
++			nodeSelector:  map[string]string{"group": "missing"},
++			wantPlanCalls: 1,
++			wantMode:      flavorassigner.NoFit,
++		},
++		"empty scan state ending NoFit does not rescan": {
++			rescanGate: true,
++			scanState: &workload.FlavorScanState{
++				TriedFlavors: []map[corev1.ResourceName]sets.Set[kueue.ResourceFlavorReference]{
++					{corev1.ResourceCPU: nil},
++				},
++			},
++			nodeSelector:  map[string]string{"group": "missing"},
++			wantPlanCalls: 1,
++			wantMode:      flavorassigner.NoFit,
++		},
++		"gate disabled keeps resumed scan NoFit unchanged": {
++			rescanGate: false,
++			scanState: &workload.FlavorScanState{
++				TriedFlavors: []map[corev1.ResourceName]sets.Set[kueue.ResourceFlavorReference]{
++					{corev1.ResourceCPU: sets.New[kueue.ResourceFlavorReference]("a")},
++				},
++			},
++			nodeSelector:    map[string]string{"group": "a"},
++			residualFlavors: []string{"a"},
++			wantPlanCalls:   1,
++			wantMode:        flavorassigner.NoFit,
++		},
++		"planner error on resumed scan does not rescan": {
++			rescanGate: true,
++			scanState: &workload.FlavorScanState{
++				TriedFlavors: []map[corev1.ResourceName]sets.Set[kueue.ResourceFlavorReference]{
++					{corev1.ResourceCPU: sets.New[kueue.ResourceFlavorReference]("a")},
++				},
++			},
++			nodeSelector:  map[string]string{"group": "a"},
++			injectErr:     errInjected,
++			wantPlanCalls: 1,
++			wantMode:      flavorassigner.NoFit,
++			wantErr:       errInjected,
++		},
++		"greedy-split refusal proposal on resumed scan does not rescan": {
++			rescanGate: true,
++			scanState: &workload.FlavorScanState{
++				TriedFlavors: []map[corev1.ResourceName]sets.Set[kueue.ResourceFlavorReference]{
++					{corev1.ResourceCPU: sets.New[kueue.ResourceFlavorReference]("a")},
++				},
++			},
++			nodeSelector:    map[string]string{"group": "a"},
++			residualFlavors: []string{"a"},
++			injectNoFitMsg:  flavorassigner.GrowthFitsOtherFlavorReason + `; greedy fill: {"podSet":"main","fills":[{"flavor":"a","count":1},{"flavor":"b","count":1}]}`,
++			wantPlanCalls:   1,
++			wantMode:        flavorassigner.NoFit,
++			wantGreedySplit: true,
++		},
++	}
++
++	for name, tc := range cases {
++		t.Run(name, func(t *testing.T) {
++			features.SetFeatureGatesDuringTest(t, map[featuregate.Feature]bool{
++				features.FlavorFungibility:                     true,
++				features.FlavorFungibilityPreserveScanProgress: true,
++				features.FlavorFungibilityRescanOnNoFit:        tc.rescanGate,
++				features.TASResidualPodAccounting:              true,
++			})
++
++			ctx, log := utiltesting.ContextWithLog(t)
++			cl := utiltesting.NewFakeClient()
++			cache := schdcache.New(cl)
++			cache.AddOrUpdateTopology(log, utiltestingapi.MakeDefaultOneLevelTopology("topology"))
++			for _, flv := range []string{"a", "b"} {
++				cache.AddOrUpdateResourceFlavor(log, utiltestingapi.MakeResourceFlavor(flv).
++					NodeLabel("group", flv).TopologyName("topology").Obj())
++				cache.TASCache().SyncNode(testingnode.MakeNode(flv).
++					Label("group", flv).Label(corev1.LabelHostname, flv).
++					StatusAllocatable(corev1.ResourceList{
++						corev1.ResourceCPU:  resource.MustParse("2"),
++						corev1.ResourcePods: resource.MustParse("10"),
++					}).Ready().Obj())
++			}
++			cq := utiltestingapi.MakeClusterQueue("cq").
++				Preemption(kueue.ClusterQueuePreemption{
++					WithinClusterQueue: kueue.PreemptionPolicyLowerPriority,
++				}).
++				FlavorFungibility(kueue.FlavorFungibility{
++					WhenCanBorrow:  kueue.MayStopSearch,
++					WhenCanPreempt: kueue.TryNextFlavor,
++				}).
++				ResourceGroup(
++					*utiltestingapi.MakeFlavorQuotas("a").Resource(corev1.ResourceCPU, "2").Obj(),
++					*utiltestingapi.MakeFlavorQuotas("b").Resource(corev1.ResourceCPU, "2").Obj(),
++				).Obj()
++			if err := cache.AddClusterQueue(ctx, cq); err != nil {
++				t.Fatalf("adding ClusterQueue: %v", err)
++			}
++
++			now := metav1.Now()
++			for _, flv := range tc.residualFlavors {
++				pod := testingpod.MakePod("old-"+flv, "ns").NodeName(flv).Request(corev1.ResourceCPU, "1").
++					Annotation(kueue.WorkloadAnnotation, "released-"+flv).Obj()
++				pod.DeletionTimestamp = &now
++				cache.TASCache().UpdateTASPodUsage(pod, log)
++			}
++			if tc.admittedOnB {
++				victim := utiltestingapi.MakeWorkload("victim", "ns").UID(types.UID("victim-uid")).Priority(1).
++					PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 1).
++						Request(corev1.ResourceCPU, "2").
++						NodeSelector(map[string]string{"group": "b"}).
++						RequiredTopologyRequest(corev1.LabelHostname).Obj()).
++					ReserveQuotaAt(utiltestingapi.MakeAdmission("cq").PodSets(
++						utiltestingapi.MakePodSetAssignment(kueue.DefaultPodSetName).
++							Assignment(corev1.ResourceCPU, "b", "2").
++							TopologyAssignment(utiltestingapi.MakeTopologyAssignment([]string{corev1.LabelHostname}).
++								Domain(utiltestingapi.MakeTopologyDomainAssignment([]string{"b"}, 1).Obj()).Obj()).Obj()).Obj(), time.Now()).
++					AdmittedAt(true, time.Now()).Obj()
++				if !cache.AddOrUpdateWorkload(ctx, log, victim) {
++					t.Fatal("adding admitted victim workload")
++				}
++			}
++
++			snap, err := cache.Snapshot(ctx)
++			if err != nil {
++				t.Fatalf("snapshot: %v", err)
++			}
++
++			ps := utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 1).
++				Request(corev1.ResourceCPU, "2").
++				RequiredTopologyRequest(corev1.LabelHostname)
++			if tc.nodeSelector != nil {
++				ps = ps.NodeSelector(tc.nodeSelector)
++			}
++			wl := workload.NewInfo(log, utiltestingapi.MakeWorkload("incoming", "ns").Priority(100).PodSets(*ps.Obj()).Obj())
++			wl.ClusterQueue = "cq"
++			if tc.scanState != nil {
++				wl.FlavorScanState = tc.scanState.Clone()
++			}
++
++			s := New(nil, cache, cl, &utiltesting.EventRecorder{})
++			cqSnap := snap.ClusterQueue(wl.ClusterQueue)
++			flvAssigner := flavorassigner.New(
++				wl, cqSnap, snap.ResourceFlavors, false, preemption.NewOracle(s.preemptor, snap),
++				nil, s.quotaCheckStrategy, s.resourceFormatter, 1,
++			)
++			innerPlanner, err := plannerfactory.NewPlanner(log, wl, cqSnap, snap, s.preemptor, flvAssigner)
++			if err != nil {
++				t.Fatalf("NewPlanner: %v", err)
++			}
++			planner := &countingPlanner{
++				inner:          innerPlanner,
++				injectErr:      tc.injectErr,
++				injectNoFitMsg: tc.injectNoFitMsg,
++			}
++			if tc.clearInFirst {
++				planner.onCall = func(call int) {
++					if call == 1 {
++						wl.FlavorScanState = nil
++					}
++				}
++			}
++
++			_, plan := planInitialAssignment(ctx, log, wl, flvAssigner, planner)
++			if planner.calls != tc.wantPlanCalls {
++				t.Errorf("planner calls = %d, want %d", planner.calls, tc.wantPlanCalls)
++			}
++			if !errors.Is(plan.Error, tc.wantErr) {
++				t.Errorf("plan error = %v, want %v", plan.Error, tc.wantErr)
++			}
++			if got := plan.Assignment.RepresentativeMode(); got != tc.wantMode {
++				t.Errorf("plan mode = %v, want %v", got, tc.wantMode)
++			}
++			if tc.wantFlavor != "" {
++				gotFlavor := plan.Assignment.PodSets[0].Flavors[corev1.ResourceCPU]
++				if gotFlavor == nil || gotFlavor.Name != tc.wantFlavor {
++					t.Errorf("assigned flavor = %v, want %q", gotFlavor, tc.wantFlavor)
++				}
++			}
++			if tc.wantGreedySplit {
++				if _, ok := flavorassigner.ParseGreedySplit(plan.Assignment.Message()); !ok {
++					t.Errorf("plan message = %q, want parseable greedy-split refusal", plan.Assignment.Message())
++				}
++			}
++		})
++	}
++}
++
++// TestFlavorScanRescanNoFitReasonAndMessage verifies that rescanning on NoFit
++// also resolves kubernetes-sigs/kueue#20868: when a resumed flavor scan skips
++// the viable first flavor and the remaining flavors fail (reporting a
++// misleading ExceedsMaxQuota on a zero-quota fallback or NoMatchingFlavor on
++// an affinity-mismatched fallback), the gate-on rescan evaluates from scratch
++// and either reports WaitingForQuota naming the first flavor's actual failure
++// or, when preemption is allowed and a lower-priority holder exists, preempts
++// on the first flavor (WaitingForPreemptedWorkloads).
++func TestFlavorScanRescanNoFitReasonAndMessage(t *testing.T) {
++	cases := map[string]struct {
++		rescanGate         bool
++		includeZeroQuotaRF bool
++		withinCQPreemption kueue.PreemptionPolicy
++		holderPriority     int32
++		wantCondReason     string
++		wantMsgContains    string
++		wantMsgNotContains string
++		wantHolderEvicted  bool
++	}{
++		"zero-quota fallback, gate off reports misleading ExceedsMaxQuota": {
++			rescanGate:         false,
++			includeZeroQuotaRF: true,
++			withinCQPreemption: kueue.PreemptionPolicyNever,
++			holderPriority:     200,
++			wantCondReason:     kueue.WorkloadQuotaReservedReasonExceedsMaxQuota,
++			wantMsgContains:    "insufficient quota for cpu in flavor on-demand",
++			wantMsgNotContains: "flavor primary",
++		},
++		"zero-quota fallback, gate on reports full-scan WaitingForQuota naming first flavor": {
++			rescanGate:         true,
++			includeZeroQuotaRF: true,
++			withinCQPreemption: kueue.PreemptionPolicyNever,
++			holderPriority:     200,
++			wantCondReason:     kueue.WorkloadQuotaReservedReasonWaitingForQuota,
++			wantMsgContains:    "insufficient unused quota for cpu in flavor primary, 1 more needed",
++		},
++		"affinity-mismatched fallback, gate off reports misleading NoMatchingFlavor": {
++			rescanGate:         false,
++			includeZeroQuotaRF: false,
++			withinCQPreemption: kueue.PreemptionPolicyNever,
++			holderPriority:     200,
++			wantCondReason:     kueue.WorkloadQuotaReservedReasonNoMatchingFlavor,
++			wantMsgContains:    "flavor secondary doesn't match node affinity",
++			wantMsgNotContains: "flavor primary",
++		},
++		"affinity-mismatched fallback, gate on reports full-scan WaitingForQuota naming first flavor": {
++			rescanGate:         true,
++			includeZeroQuotaRF: false,
++			withinCQPreemption: kueue.PreemptionPolicyNever,
++			holderPriority:     200,
++			wantCondReason:     kueue.WorkloadQuotaReservedReasonWaitingForQuota,
++			wantMsgContains:    "insufficient unused quota for cpu in flavor primary, 1 more needed",
++		},
++		"preemptible first flavor with zero-quota fallback, gate off reports misleading ExceedsMaxQuota": {
++			rescanGate:         false,
++			includeZeroQuotaRF: true,
++			withinCQPreemption: kueue.PreemptionPolicyLowerPriority,
++			holderPriority:     10,
++			wantCondReason:     kueue.WorkloadQuotaReservedReasonExceedsMaxQuota,
++			wantMsgContains:    "insufficient quota for cpu in flavor on-demand",
++			wantMsgNotContains: "flavor primary",
++		},
++		"preemptible first flavor with zero-quota fallback, gate on rescans and preempts on first flavor": {
++			rescanGate:         true,
++			includeZeroQuotaRF: true,
++			withinCQPreemption: kueue.PreemptionPolicyLowerPriority,
++			holderPriority:     10,
++			wantCondReason:     kueue.WorkloadQuotaReservedReasonWaitingForPreemptedWorkloads,
++			wantMsgContains:    "insufficient unused quota for cpu in flavor primary, 1 more needed",
++			wantHolderEvicted:  true,
++		},
++	}
++
++	for name, tc := range cases {
++		t.Run(name, func(t *testing.T) {
++			features.SetFeatureGatesDuringTest(t, map[featuregate.Feature]bool{
++				features.FlavorFungibility:                     true,
++				features.FlavorFungibilityPreserveScanProgress: true,
++				features.FlavorFungibilityRescanOnNoFit:        tc.rescanGate,
++				features.UnadmittedWorkloadsObservability:      true,
++			})
++
++			ctx, log := utiltesting.ContextWithLog(t)
++			fakeClock := testingclock.NewFakeClock(time.Now())
++
++			primaryRF := utiltestingapi.MakeResourceFlavor("primary").
++				NodeLabel("gpu-class", "primary").Obj()
++			secondaryRF := utiltestingapi.MakeResourceFlavor("secondary").
++				NodeLabel("gpu-class", "secondary").Obj()
++			flavorQuotas := []kueue.FlavorQuotas{
++				*utiltestingapi.MakeFlavorQuotas("primary").Resource(corev1.ResourceCPU, "2").Obj(),
++			}
++			objs := []client.Object{&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "ns"}}, primaryRF, secondaryRF}
++			if tc.includeZeroQuotaRF {
++				onDemandRF := utiltestingapi.MakeResourceFlavor("on-demand").Obj()
++				objs = append(objs, onDemandRF)
++				flavorQuotas = append(flavorQuotas,
++					*utiltestingapi.MakeFlavorQuotas("on-demand").Resource(corev1.ResourceCPU, "0").Obj())
++			}
++			flavorQuotas = append(flavorQuotas,
++				*utiltestingapi.MakeFlavorQuotas("secondary").Resource(corev1.ResourceCPU, "0").Obj())
++
++			cq := utiltestingapi.MakeClusterQueue("cq").
++				Preemption(kueue.ClusterQueuePreemption{
++					WithinClusterQueue: tc.withinCQPreemption,
++				}).
++				FlavorFungibility(kueue.FlavorFungibility{
++					WhenCanBorrow:  kueue.MayStopSearch,
++					WhenCanPreempt: kueue.TryNextFlavor,
++				}).
++				ResourceGroup(flavorQuotas...).Obj()
++			lq := utiltestingapi.MakeLocalQueue("lq", "ns").ClusterQueue("cq").Obj()
++			holder := utiltestingapi.MakeWorkload("holder", "ns").UID(types.UID("holder-uid")).
++				Queue("lq").
++				Priority(tc.holderPriority).
++				PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 1).
++					Request(corev1.ResourceCPU, "2").
++					NodeSelector(map[string]string{"gpu-class": "primary"}).Obj()).
++				ReserveQuotaAt(utiltestingapi.MakeAdmission("cq").PodSets(
++					utiltestingapi.MakePodSetAssignment(kueue.DefaultPodSetName).
++						Assignment(corev1.ResourceCPU, "primary", "2").Obj()).Obj(), fakeClock.Now()).
++				AdmittedAt(true, fakeClock.Now()).Obj()
++			incoming := utiltestingapi.MakeWorkload("incoming", "ns").UID(types.UID("incoming-uid")).
++				Queue("lq").
++				Priority(100).
++				PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 1).
++					Request(corev1.ResourceCPU, "1").
++					NodeSelector(map[string]string{"gpu-class": "primary"}).Obj()).Obj()
++
++			objs = append(objs, cq, lq, holder, incoming)
++			cl := utiltesting.NewClientBuilder().
++				WithObjects(objs...).
++				WithStatusSubresource(holder, incoming).
++				Build()
++
++			cqCache := schdcache.New(cl)
++			qManager := qcache.NewManagerForUnitTests(cl, cqCache, qcache.WithClock(fakeClock))
++			cqCache.AddOrUpdateResourceFlavor(log, primaryRF)
++			if tc.includeZeroQuotaRF {
++				cqCache.AddOrUpdateResourceFlavor(log, utiltestingapi.MakeResourceFlavor("on-demand").Obj())
++			}
++			cqCache.AddOrUpdateResourceFlavor(log, secondaryRF)
++			if err := cqCache.AddClusterQueue(ctx, cq); err != nil {
++				t.Fatalf("adding ClusterQueue to cache: %v", err)
++			}
++			if err := qManager.AddClusterQueue(ctx, cq); err != nil {
++				t.Fatalf("adding ClusterQueue to queue manager: %v", err)
++			}
++			if err := qManager.AddLocalQueue(ctx, lq); err != nil {
++				t.Fatalf("adding LocalQueue: %v", err)
++			}
++			if !cqCache.AddOrUpdateWorkload(ctx, log, holder) {
++				t.Fatal("adding admitted holder workload")
++			}
++
++			snap, err := cqCache.Snapshot(ctx)
++			if err != nil {
++				t.Fatalf("snapshot: %v", err)
++			}
++			wlInfo := workload.NewInfo(log, incoming)
++			wlInfo.ClusterQueue = "cq"
++			wlInfo.FlavorScanState = &workload.FlavorScanState{
++				AllocatableResourceGeneration: snap.ClusterQueue("cq").AllocatableResourceGeneration,
++				SchedulingCycle:               1,
++				SchedulingHash:                wlInfo.SchedulingHash,
++				TriedFlavors: []map[corev1.ResourceName]sets.Set[kueue.ResourceFlavorReference]{
++					{corev1.ResourceCPU: sets.New[kueue.ResourceFlavorReference]("primary")},
++				},
++			}
++			qManager.DeleteWorkload(log, workload.Key(incoming))
++			if !qManager.RequeueWorkload(ctx, wlInfo, qcache.RequeueReasonPendingPreemption, "") {
++				t.Fatal("requeuing incoming workload with preserved flavor scan state")
++			}
++
++			s := New(qManager, cqCache, cl, &utiltesting.EventRecorder{},
++				WithClock(t, fakeClock),
++				WithPreemptionExpectations(preemptexpectations.New()))
++			s.schedulingCycle = 1
++			var wg sync.WaitGroup
++			s.setAdmissionRoutineWrapper(routine.NewWrapper(
++				func() { wg.Add(1) },
++				func() { wg.Done() },
++			))
++
++			ctx, cancel := context.WithTimeout(ctx, queueingTimeout)
++			go qManager.CleanUpOnContext(ctx)
++			defer cancel()
++
++			s.schedule(ctx)
++			wg.Wait()
++
++			var gotIncoming kueue.Workload
++			if err := cl.Get(ctx, client.ObjectKeyFromObject(incoming), &gotIncoming); err != nil {
++				t.Fatalf("getting incoming workload: %v", err)
++			}
++			cond := apimeta.FindStatusCondition(gotIncoming.Status.Conditions, kueue.WorkloadQuotaReserved)
++			if cond == nil {
++				t.Fatalf("missing %s condition on incoming workload", kueue.WorkloadQuotaReserved)
++			}
++			if cond.Reason != tc.wantCondReason {
++				t.Errorf("QuotaReserved reason = %q, want %q (message=%q)", cond.Reason, tc.wantCondReason, cond.Message)
++			}
++			if !strings.Contains(cond.Message, tc.wantMsgContains) {
++				t.Errorf("QuotaReserved message = %q, want substring %q", cond.Message, tc.wantMsgContains)
++			}
++			if tc.wantMsgNotContains != "" && strings.Contains(cond.Message, tc.wantMsgNotContains) {
++				t.Errorf("QuotaReserved message = %q, expected it not to contain %q", cond.Message, tc.wantMsgNotContains)
++			}
++
++			var gotHolder kueue.Workload
++			if err := cl.Get(ctx, client.ObjectKeyFromObject(holder), &gotHolder); err != nil {
++				t.Fatalf("getting holder workload: %v", err)
++			}
++			evicted := apimeta.IsStatusConditionTrue(gotHolder.Status.Conditions, kueue.WorkloadEvicted)
++			if evicted != tc.wantHolderEvicted {
++				t.Errorf("holder evicted = %t, want %t", evicted, tc.wantHolderEvicted)
++			}
++		})
++	}
++}
+diff --git a/test/integration/singlecluster/tas/tas_flavor_scan_rescan_test.go b/test/integration/singlecluster/tas/tas_flavor_scan_rescan_test.go
+new file mode 100644
+index 0000000..fb37a79
+--- /dev/null
++++ b/test/integration/singlecluster/tas/tas_flavor_scan_rescan_test.go
+@@ -0,0 +1,309 @@
++/*
++Copyright The Kubernetes Authors.
++
++Licensed under the Apache License, Version 2.0 (the "License");
++you may not use this file except in compliance with the License.
++You may obtain a copy of the License at
++
++    http://www.apache.org/licenses/LICENSE-2.0
++
++Unless required by applicable law or agreed to in writing, software
++distributed under the License is distributed on an "AS IS" BASIS,
++WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++See the License for the specific language governing permissions and
++limitations under the License.
++*/
++
++package tas
++
++import (
++	"github.com/onsi/ginkgo/v2"
++	"github.com/onsi/gomega"
++	corev1 "k8s.io/api/core/v1"
++	apimeta "k8s.io/apimachinery/pkg/api/meta"
++	"k8s.io/apimachinery/pkg/api/resource"
++	"k8s.io/utils/ptr"
++	"sigs.k8s.io/controller-runtime/pkg/client"
++
++	config "sigs.k8s.io/kueue/apis/config/v1beta2"
++	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
++	"sigs.k8s.io/kueue/pkg/features"
++	utiltas "sigs.k8s.io/kueue/pkg/util/tas"
++	utiltestingapi "sigs.k8s.io/kueue/pkg/util/testing/v1beta2"
++	testingnode "sigs.k8s.io/kueue/pkg/util/testingjobs/node"
++	testingpod "sigs.k8s.io/kueue/pkg/util/testingjobs/pod"
++	"sigs.k8s.io/kueue/pkg/workload"
++	"sigs.k8s.io/kueue/test/util/behavioral"
++	"sigs.k8s.io/kueue/test/util/behavioral/integration"
++)
++
++var _ = ginkgo.Describe("Topology Aware Scheduling rescan on NoFit", func() {
++	const (
++		holdFinalizer          = "kueue.x-k8s.io/flavor-scan-rescan-test"
++		residualTASWaitMessage = "Workload will fit after bound Pods from released TAS reservations terminate or are deleted"
++	)
++
++	var (
++		ns          *corev1.Namespace
++		nodes       []corev1.Node
++		topology    *kueue.Topology
++		flavorA     *kueue.ResourceFlavor
++		flavorB     *kueue.ResourceFlavor
++		preemptorCQ *kueue.ClusterQueue
++		borrowerCQ  *kueue.ClusterQueue
++		preemptorLQ *kueue.LocalQueue
++		borrowerLQ  *kueue.LocalQueue
++	)
++
++	ginkgo.BeforeEach(func() {
++		features.SetFeatureGateDuringTest(ginkgo.GinkgoTB(), features.FlavorFungibilityRescanOnNoFit, true)
++		fwk.StartManagerForSpec(ctx, cfg, managerSetupWithConfig(&config.Configuration{}))
++
++		ns = behavioral.CreateNamespaceFromPrefixWithLog(ctx, k8sClient, "tas-flavor-scan-rescan-")
++
++		// Three 4-CPU nodes on flavorA (12 CPU physical) with 8 CPU cohort quota:
++		// two nodes hold the two 4-CPU victims while the third stays physically free.
++		// Once both victims release quota, only one node is free so the 2-pod preemptor
++		// must wait for residual Pods, whereas a victim could re-admit onto the third
++		// node whenever the preemptor drops its capacity booking.
++		nodes = []corev1.Node{
++			*testingnode.MakeNode("rescan-a-1").
++				Label("node-group", "rescan-a").
++				Label(corev1.LabelHostname, "rescan-a-1").
++				StatusAllocatable(corev1.ResourceList{
++					corev1.ResourceCPU:  resource.MustParse("4"),
++					corev1.ResourcePods: resource.MustParse("10"),
++				}).
++				Ready().
++				Obj(),
++			*testingnode.MakeNode("rescan-a-2").
++				Label("node-group", "rescan-a").
++				Label(corev1.LabelHostname, "rescan-a-2").
++				StatusAllocatable(corev1.ResourceList{
++					corev1.ResourceCPU:  resource.MustParse("4"),
++					corev1.ResourcePods: resource.MustParse("10"),
++				}).
++				Ready().
++				Obj(),
++			*testingnode.MakeNode("rescan-a-3").
++				Label("node-group", "rescan-a").
++				Label(corev1.LabelHostname, "rescan-a-3").
++				StatusAllocatable(corev1.ResourceList{
++					corev1.ResourceCPU:  resource.MustParse("4"),
++					corev1.ResourcePods: resource.MustParse("10"),
++				}).
++				Ready().
++				Obj(),
++			*testingnode.MakeNode("rescan-b-1").
++				Label("node-group", "rescan-b").
++				Label(corev1.LabelHostname, "rescan-b-1").
++				StatusAllocatable(corev1.ResourceList{
++					corev1.ResourceCPU:  resource.MustParse("4"),
++					corev1.ResourcePods: resource.MustParse("10"),
++				}).
++				Ready().
++				Obj(),
++		}
++		integration.CreateNodesWithStatus(ctx, k8sClient, nodes)
++
++		topology = utiltestingapi.MakeDefaultOneLevelTopology("rescan-topo")
++		behavioral.MustCreate(ctx, k8sClient, topology)
++
++		flavorA = utiltestingapi.MakeResourceFlavor("rescan-flavor-a").
++			NodeLabel("node-group", "rescan-a").
++			TopologyName(topology.Name).
++			Obj()
++		behavioral.MustCreate(ctx, k8sClient, flavorA)
++
++		flavorB = utiltestingapi.MakeResourceFlavor("rescan-flavor-b").
++			NodeLabel("node-group", "rescan-b").
++			TopologyName(topology.Name).
++			Obj()
++		behavioral.MustCreate(ctx, k8sClient, flavorB)
++
++		preemptorCQ = utiltestingapi.MakeClusterQueue("rescan-preemptor-cq").
++			Cohort("rescan-cohort").
++			FlavorFungibility(kueue.FlavorFungibility{
++				WhenCanBorrow:  kueue.MayStopSearch,
++				WhenCanPreempt: kueue.TryNextFlavor,
++			}).
++			Preemption(kueue.ClusterQueuePreemption{
++				ReclaimWithinCohort: kueue.PreemptionPolicyAny,
++				WithinClusterQueue:  kueue.PreemptionPolicyLowerPriority,
++			}).
++			ResourceGroup(
++				*utiltestingapi.MakeFlavorQuotas(flavorA.Name).Resource(corev1.ResourceCPU, "8").Obj(),
++				*utiltestingapi.MakeFlavorQuotas(flavorB.Name).Resource(corev1.ResourceCPU, "4").Obj(),
++			).
++			Obj()
++		borrowerCQ = utiltestingapi.MakeClusterQueue("rescan-borrower-cq").
++			Cohort("rescan-cohort").
++			ResourceGroup(
++				*utiltestingapi.MakeFlavorQuotas(flavorA.Name).Resource(corev1.ResourceCPU, "0", "8").Obj(),
++			).
++			Obj()
++		behavioral.MustCreate(ctx, k8sClient, preemptorCQ)
++		behavioral.MustCreate(ctx, k8sClient, borrowerCQ)
++		behavioral.ExpectClusterQueuesToBeActive(ctx, k8sClient, preemptorCQ, borrowerCQ)
++
++		preemptorLQ = utiltestingapi.MakeLocalQueue("preemptor-lq", ns.Name).ClusterQueue(preemptorCQ.Name).Obj()
++		borrowerLQ = utiltestingapi.MakeLocalQueue("borrower-lq", ns.Name).ClusterQueue(borrowerCQ.Name).Obj()
++		behavioral.MustCreate(ctx, k8sClient, preemptorLQ)
++		behavioral.MustCreate(ctx, k8sClient, borrowerLQ)
++	})
++
++	ginkgo.AfterEach(func() {
++		var podList corev1.PodList
++		if err := k8sClient.List(ctx, &podList, client.InNamespace(ns.Name)); err == nil {
++			for i := range podList.Items {
++				pod := &podList.Items[i]
++				if len(pod.Finalizers) != 0 {
++					pod.Finalizers = nil
++					_ = k8sClient.Update(ctx, pod)
++				}
++			}
++		}
++		gomega.Expect(behavioral.DeleteWorkloadsInNamespace(ctx, k8sClient, ns)).Should(gomega.Succeed())
++		gomega.Expect(behavioral.DeleteObject(ctx, k8sClient, preemptorLQ)).Should(gomega.Succeed())
++		gomega.Expect(behavioral.DeleteObject(ctx, k8sClient, borrowerLQ)).Should(gomega.Succeed())
++		behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, preemptorCQ, true)
++		behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, borrowerCQ, true)
++		behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, flavorA, true)
++		behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, flavorB, true)
++		behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, topology, true)
++		for i := range nodes {
++			behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, &nodes[i], true)
++		}
++		gomega.Expect(forceDeleteNamespace(ctx, k8sClient, ns)).To(gomega.Succeed())
++	})
++
++	preemptionEvictionCount := func(wl *kueue.Workload) int32 {
++		if wl.Status.SchedulingStats == nil {
++			return 0
++		}
++		for _, stat := range wl.Status.SchedulingStats.Evictions {
++			if stat.Reason == kueue.WorkloadEvictedByPreemption {
++				return stat.Count
++			}
++		}
++		return 0
++	}
++
++	ginkgo.It("keeps evicted victims from re-admitting while their bound Pods stay Terminating", func() {
++		makeVictim := func(name string) *kueue.Workload {
++			return utiltestingapi.MakeWorkload(name, ns.Name).
++				Queue(kueue.LocalQueueName(borrowerLQ.Name)).
++				Priority(10).
++				PodSets(*utiltestingapi.MakePodSet("worker", 1).
++					NodeSelector(map[string]string{"node-group": "rescan-a"}).
++					RequiredTopologyRequest(corev1.LabelHostname).
++					Request(corev1.ResourceCPU, "4").
++					Obj()).
++				Obj()
++		}
++
++		victim1 := makeVictim("victim-1")
++		victim2 := makeVictim("victim-2")
++		victims := []*kueue.Workload{victim1, victim2}
++		var victimPods []*corev1.Pod
++
++		ginkgo.By("admitting two victims and binding Pods with finalizers to their TAS nodes", func() {
++			for _, v := range victims {
++				behavioral.MustCreate(ctx, k8sClient, v)
++				behavioral.ExpectWorkloadsToBeAdmitted(ctx, k8sClient, v)
++				gomega.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(v), v)).To(gomega.Succeed())
++				nodeName := utiltas.InternalFrom(v.Status.Admission.PodSetAssignments[0].TopologyAssignment).Domains[0].Values[0]
++
++				pod := testingpod.MakePod(v.Name+"-pod", ns.Name).
++					NodeName(nodeName).
++					StatusPhase(corev1.PodRunning).
++					TerminationGracePeriod(0).
++					Request(corev1.ResourceCPU, "4").
++					Annotation(kueue.WorkloadAnnotation, v.Name).
++					Annotation(kueue.PodSetRequiredTopologyAnnotation, corev1.LabelHostname).
++					Finalizer(holdFinalizer).
++					Obj()
++				behavioral.MustCreate(ctx, k8sClient, pod)
++				integration.SetPodsPhase(ctx, k8sClient, corev1.PodRunning, pod)
++				victimPods = append(victimPods, pod)
++			}
++		})
++
++		var preemptor *kueue.Workload
++		ginkgo.By("creating a higher-priority preemptor pinned to the first flavor", func() {
++			preemptor = utiltestingapi.MakeWorkload("preemptor", ns.Name).
++				Queue(kueue.LocalQueueName(preemptorLQ.Name)).
++				Priority(100).
++				PodSets(*utiltestingapi.MakePodSet("worker", 2).
++					NodeSelector(map[string]string{"node-group": "rescan-a"}).
++					UnconstrainedTopologyRequest().
++					Request(corev1.ResourceCPU, "4").
++					Obj()).
++				Obj()
++			behavioral.MustCreate(ctx, k8sClient, preemptor)
++			behavioral.ExpectWorkloadsToBePreempted(ctx, k8sClient, victim1, victim2)
++		})
++
++		ginkgo.By("deleting the victim Pods (kept Terminating by finalizers) and releasing victim quota", func() {
++			for _, pod := range victimPods {
++				gomega.Expect(k8sClient.Delete(ctx, pod)).To(gomega.Succeed())
++			}
++			for _, pod := range victimPods {
++				gomega.Eventually(func(g gomega.Gomega) {
++					g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(pod), pod)).To(gomega.Succeed())
++					g.Expect(pod.DeletionTimestamp).NotTo(gomega.BeNil())
++				}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
++			}
++			behavioral.FinishEvictionForWorkloads(ctx, k8sClient, victim1, victim2)
++		})
++
++		ginkgo.By("waiting for the preemptor to defer for residual TAS Pods", func() {
++			gomega.Eventually(func(g gomega.Gomega) {
++				g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(preemptor), preemptor)).To(gomega.Succeed())
++				cond := apimeta.FindStatusCondition(preemptor.Status.Conditions, kueue.WorkloadQuotaReserved)
++				g.Expect(cond).NotTo(gomega.BeNil())
++				g.Expect(cond.Reason).To(gomega.Equal(kueue.WorkloadQuotaReservedReasonWaitingForPreemptedWorkloads))
++				g.Expect(cond.Message).To(gomega.Equal(residualTASWaitMessage))
++			}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
++		})
++
++		ginkgo.By("verifying victims are not re-admitted and eviction counts stay at 1 while Pods linger", func() {
++			// Nudge borrowerCQ's spec to requeue victims into follow-up scheduling cycles
++			// without changing preemptorCQ's resource generation.
++			for _, limit := range []string{"9", "10", "11"} {
++				gomega.Eventually(func(g gomega.Gomega) {
++					var cq kueue.ClusterQueue
++					g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(borrowerCQ), &cq)).To(gomega.Succeed())
++					cq.Spec.ResourceGroups[0].Flavors[0].Resources[0].BorrowingLimit = ptr.To(resource.MustParse(limit))
++					g.Expect(k8sClient.Update(ctx, &cq)).To(gomega.Succeed())
++				}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
++			}
++
++			gomega.Consistently(func(g gomega.Gomega) {
++				g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(preemptor), preemptor)).To(gomega.Succeed())
++				g.Expect(workload.IsAdmitted(preemptor)).To(gomega.BeFalse())
++				for _, v := range victims {
++					g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(v), v)).To(gomega.Succeed())
++					g.Expect(workload.HasQuotaReservation(v)).To(gomega.BeFalse())
++					g.Expect(workload.IsAdmitted(v)).To(gomega.BeFalse())
++					g.Expect(preemptionEvictionCount(v)).To(gomega.Equal(int32(1)))
++				}
++			}, behavioral.LongConsistentDuration, behavioral.ShortInterval).Should(gomega.Succeed())
++		})
++
++		ginkgo.By("removing Pod finalizers and verifying the preemptor is admitted on the first flavor", func() {
++			for _, pod := range victimPods {
++				gomega.Eventually(func(g gomega.Gomega) {
++					g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(pod), pod)).To(gomega.Succeed())
++					pod.Finalizers = nil
++					g.Expect(k8sClient.Update(ctx, pod)).To(gomega.Succeed())
++				}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
++				behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, pod, true)
++			}
++			behavioral.ExpectWorkloadsToBeAdmitted(ctx, k8sClient, preemptor)
++			gomega.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(preemptor), preemptor)).To(gomega.Succeed())
++			gomega.Expect(preemptor.Status.Admission.PodSetAssignments[0].Flavors[corev1.ResourceCPU]).To(
++				gomega.Equal(kueue.ResourceFlavorReference(flavorA.Name)))
++		})
++	})
++})

@@ -74,6 +74,19 @@ jobs:
       - name: Run Patched KubeRay Unit Tests
         run: mise run test:kuberay
 
+  interlink-unit-tests:
+    name: interLink Unit Tests
+    needs: [validate-patches]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install Mise
+        uses: jdx/mise-action@v5
+        with:
+          cache: true
+      - name: Run Patched Virtual Kubelet Unit Tests
+        run: mise run test:interlink
+
   e2e-integration-tests:
     name: Canonical E2E Integration Test
     needs: [validate-patches, kueue-unit-tests, kuberay-unit-tests]
@@ -86,7 +99,7 @@ jobs:
         with:
           cache: true
       - name: Build Patched Images
-        run: mise run build
+        run: mise run build:e2e
       - name: Spin up Cluster and Deploy Patched Controllers
         run: mise run cluster:up
       - name: Watch Workloads and Events

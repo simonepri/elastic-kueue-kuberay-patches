@@ -6,6 +6,11 @@ version="$1"
 arch="$2"
 destination="$3"
 
+case "$version" in
+  8.8.1) dist_sha256=3c8784ad4f3d2ba6c6b2bbe424849886567ed644c491e9686d666e47efd13744 ;;
+  *) echo "No pinned Bazel distribution SHA256 for version $version" >&2; exit 1 ;;
+esac
+
 case "$arch" in
   x86_64)
     jdk_arch=x64
@@ -18,6 +23,10 @@ case "$arch" in
   *) echo "unsupported architecture: $arch" >&2; exit 1 ;;
 esac
 
+if [ -x "$destination/bazel" ] && [ -x "$destination/jdk21/bin/java" ]; then
+  exit 0
+fi
+
 work="$(mktemp -d "${destination}.tmp.XXXXXXXX")"
 trap 'rm -rf "$work"' EXIT
 mkdir -p "$work/jdk21" "$work/src" "$work/result"
@@ -27,8 +36,7 @@ echo "$jdk_sha256  $work/jdk.tar.gz" | sha256sum -c -
 tar -xzf "$work/jdk.tar.gz" -C "$work/jdk21" --strip-components=1
 dist_url="https://github.com/bazelbuild/bazel/releases/download/${version}/bazel-${version}-dist.zip"
 curl -fsSL -o "$work/dist.zip" "$dist_url"
-curl -fsSL -o "$work/dist.sha256" "$dist_url.sha256"
-echo "$(cut -d' ' -f1 "$work/dist.sha256")  $work/dist.zip" | sha256sum -c -
+echo "$dist_sha256  $work/dist.zip" | sha256sum -c -
 unzip -q "$work/dist.zip" -d "$work/src"
 
 set +u
@@ -42,6 +50,7 @@ env EMBED_LABEL="$version" EXTRA_BAZEL_ARGS=--tool_java_runtime_version=local_jd
 echo "Bazel bootstrap took ${SECONDS} seconds"
 cp output/bazel "$work/result/bazel"
 mv "$work/jdk21" "$work/result/jdk21"
+export JAVA_HOME="$work/result/jdk21"
 mkdir "$work/smoke"
 touch "$work/smoke/MODULE.bazel"
 cd "$work/smoke"

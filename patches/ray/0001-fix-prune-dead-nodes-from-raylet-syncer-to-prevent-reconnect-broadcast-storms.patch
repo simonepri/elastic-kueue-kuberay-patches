@@ -149,10 +149,10 @@ index 3f2d019..830fefb 100644
    /// Handle an accepted client connection.
    void HandleAccept(const boost::system::error_code &error);
 diff --git a/src/ray/ray_syncer/tests/ray_syncer_test.cc b/src/ray/ray_syncer/tests/ray_syncer_test.cc
-index 7630335..95549b4 100644
+index 7630335..11136cb 100644
 --- a/src/ray/ray_syncer/tests/ray_syncer_test.cc
 +++ b/src/ray/ray_syncer/tests/ray_syncer_test.cc
-@@ -943,6 +943,74 @@ TEST_F(SyncerTest, Reconnect) {
+@@ -943,6 +943,80 @@ TEST_F(SyncerTest, Reconnect) {
        5));
  }
  
@@ -176,6 +176,12 @@ index 7630335..95549b4 100644
 +  ASSERT_TRUE(s2.WaitUntil(
 +      [&s2, &alive_node_id]() {
 +        return s2.received_versions.count(alive_node_id.Binary()) == 1;
++      },
++      5));
++
++  ASSERT_TRUE(s2.WaitUntil(
++      [&s2, &dead_node_id]() {
++        return s2.received_versions.count(dead_node_id.Binary()) == 0;
 +      },
 +      5));
 +
@@ -228,10 +234,10 @@ index 7630335..95549b4 100644
    // This test covers the broadcast feature of ray syncer.
    auto &s1 = MakeServer("19990");
 diff --git a/src/ray/raylet/tests/node_manager_test.cc b/src/ray/raylet/tests/node_manager_test.cc
-index 950abe9..4ed2996 100644
+index 950abe9..f2d7aae 100644
 --- a/src/ray/raylet/tests/node_manager_test.cc
 +++ b/src/ray/raylet/tests/node_manager_test.cc
-@@ -774,6 +774,47 @@ TEST_F(NodeManagerTest, TestDetachedWorkerIsKilledByFailedNode) {
+@@ -774,6 +774,46 @@ TEST_F(NodeManagerTest, TestDetachedWorkerIsKilledByFailedNode) {
    EXPECT_EQ(fake_worker_pool_.pop_worker_calls, 1);
  }
  
@@ -274,7 +280,6 @@ index 950abe9..4ed2996 100644
 +  EXPECT_FALSE(syncer_knows(dead_node_id));
 +  EXPECT_TRUE(syncer_knows(alive_node_id));
 +}
-+
 +
  TEST_F(NodeManagerTest, TestPinningAnObjectPendingDeletionFails) {
    // Object needs to be created in plasma before it can be pinned.

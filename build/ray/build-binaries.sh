@@ -1,6 +1,5 @@
 #!/usr/bin/env bash
-# Compile the patched raylet and gcs_server from a Ray checkout with Bazel. Runs inside Ray's manylinux image, or
-# directly on a host. Arguments: the checkout, a cache directory and the output directory.
+# Compile the patched raylet and gcs_server inside Ray's manylinux image. Arguments: checkout, cache, output.
 
 set -euo pipefail
 
@@ -17,26 +16,10 @@ esac
 mkdir -p "${HOME:-/tmp/home}"
 cd "$src"
 version="$(cat .bazelversion)"
-name="bazel-$version-linux-$bazel_arch"
-bazel="$cache/$name"
-if [ ! -x "$bazel" ]; then
-  curl -fsSL -o "$bazel.tmp" "https://releases.bazel.build/$version/release/$name"
-  curl -fsSL -o "$bazel.sha256" "https://releases.bazel.build/$version/release/$name.sha256"
-  echo "$(cut -d' ' -f1 "$bazel.sha256")  $bazel.tmp" | sha256sum -c -
-  chmod +x "$bazel.tmp"
-  mv "$bazel.tmp" "$bazel"
-fi
-
-server_javabase=()
-if ! "$bazel" --version >/dev/null 2>&1; then
-  bootstrap="$cache/bootstrap/${version}-${bazel_arch}-jdk-21.0.13.1_2"
-  if [ ! -x "$bootstrap/bazel" ] || [ ! -x "$bootstrap/jdk21/bin/java" ]; then
-    mkdir -p "$cache/bootstrap"
-    bash "$(dirname "$0")/bootstrap-bazel.sh" "$version" "$bazel_arch" "$bootstrap"
-  fi
-  bazel="$bootstrap/bazel"
-  server_javabase=("--server_javabase=$bootstrap/jdk21")
-fi
+bootstrap="$cache/bootstrap/${version}-${bazel_arch}-jdk-21.0.13.1_2"
+mkdir -p "$cache/bootstrap"
+bash "$(dirname "$0")/bootstrap-bazel.sh" "$version" "$bazel_arch" "$bootstrap"
+bazel="$bootstrap/bazel"
 
 # Ray's Bazel rules call python3; the manylinux image ships interpreters under /opt/python only.
 if [ -d /opt/python/cp310-cp310/bin ]; then
@@ -45,7 +28,7 @@ if [ -d /opt/python/cp310-cp310/bin ]; then
 fi
 
 # The disk and repository caches live apart from the output root so CI can keep only them between runs.
-"$bazel" "${server_javabase[@]}" --output_user_root="$cache/bazel-root" build --config=ci \
+"$bazel" "--server_javabase=$bootstrap/jdk21" --output_user_root="$cache/bazel-root" build --config=ci \
   --disk_cache="$cache/disk" --repository_cache="$cache/repos" \
   //src/ray/gcs:gcs_server //src/ray/raylet:raylet
 

@@ -4,7 +4,7 @@
 
 - **Governs patch development across Kueue, KubeRay, and Ray**: this document defines authoritative architectural invariants, patch engineering standards, diff conventions, and verification workflows for the `elastic-kueue-kuberay-patches` repository.
 - **Pinned upstream versions**:
-  - Kueue, KubeRay, Ray, and InterLink: `patches/<component>/upstream.env`
+  - Kueue, KubeRay, and Ray: `patches/<component>/upstream.env`
   - Karpenter: `mise.toml`
 
 # Security & Confidentiality

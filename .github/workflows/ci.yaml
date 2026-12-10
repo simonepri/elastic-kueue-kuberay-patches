@@ -107,6 +107,8 @@ jobs:
         run: |
           mkdir -p evidence
           nohup kubectl get workloads -A -o yaml --watch > evidence/workloads-watch.yaml 2>&1 &
+          nohup kubectl get jobs -A -o yaml --watch > evidence/jobs-watch.yaml 2>&1 &
+          nohup kubectl get jobsets -A -o yaml --watch > evidence/jobsets-watch.yaml 2>&1 &
           nohup kubectl get events -A -o yaml --watch > evidence/events-watch.yaml 2>&1 &
       - name: Run Canonical E2E Integration Test
         run: mise run test:e2e
@@ -118,6 +120,7 @@ jobs:
           kubectl logs -n kueue-system -l app.kubernetes.io/name=kueue --tail=-1 > evidence/kueue-controller.log 2>&1 || true
           kubectl logs -n kueue-system -l app.kubernetes.io/name=kueue --tail=-1 --previous > evidence/kueue-controller-previous.log 2>&1 || true
           kubectl logs -n default -l app.kubernetes.io/name=kuberay-operator --tail=-1 > evidence/kuberay-operator.log 2>&1 || true
+          kubectl logs -n jobset-system deployment/jobset-controller-manager --tail=-1 > evidence/jobset-controller.log 2>&1 || true
           kubectl get workloads -A -o yaml > evidence/workloads.yaml 2>&1 || true
           kubectl get events -A --sort-by=.lastTimestamp -o yaml > evidence/events.yaml 2>&1 || true
       - name: Upload Failure Evidence

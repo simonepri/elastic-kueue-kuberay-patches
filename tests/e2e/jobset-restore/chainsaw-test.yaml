@@ -1,0 +1,140 @@
+apiVersion: chainsaw.kyverno.io/v1alpha1
+kind: Test
+metadata:
+  name: jobset-child-template-restoration
+spec:
+  concurrent: false
+  timeouts:
+    assert: 180s
+  steps:
+    - name: create-queues
+      try:
+        - script:
+            content: kubectl label nodes --all example.com/a=true example.com/b=true --overwrite
+        - apply:
+            file: queues.yaml
+        - apply:
+            file: jobset.yaml
+      cleanup:
+        - script:
+            content: kubectl label nodes --all example.com/a- example.com/b-
+    - name: admit-flavor-a
+      try:
+        - assert:
+            resource:
+              apiVersion: batch/v1
+              kind: Job
+              metadata:
+                name: restore-jobset-worker-0
+              spec:
+                suspend: false
+                template:
+                  spec:
+                    nodeSelector:
+                      example.com/a: "true"
+    - name: deactivate-workload
+      try:
+        - script:
+            env:
+              - name: NS
+                value: ($namespace)
+            content: |
+              wl=$(kubectl -n "$NS" get workloads -o json | jq -r '.items[] | select(any(.metadata.ownerReferences[]?; .kind == "JobSet" and .name == "restore-jobset")) | .metadata.name')
+              test -n "$wl"
+              kubectl -n "$NS" patch workload "$wl" --type=merge -p '{"spec":{"active":false}}'
+        - assert:
+            resource:
+              apiVersion: jobset.x-k8s.io/v1alpha2
+              kind: JobSet
+              metadata:
+                name: restore-jobset
+              spec:
+                suspend: true
+        - assert:
+            resource:
+              apiVersion: batch/v1
+              kind: Job
+              metadata:
+                name: restore-jobset-worker-0
+              spec:
+                suspend: true
+                template:
+                  spec:
+                    (contains(keys(nodeSelector || `{}`), 'example.com/a')): false
+        - assert:
+            resource:
+              apiVersion: kueue.x-k8s.io/v1beta2
+              kind: Workload
+              metadata:
+                ownerReferences:
+                  - name: restore-jobset
+                    kind: JobSet
+              status:
+                (conditions[?type=='Evicted' && status=='True'] | length(@) > `0`): true
+    - name: readmit-flavor-b
+      try:
+        - script:
+            env:
+              - name: NS
+                value: ($namespace)
+            content: >-
+              kubectl -n "$NS" patch job restore-jobset-worker-0 --type=merge -p '{"spec":{"template":{"spec":{"nodeSelector":{"example.com/a":"true"}}}}}'
+        - assert:
+            resource:
+              apiVersion: batch/v1
+              kind: Job
+              metadata:
+                name: restore-jobset-worker-0
+              spec:
+                suspend: true
+                template:
+                  spec:
+                    nodeSelector:
+                      example.com/a: "true"
+        - script:
+            content: |
+              kubectl patch clusterqueue jobset-restore --type=json -p '[{"op":"replace","path":"/spec/resourceGroups/0/flavors/0/resources/0/nominalQuota","value":"0"},{"op":"replace","path":"/spec/resourceGroups/0/flavors/1/resources/0/nominalQuota","value":"1"}]'
+        - script:
+            env:
+              - name: NS
+                value: ($namespace)
+            content: |
+              wl=$(kubectl -n "$NS" get workloads -o json | jq -r '.items[] | select(any(.metadata.ownerReferences[]?; .kind == "JobSet" and .name == "restore-jobset")) | .metadata.name')
+              test -n "$wl"
+              kubectl -n "$NS" patch workload "$wl" --type=merge -p '{"spec":{"active":true}}'
+        - assert:
+            resource:
+              apiVersion: kueue.x-k8s.io/v1beta2
+              kind: Workload
+              metadata:
+                ownerReferences:
+                  - name: restore-jobset
+                    kind: JobSet
+              status:
+                (conditions[?type=='Admitted' && status=='True'] | length(@) > `0`): true
+                admission:
+                  podSetAssignments:
+                    - flavors:
+                        cpu: jobset-restore-b
+        - assert:
+            resource:
+              apiVersion: jobset.x-k8s.io/v1alpha2
+              kind: JobSet
+              metadata:
+                name: restore-jobset
+              spec:
+                suspend: false
+        - assert:
+            resource:
+              apiVersion: batch/v1
+              kind: Job
+              metadata:
+                name: restore-jobset-worker-0
+              spec:
+                suspend: false
+                template:
+                  spec:
+                    nodeSelector:
+                      example.com/b: "true"
+                    (contains(keys(nodeSelector), 'example.com/a')): false
+                    (length(keys(nodeSelector))): 1

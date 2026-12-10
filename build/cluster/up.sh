@@ -7,10 +7,15 @@ cd "$ROOT"
 
 CLUSTER_NAME="${CLUSTER_NAME:-elastic-scale-lab}"
 KUEUE_UPSTREAM="${KUEUE_UPSTREAM:-$(source "$ROOT/patches/kueue/upstream.env"; printf '%s' "$KUEUE_UPSTREAM")}"
+JOBSET_UPSTREAM="$(awk '$1 == "sigs.k8s.io/jobset" { print $2; exit }' "$ROOT/third_party/kueue/go.mod")"
 KUBERAY_UPSTREAM="${KUBERAY_UPSTREAM:-$(source "$ROOT/patches/kuberay/upstream.env"; printf '%s' "$KUBERAY_UPSTREAM")}"
 KARPENTER_UPSTREAM="${KARPENTER_UPSTREAM:-v1.15.1}"
 KUEUE_LOG_LEVEL="${KUEUE_LOG_LEVEL:-}"
-KUEUE_FEATURE_GATES="${KUEUE_FEATURE_GATES:-ConcurrentAdmission=true,ElasticJobsViaWorkloadSlicesWithPartialReplicaScaleUp=true,ElasticJobsViaWorkloadSlicesFlavorChangeFromZero=true,PartialPreemption=false,PartialWorkerPreemption=true,ElasticJobsViaWorkloadSlicesFlavorSplit=true,KarpenterAdmissionCheck=true,VisibilityOnDemand=true,PreSubmissionSimulator=true}"
+KUEUE_FEATURE_GATES="${KUEUE_FEATURE_GATES:-ConcurrentAdmission=true,ElasticJobsViaWorkloadSlicesWithPartialReplicaScaleUp=true,ElasticJobsViaWorkloadSlicesFlavorChangeFromZero=true,PartialPreemption=false,PartialWorkerPreemption=true,ElasticJobsViaWorkloadSlicesFlavorSplit=true,KarpenterAdmissionCheck=true,VisibilityOnDemand=true,PreSubmissionSimulator=true,RestoreJobSetChildTemplates=true}"
+case ",$KUEUE_FEATURE_GATES," in
+  *,RestoreJobSetChildTemplates=*) ;;
+  *) KUEUE_FEATURE_GATES="$KUEUE_FEATURE_GATES,RestoreJobSetChildTemplates=true" ;;
+esac
 
 # 1. Ensure container runtime is running (starts Colima on macOS if docker daemon is inactive)
 if ! docker info >/dev/null 2>&1; then
@@ -54,6 +59,8 @@ kubectl apply --server-side --force-conflicts -f https://raw.githubusercontent.c
 kubectl apply --server-side --force-conflicts -f https://raw.githubusercontent.com/ray-project/kuberay/$KUBERAY_UPSTREAM/ray-operator/config/crd/bases/ray.io_rayservices.yaml
 kubectl apply --server-side --force-conflicts -f https://raw.githubusercontent.com/kubernetes-sigs/karpenter/$KARPENTER_UPSTREAM/pkg/apis/crds/karpenter.sh_nodeclaims.yaml
 kubectl apply --server-side --force-conflicts -f https://raw.githubusercontent.com/kubernetes-sigs/karpenter/$KARPENTER_UPSTREAM/pkg/apis/crds/karpenter.sh_nodepools.yaml
+kubectl apply --server-side --force-conflicts -f "https://github.com/kubernetes-sigs/jobset/releases/download/$JOBSET_UPSTREAM/manifests.yaml"
+kubectl rollout status deployment/jobset-controller-manager -n jobset-system --timeout=180s
 
 # 5. Install KubeRay operator directly with patched image, ko entrypoint, and RBAC
 echo "Installing KubeRay operator with patched image..."

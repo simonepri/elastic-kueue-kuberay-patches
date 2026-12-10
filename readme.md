@@ -87,6 +87,7 @@ All Ray patches address core cluster stability in high-churn and multi-region en
 | **0003** | [`0003-fix-restamp-slice-and-podset-annotations-when-reapplying-ray-manifests-to-prevent-worker-gating.patch`](patches/kueue/0003-fix-restamp-slice-and-podset-annotations-when-reapplying-ray-manifests-to-prevent-worker-gating.patch) | **P1 (High)** | Re-applying a Ray manifest with `kubectl apply` replaces `workerGroupSpecs` and strips slice annotations, leaving subsequent worker pods gated indefinitely. | RayCluster defaulting webhook re-stamps PodSet label and slice name annotations from the active Workload upon update. | `pkg/controller/jobs/raycluster/elastic_template_restamp_test.go` |
 | **0004** | Upstreamed | **P2 (Medium)** | Running Deployments could not update queue or priority labels. | Upstream permits [queue changes](https://github.com/kubernetes-sigs/kueue/pull/17575) and [priority changes](https://github.com/kubernetes-sigs/kueue/pull/18287). | Upstream Deployment webhook tests |
 | **0018** | [`0018-fix-allow-unconstrained-and-preferred-topology-requests-to-match-non-tas-flavors.patch`](patches/kueue/0018-fix-allow-unconstrained-and-preferred-topology-requests-to-match-non-tas-flavors.patch) | **P1 (High)** | Workloads requesting unconstrained topology or preferred topology levels are rejected against non-TAS resource flavors, preventing admission onto non-topology capacity. | Permits non-TAS flavors when PodSets lack required topology constraints and spreading rules. | `pkg/scheduler/flavorassigner/flavorassigner_test.go` |
+| **0022** | [`0022-fix-ignore-podsready-state-from-previous-admission.patch`](patches/kueue/0022-fix-ignore-podsready-state-from-previous-admission.patch) | **P1 (High)** | Preempted Jobs re-admitted within seconds retain a stale `PodsReady=False/WaitForRecovery` condition from teardown and are evicted at `recoveryTimeout` while new pods are still starting. | Behind the default-off `WaitForPodsReadyIgnorePreviousAdmission` Alpha gate, ignore `PodsReady` conditions at or before the current `Admitted` transition (including in `hasReachedPodsReady`, so a re-admitted Ray workload is not partially preempted until it is ready again), atomically reset `PodsReady` to `WaitForStart` on quota release, and suppress `WaitForRecovery` while `Evicted=True`. | `pkg/workload/pods_ready_staleness_test.go`, `pkg/controller/core/workload_controller_podsready_staleness_test.go`, `pkg/controller/jobframework/reconciler_podsready_staleness_test.go`, `test/integration/singlecluster/controller/jobs/job/job_podsready_previous_admission_test.go` |
 
 #### Part 2: Features (Ordered by Architectural Layer)
 | # | Patch File | Layer & Priority | Upstream Problem / Feature Role | Solution | Validating Tests |
@@ -188,6 +189,8 @@ controllerManager:
     - name: PartialWorkerPreemption
       enabled: true
     - name: TopologyAwareScheduling
+      enabled: true
+    - name: WaitForPodsReadyIgnorePreviousAdmission
       enabled: true
 ```
 

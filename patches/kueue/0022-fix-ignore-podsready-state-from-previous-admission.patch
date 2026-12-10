@@ -1,0 +1,1626 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Simone Primarosa <simone.primarosa@gmail.com>
+Date: Thu, 10 Dec 2026 12:00:00 +0000
+Subject: [PATCH] fix: ignore PodsReady state from previous admission
+
+When a running Workload is preempted, the Job reconciler observes its terminating pod and writes PodsReady=False with reason WaitForRecovery while Evicted=True. Clearing status.admission after eviction does not reset PodsReady, so a Workload that is re-admitted within seconds retains the stale WaitForRecovery condition and its pre-admission LastTransitionTime. The Workload controller then evaluates the new admission against recoveryTimeout from that stale timestamp instead of the start timeout from admittedAt, causing healthy Jobs whose pods take longer than recoveryTimeout to start to be evicted with PodsReadyTimeout and eventually deactivated. Similarly, partial preemption's hasReachedPodsReady check can misclassify a re-admitted Workload carrying a stale PodsReady condition as already ready.
+
+Gate coordinated fixes behind the default-off WaitForPodsReadyIgnorePreviousAdmission Alpha feature gate. Treat any PodsReady condition with status True or reason WaitForRecovery or Recovered whose LastTransitionTime is not strictly after the current Admitted transition (matching CurrentPodsScheduledCondition's second-granularity semantics) as absent in admittedNotReadyWorkload, generatePodsReadyCondition, and partial preemption's hasReachedPodsReady (requeueing to refresh the timestamp if readiness falls in the admission second), atomically reset an existing PodsReady condition to False/WaitForStart in ReleaseQuotaAfterEviction when clearing status.admission, and suppress WaitForRecovery transitions while Evicted=True.
+---
+diff --git a/pkg/controller/core/workload_controller.go b/pkg/controller/core/workload_controller.go
+index 9388a3d..8134067 100644
+--- a/pkg/controller/core/workload_controller.go
++++ b/pkg/controller/core/workload_controller.go
+@@ -2024,12 +2024,11 @@ func (r *WorkloadReconciler) admittedNotReadyWorkload(ctx context.Context, wl *k
+ 		return "", 0
+ 	}
+ 
+-	podsReadyCond := apimeta.FindStatusCondition(wl.Status.Conditions, kueue.WorkloadPodsReady)
++	admittedAt := apimeta.FindStatusCondition(wl.Status.Conditions, kueue.WorkloadAdmitted).LastTransitionTime.Time
++	podsReadyCond := workload.CurrentPodsReadyCondition(wl, admittedAt)
+ 	if podsReadyCond != nil && podsReadyCond.Status == metav1.ConditionTrue {
+ 		return "", 0
+ 	}
+-
+-	admittedAt := apimeta.FindStatusCondition(wl.Status.Conditions, kueue.WorkloadAdmitted).LastTransitionTime.Time
+ 	if r.podsScheduledTrackingEnabled() && podsReadyCond != nil && podsReadyCond.Reason == kueue.WorkloadWaitForScheduling {
+ 		return kueue.WorkloadWaitForScheduling, r.remainingUntil(r.schedulingDeadline(wl, admittedAt, timeout))
+ 	}
+diff --git a/pkg/controller/jobframework/reconciler.go b/pkg/controller/jobframework/reconciler.go
+index 27254d3..735d31a 100644
+--- a/pkg/controller/jobframework/reconciler.go
++++ b/pkg/controller/jobframework/reconciler.go
+@@ -511,8 +511,9 @@ func (r *JobReconciler) ReconcileGenericJob(ctx context.Context, req ctrl.Reques
+ 		return result, err
+ 	}
+ 
+-	if done, result, err := r.reconcilePodsReady(ctx, job, wl); done {
+-		return result, err
++	done, podsReadyResult, err := r.reconcilePodsReady(ctx, job, wl)
++	if done {
++		return podsReadyResult, err
+ 	}
+ 
+ 	if done, result, err := r.reconcileEvicted(ctx, job, wl); done {
+@@ -535,7 +536,7 @@ func (r *JobReconciler) ReconcileGenericJob(ctx context.Context, req ctrl.Reques
+ 	// Workload is admitted and job is running, nothing to do. For elastic jobs,
+ 	// pod ungating is handled by the ElasticJobUngater controller.
+ 	log.V(3).Info("Job running with admitted workload, nothing to do")
+-	return ctrl.Result{}, nil
++	return podsReadyResult, nil
+ }
+ 
+ // loadJob loads a job from the Kubernetes cluster and determines
+@@ -789,13 +790,14 @@ func (r *JobReconciler) reconcileReclaimablePods(ctx context.Context, job Generi
+ func (r *JobReconciler) reconcilePodsReady(ctx context.Context, job GenericJob, wl *kueue.Workload) (done bool, result ctrl.Result, err error) {
+ 	if r.waitForPodsReady || waitforpodsready.WorkloadLevelWaitForPodsReadyEnabled() {
+ 		ctrl.LoggerFrom(ctx).V(5).Info("Handling a job when waitForPodsReady is enabled")
+-		updated, err := r.reconcilePodsReadyCondition(ctx, job, wl)
++		updated, requeueAfter, err := r.reconcilePodsReadyCondition(ctx, job, wl)
+ 		if err != nil {
+ 			return true, ctrl.Result{}, client.IgnoreNotFound(err)
+ 		}
+ 		if updated {
+-			return true, ctrl.Result{}, nil
++			return true, ctrl.Result{RequeueAfter: requeueAfter}, nil
+ 		}
++		return false, ctrl.Result{RequeueAfter: requeueAfter}, nil
+ 	}
+ 	return false, ctrl.Result{}, nil
+ }
+@@ -2803,17 +2805,33 @@ func (r *JobReconciler) podsReadyWorkload(ctx context.Context, job GenericJob, w
+ 
+ // reconcilePodsReadyCondition sets the PodsReady condition on the workload
+ // returned by podsReadyWorkload and records the readiness metrics.
+-// It returns true if the workload was updated.
+-func (r *JobReconciler) reconcilePodsReadyCondition(ctx context.Context, job GenericJob, wl *kueue.Workload) (bool, error) {
++// It returns whether the workload was updated and an optional requeue delay
++// when a readiness transition falls in the same second as admission and needs
++// a refresh in the next second so LastTransitionTime is strictly after Admitted.
++func (r *JobReconciler) reconcilePodsReadyCondition(ctx context.Context, job GenericJob, wl *kueue.Workload) (bool, time.Duration, error) {
+ 	log := ctrl.LoggerFrom(ctx)
+ 	wl, err := r.podsReadyWorkload(ctx, job, wl)
+ 	if err != nil {
+-		return false, err
++		return false, 0, err
+ 	}
++	stalePodsReady := !workloadevict.IsEvicted(wl) && workload.IsPodsReadyFromPreviousAdmission(wl)
+ 	condition := generatePodsReadyCondition(ctx, r.client, job, wl, r.clock, r.podsScheduledTrackingEnabled())
+-	if workload.HasConditionWithTypeAndReason(wl, &condition) {
++	var requeueAfter time.Duration
++	if features.Enabled(features.WaitForPodsReadyIgnorePreviousAdmission) &&
++		workload.IsAdmitted(wl) &&
++		!workloadevict.IsEvicted(wl) &&
++		(condition.Status == metav1.ConditionTrue || condition.Reason == kueue.WorkloadWaitForRecovery || condition.Reason == kueue.WorkloadRecovered) {
++		if admittedCond := apimeta.FindStatusCondition(wl.Status.Conditions, kueue.WorkloadAdmitted); admittedCond != nil {
++			nextSecond := admittedCond.LastTransitionTime.Time.Truncate(time.Second).Add(time.Second)
++			if now := r.clock.Now(); now.Before(nextSecond) {
++				requeueAfter = nextSecond.Sub(now)
++			}
++		}
++	}
++	sameTypeAndReason := workload.HasConditionWithTypeAndReason(wl, &condition)
++	if (!stalePodsReady || requeueAfter > 0) && sameTypeAndReason {
+ 		log.V(5).Info("No update for PodsReady condition")
+-		return false, nil
++		return false, requeueAfter, nil
+ 	}
+ 	var prevPodsReadyReason string
+ 	var prevPodsReadyTransitionTime time.Time
+@@ -2821,9 +2839,13 @@ func (r *JobReconciler) reconcilePodsReadyCondition(ctx context.Context, job Gen
+ 		prevPodsReadyReason = prevCond.Reason
+ 		prevPodsReadyTransitionTime = prevCond.LastTransitionTime.Time
+ 	}
+-	err = workload.SetConditionAndUpdate(ctx, r.client, wl, condition.Type, condition.Status, condition.Reason, condition.Message, constants.JobControllerName, r.clock)
++	if stalePodsReady {
++		err = workload.RefreshPodsReadyCondition(ctx, r.client, wl, condition, constants.JobControllerName, r.clock)
++	} else {
++		err = workload.SetConditionAndUpdate(ctx, r.client, wl, condition.Type, condition.Status, condition.Reason, condition.Message, constants.JobControllerName, r.clock)
++	}
+ 	if err != nil {
+-		return false, fmt.Errorf("updating Workload %s PodsReady condition: %w", klog.KObj(wl), err)
++		return false, 0, fmt.Errorf("updating Workload %s PodsReady condition: %w", klog.KObj(wl), err)
+ 	}
+ 	log.V(3).Info("Updated PodsReady condition", "workload", klog.KObj(wl), "reason", condition.Reason, "status", condition.Status)
+ 	// update the metrics only when PodsReady condition status is true and the workload started for the first time.
+@@ -2856,7 +2878,7 @@ func (r *JobReconciler) reconcilePodsReadyCondition(ctx context.Context, job Gen
+ 			}
+ 		}
+ 	}
+-	return true, nil
++	return true, requeueAfter, nil
+ }
+ 
+ func generatePodsReadyCondition(ctx context.Context, c client.Client, job GenericJob, wl *kueue.Workload, clock clock.Clock, podsScheduledTracking bool) metav1.Condition {
+@@ -2875,7 +2897,8 @@ func generatePodsReadyCondition(ctx context.Context, c client.Client, job Generi
+ 			clock)
+ 	}
+ 
+-	podsReadyCond := apimeta.FindStatusCondition(wl.Status.Conditions, kueue.WorkloadPodsReady)
++	admittedAt := apimeta.FindStatusCondition(wl.Status.Conditions, kueue.WorkloadAdmitted).LastTransitionTime.Time
++	podsReadyCond := workload.CurrentPodsReadyCondition(wl, admittedAt)
+ 	podsReady := job.PodsReady(ctx, c, WithWorkload(wl))
+ 	if logV := log.V(5); logV.Enabled() {
+ 		if podsReadyCond != nil {
+@@ -2900,6 +2923,9 @@ func generatePodsReadyCondition(ctx context.Context, c client.Client, job Generi
+ 		return waitForSchedulingOrStartPodsReadyCondition(wl, clock, podsScheduledTracking)
+ 
+ 	case podsReadyCond.Status == metav1.ConditionTrue:
++		if features.Enabled(features.WaitForPodsReadyIgnorePreviousAdmission) && workloadevict.IsEvicted(wl) {
++			return *podsReadyCond
++		}
+ 		return workload.CreatePodsReadyCondition(metav1.ConditionFalse,
+ 			kueue.WorkloadWaitForRecovery,
+ 			waitingForRecoveryMsg,
+diff --git a/pkg/features/kube_features.go b/pkg/features/kube_features.go
+index 5d40542..27984f8 100644
+--- a/pkg/features/kube_features.go
++++ b/pkg/features/kube_features.go
+@@ -1074,6 +1074,12 @@ const (
+ 	// Rejects Workloads with more than one podSetUpdates entry for the same PodSet in one admission check.
+ 	WorkloadValidateUniquePodSetUpdates featuregate.Feature = "WorkloadValidateUniquePodSetUpdates"
+ 
++	// Ignores PodsReady conditions from a previous admission when computing
++	// WaitForPodsReady timeouts and transitions, resets PodsReady to WaitForStart
++	// atomically when releasing quota after eviction, and suppresses WaitForRecovery
++	// transitions while a Workload is evicted.
++	WaitForPodsReadyIgnorePreviousAdmission featuregate.Feature = "WaitForPodsReadyIgnorePreviousAdmission"
++
+ 	// owner: @anguszzzz
+ 	// issue: https://github.com/kubernetes-sigs/kueue/issues/19007
+ 	//
+@@ -1707,6 +1713,10 @@ var defaultVersionedFeatureGates = map[featuregate.Feature]featuregate.Versioned
+ 		{Version: version.MustParse("0.21"), Default: true, PreRelease: featuregate.Beta},
+ 	},
+ 
++	WaitForPodsReadyIgnorePreviousAdmission: {
++		{Version: version.MustParse("0.21"), Default: false, PreRelease: featuregate.Alpha},
++	},
++
+ 	FairSharingPreemptWithinClusterQueueFallback: {
+ 		{Version: version.MustParse("0.21"), Default: true, PreRelease: featuregate.Beta},
+ 	},
+diff --git a/pkg/workload/partial_preemption.go b/pkg/workload/partial_preemption.go
+index 89d102f..7899ea0 100644
+--- a/pkg/workload/partial_preemption.go
++++ b/pkg/workload/partial_preemption.go
+@@ -81,9 +81,18 @@ func isMultiKueueWorker(wl *kueue.Workload) bool {
+ }
+ 
+ func hasReachedPodsReady(wl *kueue.Workload) bool {
+-	cond := meta.FindStatusCondition(wl.Status.Conditions, kueue.WorkloadPodsReady)
+-	return cond == nil ||
+-		cond.Status == metav1.ConditionTrue ||
++	rawCond := meta.FindStatusCondition(wl.Status.Conditions, kueue.WorkloadPodsReady)
++	if rawCond == nil {
++		return true
++	}
++	cond := rawCond
++	if admittedCond := meta.FindStatusCondition(wl.Status.Conditions, kueue.WorkloadAdmitted); admittedCond != nil && admittedCond.Status == metav1.ConditionTrue {
++		cond = CurrentPodsReadyCondition(wl, admittedCond.LastTransitionTime.Time)
++		if cond == nil {
++			return false
++		}
++	}
++	return cond.Status == metav1.ConditionTrue ||
+ 		cond.Reason == kueue.WorkloadWaitForRecovery
+ }
+ 
+diff --git a/pkg/workload/pods_ready_staleness.go b/pkg/workload/pods_ready_staleness.go
+new file mode 100644
+index 0000000..90d7dcc
+--- /dev/null
++++ b/pkg/workload/pods_ready_staleness.go
+@@ -0,0 +1,121 @@
++/*
++Copyright The Kubernetes Authors.
++
++Licensed under the Apache License, Version 2.0 (the "License");
++you may not use this file except in compliance with the License.
++You may obtain a copy of the License at
++
++    http://www.apache.org/licenses/LICENSE-2.0
++
++Unless required by applicable law or agreed to in writing, software
++distributed under the License is distributed on an "AS IS" BASIS,
++WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++See the License for the specific language governing permissions and
++limitations under the License.
++*/
++
++package workload
++
++import (
++	"context"
++	"time"
++
++	apimeta "k8s.io/apimachinery/pkg/api/meta"
++	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
++	"k8s.io/utils/clock"
++	"sigs.k8s.io/controller-runtime/pkg/client"
++
++	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
++	"sigs.k8s.io/kueue/pkg/features"
++	"sigs.k8s.io/kueue/pkg/util/api"
++	workloadpatching "sigs.k8s.io/kueue/pkg/workload/patching"
++)
++
++func isPodsReadyFromPreviousAdmission(cond *metav1.Condition, admittedAt time.Time) bool {
++	if cond == nil || cond.LastTransitionTime.Time.After(admittedAt) {
++		return false
++	}
++	return cond.Status == metav1.ConditionTrue ||
++		cond.Reason == kueue.WorkloadWaitForRecovery ||
++		cond.Reason == kueue.WorkloadRecovered
++}
++
++// CurrentPodsReadyCondition returns the WorkloadPodsReady condition if it applies
++// to the current admission. When WaitForPodsReadyIgnorePreviousAdmission is enabled,
++// a condition with LastTransitionTime at or before admittedAt whose state reflects
++// readiness or recovery from a previous admission (True, WaitForRecovery, or
++// Recovered) is treated as absent.
++func CurrentPodsReadyCondition(wl *kueue.Workload, admittedAt time.Time) *metav1.Condition {
++	cond := apimeta.FindStatusCondition(wl.Status.Conditions, kueue.WorkloadPodsReady)
++	if !features.Enabled(features.WaitForPodsReadyIgnorePreviousAdmission) {
++		return cond
++	}
++	if isPodsReadyFromPreviousAdmission(cond, admittedAt) {
++		return nil
++	}
++	return cond
++}
++
++// IsPodsReadyFromPreviousAdmission reports whether an admitted Workload carries a
++// WorkloadPodsReady condition left over from a previous admission.
++func IsPodsReadyFromPreviousAdmission(wl *kueue.Workload) bool {
++	if !features.Enabled(features.WaitForPodsReadyIgnorePreviousAdmission) || !IsAdmitted(wl) {
++		return false
++	}
++	admittedCond := apimeta.FindStatusCondition(wl.Status.Conditions, kueue.WorkloadAdmitted)
++	if admittedCond == nil {
++		return false
++	}
++	return isPodsReadyFromPreviousAdmission(
++		apimeta.FindStatusCondition(wl.Status.Conditions, kueue.WorkloadPodsReady),
++		admittedCond.LastTransitionTime.Time,
++	)
++}
++
++// ResetPodsReadyConditionOnEviction sets WorkloadPodsReady to False/WaitForStart in
++// the same status mutation that releases quota after eviction when
++// WaitForPodsReadyIgnorePreviousAdmission is enabled and the Workload already has a
++// WorkloadPodsReady condition.
++func ResetPodsReadyConditionOnEviction(wl *kueue.Workload, now time.Time) bool {
++	if !features.Enabled(features.WaitForPodsReadyIgnorePreviousAdmission) {
++		return false
++	}
++	if apimeta.FindStatusCondition(wl.Status.Conditions, kueue.WorkloadPodsReady) == nil {
++		return false
++	}
++	return apimeta.SetStatusCondition(&wl.Status.Conditions, metav1.Condition{
++		Type:               kueue.WorkloadPodsReady,
++		Status:             metav1.ConditionFalse,
++		ObservedGeneration: wl.Generation,
++		LastTransitionTime: metav1.NewTime(now),
++		Reason:             kueue.WorkloadWaitForStart,
++		Message:            PodsNotReadyMessage,
++	})
++}
++
++// RefreshPodsReadyCondition updates WorkloadPodsReady and refreshes its
++// LastTransitionTime even when the condition status did not change, so a stale
++// True condition from a previous admission receives a timestamp in the current
++// admission.
++func RefreshPodsReadyCondition(
++	ctx context.Context,
++	c client.Client,
++	wl *kueue.Workload,
++	condition metav1.Condition,
++	managerPrefix string,
++	clk clock.Clock,
++) error {
++	condition.ObservedGeneration = wl.Generation
++	condition.LastTransitionTime = metav1.NewTime(clk.Now())
++	condition.Message = api.TruncateConditionMessage(condition.Message)
++	return workloadpatching.PatchStatus(ctx, c, wl, client.FieldOwner(managerPrefix+"-"+condition.Type), func(wl *kueue.Workload) (bool, error) {
++		if existing := apimeta.FindStatusCondition(wl.Status.Conditions, condition.Type); existing != nil && existing.Status == condition.Status {
++			existing.Reason = condition.Reason
++			existing.Message = condition.Message
++			existing.ObservedGeneration = condition.ObservedGeneration
++			existing.LastTransitionTime = condition.LastTransitionTime
++			return true, nil
++		}
++		return apimeta.SetStatusCondition(&wl.Status.Conditions, condition), nil
++	})
++}
+diff --git a/pkg/workload/workload.go b/pkg/workload/workload.go
+index 6c8cb0c..b6faecb 100644
+--- a/pkg/workload/workload.go
++++ b/pkg/workload/workload.go
+@@ -965,6 +965,9 @@ func ReleaseQuotaAfterEviction(wl *kueue.Workload, evCond *metav1.Condition, req
+ 	if UnsetQuotaReservationWithCondition(wl, reason, evCond.Message, now) {
+ 		updated = true
+ 	}
++	if ResetPodsReadyConditionOnEviction(wl, now) {
++		updated = true
++	}
+ 	return updated
+ }
+ 
+diff --git a/pkg/controller/core/workload_controller_podsready_staleness_test.go b/pkg/controller/core/workload_controller_podsready_staleness_test.go
+new file mode 100644
+index 0000000..abc5103
+--- /dev/null
++++ b/pkg/controller/core/workload_controller_podsready_staleness_test.go
+@@ -0,0 +1,206 @@
++/*
++Copyright The Kubernetes Authors.
++
++Licensed under the Apache License, Version 2.0 (the "License");
++you may not use this file except in compliance with the License.
++You may obtain a copy of the License at
++
++    http://www.apache.org/licenses/LICENSE-2.0
++
++Unless required by applicable law or agreed to in writing, software
++distributed under the License is distributed on an "AS IS" BASIS,
++WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++See the License for the specific language governing permissions and
++limitations under the License.
++*/
++
++package core
++
++import (
++	"testing"
++	"time"
++
++	batchv1 "k8s.io/api/batch/v1"
++	apimeta "k8s.io/apimachinery/pkg/api/meta"
++	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
++	"k8s.io/component-base/featuregate"
++	testingclock "k8s.io/utils/clock/testing"
++	"sigs.k8s.io/controller-runtime/pkg/reconcile"
++
++	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
++	"sigs.k8s.io/kueue/pkg/features"
++	utiltesting "sigs.k8s.io/kueue/pkg/util/testing"
++	utiltestingapi "sigs.k8s.io/kueue/pkg/util/testing/v1beta2"
++)
++
++func TestAdmittedNotReadyWorkloadIgnoresPreviousAdmission(t *testing.T) {
++	admittedAt := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
++	now := admittedAt.Add(5 * time.Minute)
++	startTimeout := 30 * time.Minute
++	recoveryTimeout := 5 * time.Minute
++
++	cases := map[string]struct {
++		gateEnabled         bool
++		now                 time.Time
++		podsReadyCond       metav1.Condition
++		wantUnderlyingCause kueue.EvictionUnderlyingCause
++		wantRecheckAfter    time.Duration
++	}{
++		"gate enabled: WaitForRecovery at T-2s is treated as WaitForStart from admittedAt and not evicted at T+5m": {
++			gateEnabled: true,
++			now:         now,
++			podsReadyCond: metav1.Condition{
++				Type:               kueue.WorkloadPodsReady,
++				Status:             metav1.ConditionFalse,
++				Reason:             kueue.WorkloadWaitForRecovery,
++				LastTransitionTime: metav1.NewTime(admittedAt.Add(-2 * time.Second)),
++			},
++			wantUnderlyingCause: kueue.WorkloadWaitForStart,
++			wantRecheckAfter:    25 * time.Minute,
++		},
++		"gate enabled: WaitForRecovery at exact admission timestamp is treated as WaitForStart from admittedAt": {
++			gateEnabled: true,
++			now:         now,
++			podsReadyCond: metav1.Condition{
++				Type:               kueue.WorkloadPodsReady,
++				Status:             metav1.ConditionFalse,
++				Reason:             kueue.WorkloadWaitForRecovery,
++				LastTransitionTime: metav1.NewTime(admittedAt),
++			},
++			wantUnderlyingCause: kueue.WorkloadWaitForStart,
++			wantRecheckAfter:    25 * time.Minute,
++		},
++		"gate enabled: True condition at T-2s is treated as WaitForStart from admittedAt": {
++			gateEnabled: true,
++			now:         now,
++			podsReadyCond: metav1.Condition{
++				Type:               kueue.WorkloadPodsReady,
++				Status:             metav1.ConditionTrue,
++				Reason:             kueue.WorkloadStarted,
++				LastTransitionTime: metav1.NewTime(admittedAt.Add(-2 * time.Second)),
++			},
++			wantUnderlyingCause: kueue.WorkloadWaitForStart,
++			wantRecheckAfter:    25 * time.Minute,
++		},
++		"gate enabled: genuine loss of readiness after current admission still evicts after recoveryTimeout": {
++			gateEnabled: true,
++			now:         admittedAt.Add(6 * time.Minute),
++			podsReadyCond: metav1.Condition{
++				Type:               kueue.WorkloadPodsReady,
++				Status:             metav1.ConditionFalse,
++				Reason:             kueue.WorkloadWaitForRecovery,
++				LastTransitionTime: metav1.NewTime(admittedAt.Add(time.Minute)),
++			},
++			wantUnderlyingCause: kueue.WorkloadWaitForRecovery,
++			wantRecheckAfter:    0,
++		},
++		"gate enabled: genuine PodsReady=True after current admission is not timed out": {
++			gateEnabled: true,
++			now:         now,
++			podsReadyCond: metav1.Condition{
++				Type:               kueue.WorkloadPodsReady,
++				Status:             metav1.ConditionTrue,
++				Reason:             kueue.WorkloadStarted,
++				LastTransitionTime: metav1.NewTime(admittedAt.Add(10 * time.Second)),
++			},
++			wantUnderlyingCause: "",
++			wantRecheckAfter:    0,
++		},
++		"gate disabled: reproduces upstream WaitForRecovery timeout at T+5m from T-2s": {
++			gateEnabled: false,
++			now:         now,
++			podsReadyCond: metav1.Condition{
++				Type:               kueue.WorkloadPodsReady,
++				Status:             metav1.ConditionFalse,
++				Reason:             kueue.WorkloadWaitForRecovery,
++				LastTransitionTime: metav1.NewTime(admittedAt.Add(-2 * time.Second)),
++			},
++			wantUnderlyingCause: kueue.WorkloadWaitForRecovery,
++			wantRecheckAfter:    0,
++		},
++	}
++
++	for name, tc := range cases {
++		t.Run(name, func(t *testing.T) {
++			features.SetFeatureGateDuringTest(t, features.WaitForPodsReadyIgnorePreviousAdmission, tc.gateEnabled)
++			ctx, _ := utiltesting.ContextWithLog(t)
++			wRec := WorkloadReconciler{
++				clock: testingclock.NewFakeClock(tc.now),
++				waitForPodsReady: &waitForPodsReadyConfig{
++					timeout:         startTimeout,
++					recoveryTimeout: &recoveryTimeout,
++				},
++			}
++			wl := utiltestingapi.MakeWorkload("wl", "ns").
++				ReserveQuotaAt(utiltestingapi.MakeAdmission("cq").Obj(), admittedAt).
++				AdmittedAt(true, admittedAt).
++				Condition(tc.podsReadyCond).
++				Obj()
++
++			gotCause, gotRecheck := wRec.admittedNotReadyWorkload(ctx, wl)
++			if gotCause != tc.wantUnderlyingCause || gotRecheck != tc.wantRecheckAfter {
++				t.Errorf("admittedNotReadyWorkload() = (%q, %s), want (%q, %s)",
++					gotCause, gotRecheck, tc.wantUnderlyingCause, tc.wantRecheckAfter)
++			}
++		})
++	}
++}
++
++func TestReconcileStaleWaitForRecoveryNotEvictedAtRecoveryTimeout(t *testing.T) {
++	admittedAt := time.Now().Truncate(time.Second)
++	now := admittedAt.Add(5 * time.Minute)
++	fakeClock := testingclock.NewFakeClock(now)
++	recoveryTimeout := 5 * time.Minute
++
++	timeoutConfig := &waitForPodsReadyConfig{
++		timeout:                     30 * time.Minute,
++		recoveryTimeout:             &recoveryTimeout,
++		requeuingBackoffLimitCount:  new(int32(3)),
++		requeuingBackoffBaseSeconds: 10,
++		requeuingBackoffJitter:      0,
++		requeuingBackoffMaxDuration: time.Hour,
++	}
++
++	staleWl := utiltestingapi.MakeWorkload("wl", "ns").
++		ControllerReference(batchv1.SchemeGroupVersion.WithKind("Job"), "owner", "owner-uid").
++		ReserveQuotaAt(utiltestingapi.MakeAdmission("cq").Obj(), admittedAt).
++		AdmittedAt(true, admittedAt).
++		Condition(metav1.Condition{
++			Type:               kueue.WorkloadPodsReady,
++			Status:             metav1.ConditionFalse,
++			Reason:             kueue.WorkloadWaitForRecovery,
++			Message:            "At least one pod has failed, waiting for recovery",
++			LastTransitionTime: metav1.NewTime(admittedAt.Add(-2 * time.Second)),
++		})
++
++	cases := map[string]reconcileTestCase{
++		"gate enabled: does not evict at T+5m and requeues for remaining start timeout": {
++			featureGates: map[featuregate.Feature]bool{
++				features.WaitForPodsReadyIgnorePreviousAdmission: true,
++			},
++			reconcilerOpts: []Option{WithWaitForPodsReady(timeoutConfig)},
++			workload:       staleWl.Clone().Obj(),
++			wantWorkload:   staleWl.Clone().Obj(),
++			wantResult:     reconcile.Result{RequeueAfter: 25 * time.Minute},
++		},
++	}
++	runReconcileTestCases(t, cases, fakeClock)
++
++	// Verify gate disabled reproduces upstream eviction at T+5m.
++	t.Run("gate disabled: evicts at T+5m with WaitForRecovery", func(t *testing.T) {
++		features.SetFeatureGateDuringTest(t, features.WaitForPodsReadyIgnorePreviousAdmission, false)
++		ctx, _ := utiltesting.ContextWithLog(t)
++		r := WorkloadReconciler{
++			clock:            fakeClock,
++			waitForPodsReady: timeoutConfig,
++		}
++		wl := staleWl.Clone().Obj()
++		cause, recheck := r.admittedNotReadyWorkload(ctx, wl)
++		if cause != kueue.WorkloadWaitForRecovery || recheck != 0 {
++			t.Fatalf("expected WaitForRecovery timeout with recheck=0, got (%q, %s)", cause, recheck)
++		}
++		if apimeta.IsStatusConditionTrue(wl.Status.Conditions, kueue.WorkloadEvicted) {
++			t.Fatalf("unexpected pre-evicted condition")
++		}
++	})
++}
+diff --git a/pkg/controller/jobframework/reconciler_podsready_staleness_test.go b/pkg/controller/jobframework/reconciler_podsready_staleness_test.go
+new file mode 100644
+index 0000000..f904e71
+--- /dev/null
++++ b/pkg/controller/jobframework/reconciler_podsready_staleness_test.go
+@@ -0,0 +1,438 @@
++/*
++Copyright The Kubernetes Authors.
++
++Licensed under the Apache License, Version 2.0 (the "License");
++you may not use this file except in compliance with the License.
++You may obtain a copy of the License at
++
++    http://www.apache.org/licenses/LICENSE-2.0
++
++Unless required by applicable law or agreed to in writing, software
++distributed under the License is distributed on an "AS IS" BASIS,
++WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++See the License for the specific language governing permissions and
++limitations under the License.
++*/
++
++package jobframework_test
++
++import (
++	"context"
++	"testing"
++	"time"
++
++	"github.com/google/go-cmp/cmp"
++	"github.com/google/go-cmp/cmp/cmpopts"
++	batchv1 "k8s.io/api/batch/v1"
++	corev1 "k8s.io/api/core/v1"
++	apimeta "k8s.io/apimachinery/pkg/api/meta"
++	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
++	"k8s.io/apimachinery/pkg/runtime"
++	"k8s.io/component-base/featuregate"
++	testingclock "k8s.io/utils/clock/testing"
++	controllerruntime "sigs.k8s.io/controller-runtime"
++	"sigs.k8s.io/controller-runtime/pkg/client"
++	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
++
++	configapi "sigs.k8s.io/kueue/apis/config/v1beta2"
++	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
++	schdcache "sigs.k8s.io/kueue/pkg/cache/scheduler"
++	"sigs.k8s.io/kueue/pkg/controller/constants"
++	"sigs.k8s.io/kueue/pkg/controller/core/indexer"
++	. "sigs.k8s.io/kueue/pkg/controller/jobframework"
++	"sigs.k8s.io/kueue/pkg/controller/jobs/job"
++	"sigs.k8s.io/kueue/pkg/features"
++	utiltesting "sigs.k8s.io/kueue/pkg/util/testing"
++	utiltestingapi "sigs.k8s.io/kueue/pkg/util/testing/v1beta2"
++	testingjob "sigs.k8s.io/kueue/pkg/util/testingjobs/job"
++	"sigs.k8s.io/kueue/pkg/workload"
++)
++
++func TestReconcilePodsReadyPreviousAdmission(t *testing.T) {
++	const (
++		jobName          = "test-job"
++		testLocalQueue   = kueue.LocalQueueName("default-lq")
++		waitingForRecMsg = "At least one pod has failed, waiting for recovery"
++		readyMsg         = "All pods reached readiness and the workload is running"
++	)
++	testGVK := batchv1.SchemeGroupVersion.WithKind("Job")
++	admittedAt := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
++	now := admittedAt.Add(10 * time.Second)
++
++	makeWorkload := func(conds ...metav1.Condition) *kueue.Workload {
++		wb := utiltestingapi.MakeWorkload("job-"+jobName, metav1.NamespaceDefault).
++			Finalizers(kueue.ResourceInUseFinalizerName).
++			Label(constants.JobUIDLabel, jobName).
++			ControllerReference(testGVK, jobName, jobName).
++			Queue(testLocalQueue).
++			PodSets(*utiltestingapi.MakePodSet("main", 1).Obj()).
++			Admission(&kueue.Admission{ClusterQueue: "default-cq"}).
++			AdmittedAt(true, admittedAt)
++		for _, c := range conds {
++			wb = wb.Condition(c)
++		}
++		return wb.Obj()
++	}
++
++	makeJob := func(ready int32, suspend bool) *job.Job {
++		return (*job.Job)(
++			testingjob.MakeJob(jobName, metav1.NamespaceDefault).
++				UID(jobName).
++				Label(constants.QueueLabel, string(testLocalQueue)).
++				Parallelism(1).
++				Suspend(suspend).
++				Containers(corev1.Container{Name: "c", Resources: corev1.ResourceRequirements{Requests: make(corev1.ResourceList)}}).
++				Ready(ready).
++				Obj(),
++		)
++	}
++
++	testCases := map[string]struct {
++		features                map[featuregate.Feature]bool
++		workload                *kueue.Workload
++		job                     *job.Job
++		wantPodCondition        *metav1.Condition
++		wantRefreshedTimestamp  bool
++	}{
++		"gate enabled: True condition older than Admitted does not become WaitForRecovery": {
++			features: map[featuregate.Feature]bool{
++				features.WaitForPodsReadyIgnorePreviousAdmission: true,
++			},
++			workload: makeWorkload(metav1.Condition{
++				Type:               kueue.WorkloadPodsReady,
++				Status:             metav1.ConditionTrue,
++				Reason:             kueue.WorkloadStarted,
++				Message:            readyMsg,
++				LastTransitionTime: metav1.NewTime(admittedAt.Add(-2 * time.Second)),
++			}),
++			job: makeJob(0, false),
++			wantPodCondition: &metav1.Condition{
++				Type:    kueue.WorkloadPodsReady,
++				Status:  metav1.ConditionFalse,
++				Reason:  kueue.WorkloadWaitForStart,
++				Message: workload.PodsNotReadyMessage,
++			},
++		},
++		"gate enabled: WaitForRecovery older than Admitted resets to WaitForStart": {
++			features: map[featuregate.Feature]bool{
++				features.WaitForPodsReadyIgnorePreviousAdmission: true,
++			},
++			workload: makeWorkload(metav1.Condition{
++				Type:               kueue.WorkloadPodsReady,
++				Status:             metav1.ConditionFalse,
++				Reason:             kueue.WorkloadWaitForRecovery,
++				Message:            waitingForRecMsg,
++				LastTransitionTime: metav1.NewTime(admittedAt.Add(-2 * time.Second)),
++			}),
++			job: makeJob(0, false),
++			wantPodCondition: &metav1.Condition{
++				Type:    kueue.WorkloadPodsReady,
++				Status:  metav1.ConditionFalse,
++				Reason:  kueue.WorkloadWaitForStart,
++				Message: workload.PodsNotReadyMessage,
++			},
++		},
++		"gate enabled: WaitForRecovery at exact admission timestamp resets to WaitForStart": {
++			features: map[featuregate.Feature]bool{
++				features.WaitForPodsReadyIgnorePreviousAdmission: true,
++			},
++			workload: makeWorkload(metav1.Condition{
++				Type:               kueue.WorkloadPodsReady,
++				Status:             metav1.ConditionFalse,
++				Reason:             kueue.WorkloadWaitForRecovery,
++				Message:            waitingForRecMsg,
++				LastTransitionTime: metav1.NewTime(admittedAt),
++			}),
++			job: makeJob(0, false),
++			wantPodCondition: &metav1.Condition{
++				Type:    kueue.WorkloadPodsReady,
++				Status:  metav1.ConditionFalse,
++				Reason:  kueue.WorkloadWaitForStart,
++				Message: workload.PodsNotReadyMessage,
++			},
++		},
++		"gate enabled: stale True condition refreshes timestamp to current admission when new pods are ready": {
++			features: map[featuregate.Feature]bool{
++				features.WaitForPodsReadyIgnorePreviousAdmission: true,
++			},
++			workload: makeWorkload(metav1.Condition{
++				Type:               kueue.WorkloadPodsReady,
++				Status:             metav1.ConditionTrue,
++				Reason:             kueue.WorkloadStarted,
++				Message:            readyMsg,
++				LastTransitionTime: metav1.NewTime(admittedAt.Add(-2 * time.Second)),
++			}),
++			job: makeJob(1, false),
++			wantPodCondition: &metav1.Condition{
++				Type:    kueue.WorkloadPodsReady,
++				Status:  metav1.ConditionTrue,
++				Reason:  kueue.WorkloadStarted,
++				Message: readyMsg,
++			},
++			wantRefreshedTimestamp: true,
++		},
++		"gate enabled: does not emit WaitForRecovery while Evicted is True": {
++			features: map[featuregate.Feature]bool{
++				features.WaitForPodsReadyIgnorePreviousAdmission: true,
++			},
++			workload: makeWorkload(
++				metav1.Condition{
++					Type:               kueue.WorkloadPodsReady,
++					Status:             metav1.ConditionTrue,
++					Reason:             kueue.WorkloadStarted,
++					Message:            readyMsg,
++					LastTransitionTime: metav1.NewTime(admittedAt.Add(time.Second)),
++				},
++				metav1.Condition{
++					Type:               kueue.WorkloadEvicted,
++					Status:             metav1.ConditionTrue,
++					Reason:             kueue.WorkloadEvictedByPreemption,
++					Message:            "Preempted",
++					LastTransitionTime: metav1.NewTime(admittedAt.Add(5 * time.Second)),
++				},
++			),
++			// Job is not yet stopped (suspend=false, active=1) so clearAdmissionAfterEviction does not run in this reconcile.
++			job: (*job.Job)(
++				testingjob.MakeJob(jobName, metav1.NamespaceDefault).
++					UID(jobName).
++					Label(constants.QueueLabel, string(testLocalQueue)).
++					Parallelism(1).
++					Suspend(false).
++					Active(1).
++					Containers(corev1.Container{Name: "c", Resources: corev1.ResourceRequirements{Requests: make(corev1.ResourceList)}}).
++					Ready(0).
++					Obj(),
++			),
++			wantPodCondition: &metav1.Condition{
++				Type:    kueue.WorkloadPodsReady,
++				Status:  metav1.ConditionTrue,
++				Reason:  kueue.WorkloadStarted,
++				Message: readyMsg,
++			},
++		},
++		"gate enabled: genuine loss of readiness after current admission transitions to WaitForRecovery": {
++			features: map[featuregate.Feature]bool{
++				features.WaitForPodsReadyIgnorePreviousAdmission: true,
++			},
++			workload: makeWorkload(metav1.Condition{
++				Type:               kueue.WorkloadPodsReady,
++				Status:             metav1.ConditionTrue,
++				Reason:             kueue.WorkloadStarted,
++				Message:            readyMsg,
++				LastTransitionTime: metav1.NewTime(admittedAt.Add(time.Second)),
++			}),
++			job: makeJob(0, false),
++			wantPodCondition: &metav1.Condition{
++				Type:    kueue.WorkloadPodsReady,
++				Status:  metav1.ConditionFalse,
++				Reason:  kueue.WorkloadWaitForRecovery,
++				Message: waitingForRecMsg,
++			},
++		},
++		"gate disabled: True condition older than Admitted becomes WaitForRecovery as upstream": {
++			features: map[featuregate.Feature]bool{
++				features.WaitForPodsReadyIgnorePreviousAdmission: false,
++			},
++			workload: makeWorkload(metav1.Condition{
++				Type:               kueue.WorkloadPodsReady,
++				Status:             metav1.ConditionTrue,
++				Reason:             kueue.WorkloadStarted,
++				Message:            readyMsg,
++				LastTransitionTime: metav1.NewTime(admittedAt.Add(-2 * time.Second)),
++			}),
++			job: makeJob(0, false),
++			wantPodCondition: &metav1.Condition{
++				Type:    kueue.WorkloadPodsReady,
++				Status:  metav1.ConditionFalse,
++				Reason:  kueue.WorkloadWaitForRecovery,
++				Message: waitingForRecMsg,
++			},
++		},
++		"gate disabled: emits WaitForRecovery while Evicted is True as upstream": {
++			features: map[featuregate.Feature]bool{
++				features.WaitForPodsReadyIgnorePreviousAdmission: false,
++			},
++			workload: makeWorkload(
++				metav1.Condition{
++					Type:               kueue.WorkloadPodsReady,
++					Status:             metav1.ConditionTrue,
++					Reason:             kueue.WorkloadStarted,
++					Message:            readyMsg,
++					LastTransitionTime: metav1.NewTime(admittedAt.Add(time.Second)),
++				},
++				metav1.Condition{
++					Type:               kueue.WorkloadEvicted,
++					Status:             metav1.ConditionTrue,
++					Reason:             kueue.WorkloadEvictedByPreemption,
++					Message:            "Preempted",
++					LastTransitionTime: metav1.NewTime(admittedAt.Add(5 * time.Second)),
++				},
++			),
++			job: (*job.Job)(
++				testingjob.MakeJob(jobName, metav1.NamespaceDefault).
++					UID(jobName).
++					Label(constants.QueueLabel, string(testLocalQueue)).
++					Parallelism(1).
++					Suspend(false).
++					Active(1).
++					Containers(corev1.Container{Name: "c", Resources: corev1.ResourceRequirements{Requests: make(corev1.ResourceList)}}).
++					Ready(0).
++					Obj(),
++			),
++			wantPodCondition: &metav1.Condition{
++				Type:    kueue.WorkloadPodsReady,
++				Status:  metav1.ConditionFalse,
++				Reason:  kueue.WorkloadWaitForRecovery,
++				Message: waitingForRecMsg,
++			},
++		},
++	}
++
++	for name, tc := range testCases {
++		t.Run(name, func(t *testing.T) {
++			features.SetFeatureGatesDuringTest(t, tc.features)
++			ctx, _ := utiltesting.ContextWithLog(t)
++			managedNamespace := utiltesting.MakeNamespaceWrapper(metav1.NamespaceDefault).
++				Label("managed-by-kueue", "true").
++				Obj()
++			cl := utiltesting.NewClientBuilder(batchv1.AddToScheme, kueue.AddToScheme).
++				WithObjects(tc.workload, tc.job.Object(), managedNamespace).
++				WithStatusSubresource(&kueue.Workload{}, tc.job.Object()).
++				WithIndex(&kueue.Workload{}, indexer.OwnerReferenceIndexKey(testGVK), indexer.WorkloadOwnerIndexFunc(testGVK)).
++				WithIndex(&kueue.Workload{}, indexer.WorkloadSliceNameKey, indexer.IndexWorkloadSliceName).
++				WithInterceptorFuncs(interceptor.Funcs{
++					SubResourceApply: func(ctx context.Context, client client.Client, subResourceName string, applyConf runtime.ApplyConfiguration, opts ...client.SubResourceApplyOption) error {
++						return utiltesting.TreatSSAAsStrategicMergeForApplyConfiguration(ctx, client, subResourceName, applyConf, opts...)
++					},
++				}).
++				Build()
++
++			r := NewReconciler(
++				cl,
++				&utiltesting.EventRecorder{},
++				WithClock(testingclock.NewFakeClock(now)),
++				WithWaitForPodsReady(&configapi.WaitForPodsReady{}),
++				WithCache(schdcache.New(cl)),
++			)
++			if _, err := r.ReconcileGenericJob(ctx, controllerruntime.Request{
++				Name:      tc.job.Object().GetName(),
++				Namespace: tc.job.Object().GetNamespace(),
++			}, tc.job); err != nil {
++				t.Fatalf("unexpected reconcile error: %v", err)
++			}
++
++			var gotWl kueue.Workload
++			if err := cl.Get(ctx, client.ObjectKeyFromObject(tc.workload), &gotWl); err != nil {
++				t.Fatalf("failed to get workload: %v", err)
++			}
++			gotCond := apimeta.FindStatusCondition(gotWl.Status.Conditions, kueue.WorkloadPodsReady)
++			if diff := cmp.Diff(tc.wantPodCondition, gotCond, cmpopts.IgnoreFields(metav1.Condition{}, "LastTransitionTime", "ObservedGeneration")); diff != "" {
++				t.Errorf("unexpected PodsReady condition (-want,+got):\n%s", diff)
++			}
++			if tc.wantRefreshedTimestamp {
++				if gotCond == nil || !gotCond.LastTransitionTime.Time.After(admittedAt) {
++					t.Errorf("expected refreshed LastTransitionTime > %v, got %v", admittedAt, gotCond)
++				}
++			}
++		})
++	}
++}
++
++func TestReconcilePodsReadySameSecondRequeueAndRefresh(t *testing.T) {
++	features.SetFeatureGateDuringTest(t, features.WaitForPodsReadyIgnorePreviousAdmission, true)
++	ctx, _ := utiltesting.ContextWithLog(t)
++
++	admittedAt := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
++	sameSecondNow := admittedAt.Add(200 * time.Millisecond)
++	fakeClock := testingclock.NewFakeClock(sameSecondNow)
++
++	const (
++		jobName        = "test-job-same-second"
++		testLocalQueue = "test-lq"
++	)
++	testGVK := batchv1.SchemeGroupVersion.WithKind("Job")
++	wl := utiltestingapi.MakeWorkload(jobName, metav1.NamespaceDefault).
++		ControllerReference(testGVK, jobName, jobName).
++		ReserveQuotaAt(utiltestingapi.MakeAdmission("cq").Obj(), admittedAt).
++		AdmittedAt(true, admittedAt).
++		Condition(metav1.Condition{
++			Type:               kueue.WorkloadPodsReady,
++			Status:             metav1.ConditionFalse,
++			Reason:             kueue.WorkloadWaitForStart,
++			Message:            workload.PodsNotReadyMessage,
++			LastTransitionTime: metav1.NewTime(admittedAt),
++		}).
++		Obj()
++	j := (*job.Job)(
++		testingjob.MakeJob(jobName, metav1.NamespaceDefault).
++			UID(jobName).
++			Label(constants.QueueLabel, string(testLocalQueue)).
++			Parallelism(1).
++			Suspend(false).
++			Containers(corev1.Container{Name: "c", Resources: corev1.ResourceRequirements{Requests: make(corev1.ResourceList)}}).
++			Ready(1).
++			Obj(),
++	)
++	managedNamespace := utiltesting.MakeNamespaceWrapper(metav1.NamespaceDefault).
++		Label("managed-by-kueue", "true").
++		Obj()
++	cl := utiltesting.NewClientBuilder(batchv1.AddToScheme, kueue.AddToScheme).
++		WithObjects(wl, j.Object(), managedNamespace).
++		WithStatusSubresource(&kueue.Workload{}, j.Object()).
++		WithIndex(&kueue.Workload{}, indexer.OwnerReferenceIndexKey(testGVK), indexer.WorkloadOwnerIndexFunc(testGVK)).
++		WithIndex(&kueue.Workload{}, indexer.WorkloadSliceNameKey, indexer.IndexWorkloadSliceName).
++		WithInterceptorFuncs(interceptor.Funcs{
++			SubResourceApply: func(ctx context.Context, client client.Client, subResourceName string, applyConf runtime.ApplyConfiguration, opts ...client.SubResourceApplyOption) error {
++				return utiltesting.TreatSSAAsStrategicMergeForApplyConfiguration(ctx, client, subResourceName, applyConf, opts...)
++			},
++		}).
++		Build()
++
++	r := NewReconciler(
++		cl,
++		&utiltesting.EventRecorder{},
++		WithClock(fakeClock),
++		WithWaitForPodsReady(&configapi.WaitForPodsReady{}),
++		WithCache(schdcache.New(cl)),
++	)
++	req := controllerruntime.Request{Name: j.Object().GetName(), Namespace: j.Object().GetNamespace()}
++
++	res, err := r.ReconcileGenericJob(ctx, req, j)
++	if err != nil {
++		t.Fatalf("unexpected reconcile error: %v", err)
++	}
++	if res.RequeueAfter != 800*time.Millisecond {
++		t.Fatalf("expected RequeueAfter=800ms when PodsReady=True is written in admission second, got %v", res.RequeueAfter)
++	}
++
++	// Simulate Kubernetes second-granularity truncation on stored LastTransitionTime.
++	var stored kueue.Workload
++	if err := cl.Get(ctx, client.ObjectKeyFromObject(wl), &stored); err != nil {
++		t.Fatalf("failed to get workload: %v", err)
++	}
++	cond := apimeta.FindStatusCondition(stored.Status.Conditions, kueue.WorkloadPodsReady)
++	if cond == nil || cond.Status != metav1.ConditionTrue {
++		t.Fatalf("expected PodsReady=True, got %+v", cond)
++	}
++	cond.LastTransitionTime = metav1.NewTime(admittedAt)
++	if err := cl.Status().Update(ctx, &stored); err != nil {
++		t.Fatalf("failed to truncate condition time: %v", err)
++	}
++
++	// Advance clock to the next second and verify the refresh stamps LastTransitionTime > admittedAt.
++	fakeClock.SetTime(admittedAt.Add(time.Second))
++	res, err = r.ReconcileGenericJob(ctx, req, j)
++	if err != nil {
++		t.Fatalf("unexpected reconcile error on refresh: %v", err)
++	}
++	if res.RequeueAfter != 0 {
++		t.Fatalf("expected RequeueAfter=0 after refresh, got %v", res.RequeueAfter)
++	}
++	if err := cl.Get(ctx, client.ObjectKeyFromObject(wl), &stored); err != nil {
++		t.Fatalf("failed to get workload after refresh: %v", err)
++	}
++	cond = apimeta.FindStatusCondition(stored.Status.Conditions, kueue.WorkloadPodsReady)
++	if cond == nil || !cond.LastTransitionTime.Time.After(admittedAt) {
++		t.Fatalf("expected refreshed LastTransitionTime > %v, got %+v", admittedAt, cond)
++	}
++}
+diff --git a/pkg/workload/pods_ready_staleness_test.go b/pkg/workload/pods_ready_staleness_test.go
+new file mode 100644
+index 0000000..4d1a868
+--- /dev/null
++++ b/pkg/workload/pods_ready_staleness_test.go
+@@ -0,0 +1,387 @@
++/*
++Copyright The Kubernetes Authors.
++
++Licensed under the Apache License, Version 2.0 (the "License");
++you may not use this file except in compliance with the License.
++You may obtain a copy of the License at
++
++    http://www.apache.org/licenses/LICENSE-2.0
++
++Unless required by applicable law or agreed to in writing, software
++distributed under the License is distributed on an "AS IS" BASIS,
++WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++See the License for the specific language governing permissions and
++limitations under the License.
++*/
++
++package workload
++
++import (
++	"testing"
++	"time"
++
++	corev1 "k8s.io/api/core/v1"
++	apimeta "k8s.io/apimachinery/pkg/api/meta"
++	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
++	"k8s.io/component-base/featuregate"
++
++	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
++	"sigs.k8s.io/kueue/pkg/constants"
++	"sigs.k8s.io/kueue/pkg/features"
++	utiltestingapi "sigs.k8s.io/kueue/pkg/util/testing/v1beta2"
++)
++
++func TestCurrentPodsReadyCondition(t *testing.T) {
++	admittedAt := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
++
++	cases := map[string]struct {
++		gateEnabled bool
++		cond        *metav1.Condition
++		wantNil     bool
++	}{
++		"gate enabled: WaitForRecovery before admission is ignored": {
++			gateEnabled: true,
++			cond: &metav1.Condition{
++				Type:               kueue.WorkloadPodsReady,
++				Status:             metav1.ConditionFalse,
++				Reason:             kueue.WorkloadWaitForRecovery,
++				LastTransitionTime: metav1.NewTime(admittedAt.Add(-2 * time.Second)),
++			},
++			wantNil: true,
++		},
++		"gate enabled: True before admission is ignored": {
++			gateEnabled: true,
++			cond: &metav1.Condition{
++				Type:               kueue.WorkloadPodsReady,
++				Status:             metav1.ConditionTrue,
++				Reason:             kueue.WorkloadStarted,
++				LastTransitionTime: metav1.NewTime(admittedAt.Add(-2 * time.Second)),
++			},
++			wantNil: true,
++		},
++		"gate enabled: Recovered before admission is ignored": {
++			gateEnabled: true,
++			cond: &metav1.Condition{
++				Type:               kueue.WorkloadPodsReady,
++				Status:             metav1.ConditionTrue,
++				Reason:             kueue.WorkloadRecovered,
++				LastTransitionTime: metav1.NewTime(admittedAt.Add(-5 * time.Second)),
++			},
++			wantNil: true,
++		},
++		"gate enabled: WaitForStart before admission is kept": {
++			gateEnabled: true,
++			cond: &metav1.Condition{
++				Type:               kueue.WorkloadPodsReady,
++				Status:             metav1.ConditionFalse,
++				Reason:             kueue.WorkloadWaitForStart,
++				LastTransitionTime: metav1.NewTime(admittedAt.Add(-2 * time.Second)),
++			},
++			wantNil: false,
++		},
++		"gate enabled: WaitForRecovery at admission timestamp is ignored": {
++			gateEnabled: true,
++			cond: &metav1.Condition{
++				Type:               kueue.WorkloadPodsReady,
++				Status:             metav1.ConditionFalse,
++				Reason:             kueue.WorkloadWaitForRecovery,
++				LastTransitionTime: metav1.NewTime(admittedAt),
++			},
++			wantNil: true,
++		},
++		"gate enabled: True at admission timestamp is ignored": {
++			gateEnabled: true,
++			cond: &metav1.Condition{
++				Type:               kueue.WorkloadPodsReady,
++				Status:             metav1.ConditionTrue,
++				Reason:             kueue.WorkloadStarted,
++				LastTransitionTime: metav1.NewTime(admittedAt),
++			},
++			wantNil: true,
++		},
++		"gate enabled: WaitForRecovery after admission is kept": {
++			gateEnabled: true,
++			cond: &metav1.Condition{
++				Type:               kueue.WorkloadPodsReady,
++				Status:             metav1.ConditionFalse,
++				Reason:             kueue.WorkloadWaitForRecovery,
++				LastTransitionTime: metav1.NewTime(admittedAt.Add(time.Second)),
++			},
++			wantNil: false,
++		},
++		"gate enabled: True after admission is kept": {
++			gateEnabled: true,
++			cond: &metav1.Condition{
++				Type:               kueue.WorkloadPodsReady,
++				Status:             metav1.ConditionTrue,
++				Reason:             kueue.WorkloadStarted,
++				LastTransitionTime: metav1.NewTime(admittedAt.Add(time.Second)),
++			},
++			wantNil: false,
++		},
++		"gate disabled: WaitForRecovery before admission is returned as upstream": {
++			gateEnabled: false,
++			cond: &metav1.Condition{
++				Type:               kueue.WorkloadPodsReady,
++				Status:             metav1.ConditionFalse,
++				Reason:             kueue.WorkloadWaitForRecovery,
++				LastTransitionTime: metav1.NewTime(admittedAt.Add(-2 * time.Second)),
++			},
++			wantNil: false,
++		},
++		"gate disabled: True before admission is returned as upstream": {
++			gateEnabled: false,
++			cond: &metav1.Condition{
++				Type:               kueue.WorkloadPodsReady,
++				Status:             metav1.ConditionTrue,
++				Reason:             kueue.WorkloadStarted,
++				LastTransitionTime: metav1.NewTime(admittedAt.Add(-2 * time.Second)),
++			},
++			wantNil: false,
++		},
++	}
++
++	for name, tc := range cases {
++		t.Run(name, func(t *testing.T) {
++			features.SetFeatureGateDuringTest(t, features.WaitForPodsReadyIgnorePreviousAdmission, tc.gateEnabled)
++			wl := utiltestingapi.MakeWorkload("wl", "ns").
++				ReserveQuotaAt(utiltestingapi.MakeAdmission("cq").Obj(), admittedAt).
++				AdmittedAt(true, admittedAt).
++				Obj()
++			if tc.cond != nil {
++				wl.Status.Conditions = append(wl.Status.Conditions, *tc.cond)
++			}
++			got := CurrentPodsReadyCondition(wl, admittedAt)
++			if tc.wantNil && got != nil {
++				t.Errorf("CurrentPodsReadyCondition() = %+v, want nil", got)
++			}
++			if !tc.wantNil && got == nil {
++				t.Errorf("CurrentPodsReadyCondition() = nil, want non-nil")
++			}
++		})
++	}
++}
++
++func TestReleaseQuotaAfterEvictionResetsPodsReady(t *testing.T) {
++	now := time.Now().Truncate(time.Second)
++	evCond := metav1.Condition{
++		Type:    kueue.WorkloadEvicted,
++		Status:  metav1.ConditionTrue,
++		Reason:  kueue.WorkloadEvictedByPreemption,
++		Message: "Preempted",
++	}
++
++	cases := map[string]struct {
++		featureGates      map[featuregate.Feature]bool
++		initialPodsReady  *metav1.Condition
++		wantPodsReady     bool
++		wantStatus        metav1.ConditionStatus
++		wantReason        string
++	}{
++		"gate enabled resets True PodsReady to WaitForStart": {
++			featureGates: map[featuregate.Feature]bool{
++				features.WaitForPodsReadyIgnorePreviousAdmission: true,
++			},
++			initialPodsReady: &metav1.Condition{
++				Type:               kueue.WorkloadPodsReady,
++				Status:             metav1.ConditionTrue,
++				Reason:             kueue.WorkloadStarted,
++				LastTransitionTime: metav1.NewTime(now.Add(-time.Minute)),
++			},
++			wantPodsReady: true,
++			wantStatus:    metav1.ConditionFalse,
++			wantReason:    kueue.WorkloadWaitForStart,
++		},
++		"gate enabled resets WaitForRecovery PodsReady to WaitForStart": {
++			featureGates: map[featuregate.Feature]bool{
++				features.WaitForPodsReadyIgnorePreviousAdmission: true,
++			},
++			initialPodsReady: &metav1.Condition{
++				Type:               kueue.WorkloadPodsReady,
++				Status:             metav1.ConditionFalse,
++				Reason:             kueue.WorkloadWaitForRecovery,
++				LastTransitionTime: metav1.NewTime(now.Add(-2 * time.Second)),
++			},
++			wantPodsReady: true,
++			wantStatus:    metav1.ConditionFalse,
++			wantReason:    kueue.WorkloadWaitForStart,
++		},
++		"gate enabled does not add PodsReady when absent": {
++			featureGates: map[featuregate.Feature]bool{
++				features.WaitForPodsReadyIgnorePreviousAdmission: true,
++			},
++			initialPodsReady: nil,
++			wantPodsReady:    false,
++		},
++		"gate disabled keeps existing WaitForRecovery as upstream": {
++			featureGates: map[featuregate.Feature]bool{
++				features.WaitForPodsReadyIgnorePreviousAdmission: false,
++			},
++			initialPodsReady: &metav1.Condition{
++				Type:               kueue.WorkloadPodsReady,
++				Status:             metav1.ConditionFalse,
++				Reason:             kueue.WorkloadWaitForRecovery,
++				LastTransitionTime: metav1.NewTime(now.Add(-2 * time.Second)),
++			},
++			wantPodsReady: true,
++			wantStatus:    metav1.ConditionFalse,
++			wantReason:    kueue.WorkloadWaitForRecovery,
++		},
++	}
++
++	for name, tc := range cases {
++		t.Run(name, func(t *testing.T) {
++			features.SetFeatureGatesDuringTest(t, tc.featureGates)
++			wb := utiltestingapi.MakeWorkload("wl", "ns").
++				ReserveQuotaAt(utiltestingapi.MakeAdmission("cq").Obj(), now.Add(-2*time.Minute)).
++				Condition(evCond)
++			if tc.initialPodsReady != nil {
++				wb = wb.Condition(*tc.initialPodsReady)
++			}
++			wl := wb.Obj()
++
++			if !ReleaseQuotaAfterEviction(wl, &evCond, true, now) {
++				t.Fatal("expected ReleaseQuotaAfterEviction to report a change")
++			}
++			if wl.Status.Admission != nil {
++				t.Errorf("expected Status.Admission to be nil, got %+v", wl.Status.Admission)
++			}
++			got := apimeta.FindStatusCondition(wl.Status.Conditions, kueue.WorkloadPodsReady)
++			if !tc.wantPodsReady {
++				if got != nil {
++					t.Errorf("expected no PodsReady condition, got %+v", got)
++				}
++				return
++			}
++			if got == nil {
++				t.Fatal("expected PodsReady condition to be present")
++			}
++			if got.Status != tc.wantStatus || got.Reason != tc.wantReason {
++				t.Errorf("PodsReady condition = (%s, %s), want (%s, %s)", got.Status, got.Reason, tc.wantStatus, tc.wantReason)
++			}
++		})
++	}
++}
++
++func TestPartialPreemptionPodSetIgnoresStalePodsReady(t *testing.T) {
++	admittedAt := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
++
++	cases := map[string]struct {
++		gateEnabled bool
++		podsReady   *metav1.Condition
++		wantPodSet  kueue.PodSetReference
++		wantOk      bool
++	}{
++		"gate enabled: stale True before admission blocks partial preemption": {
++			gateEnabled: true,
++			podsReady: &metav1.Condition{
++				Type:               kueue.WorkloadPodsReady,
++				Status:             metav1.ConditionTrue,
++				Reason:             kueue.WorkloadStarted,
++				LastTransitionTime: metav1.NewTime(admittedAt.Add(-2 * time.Second)),
++			},
++			wantPodSet: "",
++			wantOk:     false,
++		},
++		"gate enabled: stale True at admission timestamp blocks partial preemption": {
++			gateEnabled: true,
++			podsReady: &metav1.Condition{
++				Type:               kueue.WorkloadPodsReady,
++				Status:             metav1.ConditionTrue,
++				Reason:             kueue.WorkloadStarted,
++				LastTransitionTime: metav1.NewTime(admittedAt),
++			},
++			wantPodSet: "",
++			wantOk:     false,
++		},
++		"gate enabled: stale WaitForRecovery before admission blocks partial preemption": {
++			gateEnabled: true,
++			podsReady: &metav1.Condition{
++				Type:               kueue.WorkloadPodsReady,
++				Status:             metav1.ConditionFalse,
++				Reason:             kueue.WorkloadWaitForRecovery,
++				LastTransitionTime: metav1.NewTime(admittedAt.Add(-2 * time.Second)),
++			},
++			wantPodSet: "",
++			wantOk:     false,
++		},
++		"gate enabled: stale WaitForRecovery at admission timestamp blocks partial preemption": {
++			gateEnabled: true,
++			podsReady: &metav1.Condition{
++				Type:               kueue.WorkloadPodsReady,
++				Status:             metav1.ConditionFalse,
++				Reason:             kueue.WorkloadWaitForRecovery,
++				LastTransitionTime: metav1.NewTime(admittedAt),
++			},
++			wantPodSet: "",
++			wantOk:     false,
++		},
++		"gate enabled: current True after admission allows partial preemption": {
++			gateEnabled: true,
++			podsReady: &metav1.Condition{
++				Type:               kueue.WorkloadPodsReady,
++				Status:             metav1.ConditionTrue,
++				Reason:             kueue.WorkloadStarted,
++				LastTransitionTime: metav1.NewTime(admittedAt.Add(time.Second)),
++			},
++			wantPodSet: "executor",
++			wantOk:     true,
++		},
++		"gate enabled: current WaitForRecovery after admission allows partial preemption": {
++			gateEnabled: true,
++			podsReady: &metav1.Condition{
++				Type:               kueue.WorkloadPodsReady,
++				Status:             metav1.ConditionFalse,
++				Reason:             kueue.WorkloadWaitForRecovery,
++				LastTransitionTime: metav1.NewTime(admittedAt.Add(time.Second)),
++			},
++			wantPodSet: "executor",
++			wantOk:     true,
++		},
++		"gate enabled: absent PodsReady condition allows partial preemption": {
++			gateEnabled: true,
++			podsReady:   nil,
++			wantPodSet:  "executor",
++			wantOk:      true,
++		},
++		"gate disabled: stale True before admission still allows partial preemption": {
++			gateEnabled: false,
++			podsReady: &metav1.Condition{
++				Type:               kueue.WorkloadPodsReady,
++				Status:             metav1.ConditionTrue,
++				Reason:             kueue.WorkloadStarted,
++				LastTransitionTime: metav1.NewTime(admittedAt.Add(-2 * time.Second)),
++			},
++			wantPodSet: "executor",
++			wantOk:     true,
++		},
++	}
++
++	for name, tc := range cases {
++		t.Run(name, func(t *testing.T) {
++			features.SetFeatureGatesDuringTest(t, map[featuregate.Feature]bool{
++				features.PartialPreemption:                       true,
++				features.WaitForPodsReadyIgnorePreviousAdmission: tc.gateEnabled,
++			})
++			ps := *utiltestingapi.MakePodSet("executor", 4).
++				Request(corev1.ResourceCPU, "1").
++				Obj()
++			ps.PartialPreemption = &kueue.PodSetPartialPreemption{MinRetainedCount: new(int32(1))}
++			wb := utiltestingapi.MakeWorkload("wl", "ns").
++				Annotation(constants.PartialPreemptionAnnotation, "true").
++				PodSets(ps).
++				ReserveQuotaAt(utiltestingapi.MakeAdmission("cq").Obj(), admittedAt).
++				AdmittedAt(true, admittedAt)
++			if tc.podsReady != nil {
++				wb = wb.Condition(*tc.podsReady)
++			}
++			wl := wb.Obj()
++			requests := []PodSetResources{{Name: "executor", Count: 4}}
++
++			gotPodSet, gotOk := PartialPreemptionPodSet(wl, requests)
++			if gotPodSet != tc.wantPodSet || gotOk != tc.wantOk {
++				t.Errorf("PartialPreemptionPodSet() = (%q, %t), want (%q, %t)", gotPodSet, gotOk, tc.wantPodSet, tc.wantOk)
++			}
++		})
++	}
++}
+diff --git a/test/integration/singlecluster/controller/jobs/job/job_podsready_previous_admission_test.go b/test/integration/singlecluster/controller/jobs/job/job_podsready_previous_admission_test.go
+new file mode 100644
+index 0000000..ae474c0
+--- /dev/null
++++ b/test/integration/singlecluster/controller/jobs/job/job_podsready_previous_admission_test.go
+@@ -0,0 +1,222 @@
++/*
++Copyright The Kubernetes Authors.
++
++Licensed under the Apache License, Version 2.0 (the "License");
++you may not use this file except in compliance with the License.
++You may obtain a copy of the License at
++
++    http://www.apache.org/licenses/LICENSE-2.0
++
++Unless required by applicable law or agreed to in writing, software
++distributed under the License is distributed on an "AS IS" BASIS,
++WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++See the License for the specific language governing permissions and
++limitations under the License.
++*/
++
++package job
++
++import (
++	"time"
++
++	"github.com/onsi/ginkgo/v2"
++	"github.com/onsi/gomega"
++	batchv1 "k8s.io/api/batch/v1"
++	corev1 "k8s.io/api/core/v1"
++	apimeta "k8s.io/apimachinery/pkg/api/meta"
++	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
++	"k8s.io/apimachinery/pkg/types"
++	"sigs.k8s.io/controller-runtime/pkg/client"
++
++	configapi "sigs.k8s.io/kueue/apis/config/v1beta2"
++	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
++	"sigs.k8s.io/kueue/pkg/controller/jobframework"
++	workloadjob "sigs.k8s.io/kueue/pkg/controller/jobs/job"
++	"sigs.k8s.io/kueue/pkg/features"
++	utiltestingapi "sigs.k8s.io/kueue/pkg/util/testing/v1beta2"
++	testingjob "sigs.k8s.io/kueue/pkg/util/testingjobs/job"
++	"sigs.k8s.io/kueue/test/util/behavioral"
++)
++
++var _ = ginkgo.Describe("Job controller ignoring PodsReady state from previous admission", ginkgo.Label("job:batch", "area:jobs"), func() {
++	var (
++		ns       *corev1.Namespace
++		fl       *kueue.ResourceFlavor
++		cq       *kueue.ClusterQueue
++		lq       *kueue.LocalQueue
++		lowPrio  *kueue.WorkloadPriorityClass
++		highPrio *kueue.WorkloadPriorityClass
++	)
++
++	ginkgo.BeforeEach(func() {
++		features.SetFeatureGateDuringTest(ginkgo.GinkgoTB(), features.WaitForPodsReadyIgnorePreviousAdmission, true)
++		waitForPodsReady := &configapi.WaitForPodsReady{
++			BlockAdmission:  new(false),
++			Timeout:         metav1.Duration{Duration: 30 * time.Second},
++			RecoveryTimeout: &metav1.Duration{Duration: 2 * time.Second},
++			RequeuingStrategy: &configapi.RequeuingStrategy{
++				Timestamp:          new(configapi.EvictionTimestamp),
++				BackoffBaseSeconds: new(int32(1)),
++				BackoffLimitCount:  new(int32(2)),
++			},
++		}
++		fwk.StartManagerForSpec(ctx, cfg, managerAndControllersSetup(
++			false,
++			true,
++			&configapi.Configuration{WaitForPodsReady: waitForPodsReady},
++			jobframework.WithWaitForPodsReady(waitForPodsReady),
++		))
++
++		ns = behavioral.CreateNamespaceFromPrefixWithLog(ctx, k8sClient, "podsready-prev-")
++
++		fl = utiltestingapi.MakeResourceFlavor("fl-prev").Obj()
++		behavioral.MustCreate(ctx, k8sClient, fl)
++
++		cq = utiltestingapi.MakeClusterQueue("cq-prev").
++			ResourceGroup(*utiltestingapi.MakeFlavorQuotas(fl.Name).Resource(corev1.ResourceCPU, "1").Obj()).
++			Preemption(kueue.ClusterQueuePreemption{
++				WithinClusterQueue: kueue.PreemptionPolicyLowerPriority,
++			}).
++			Obj()
++		behavioral.MustCreate(ctx, k8sClient, cq)
++
++		lq = utiltestingapi.MakeLocalQueue("lq-prev", ns.Name).ClusterQueue(cq.Name).Obj()
++		behavioral.MustCreate(ctx, k8sClient, lq)
++
++		lowPrio = utiltestingapi.MakeWorkloadPriorityClass("low-prio-prev").PriorityValue(100).Obj()
++		behavioral.MustCreate(ctx, k8sClient, lowPrio)
++
++		highPrio = utiltestingapi.MakeWorkloadPriorityClass("high-prio-prev").PriorityValue(1000).Obj()
++		behavioral.MustCreate(ctx, k8sClient, highPrio)
++	})
++
++	ginkgo.AfterEach(func() {
++		gomega.Expect(behavioral.DeleteNamespace(ctx, k8sClient, ns)).To(gomega.Succeed())
++		behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, cq, true)
++		behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, fl, true)
++		behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, lowPrio, true)
++		behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, highPrio, true)
++	})
++
++	ginkgo.It("does not evict a re-admitted Job at recoveryTimeout after preemption", func() {
++		ginkgo.By("creating a low-priority Job and waiting for admission")
++		lowJob := testingjob.MakeJob("low-job", ns.Name).
++			Queue(kueue.LocalQueueName(lq.Name)).
++			WorkloadPriorityClass(lowPrio.Name).
++			Request(corev1.ResourceCPU, "1").
++			Obj()
++		behavioral.MustCreate(ctx, k8sClient, lowJob)
++
++		lowWlKey := types.NamespacedName{
++			Name:      workloadjob.GetWorkloadNameForJob(lowJob.Name, lowJob.UID),
++			Namespace: ns.Name,
++		}
++		lowWl := &kueue.Workload{}
++		gomega.Eventually(func(g gomega.Gomega) {
++			g.Expect(k8sClient.Get(ctx, lowWlKey, lowWl)).To(gomega.Succeed())
++			g.Expect(apimeta.IsStatusConditionTrue(lowWl.Status.Conditions, kueue.WorkloadAdmitted)).To(gomega.BeTrue())
++		}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
++
++		ginkgo.By("marking the low-priority Job pods ready")
++		gomega.Eventually(func(g gomega.Gomega) {
++			g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(lowJob), lowJob)).To(gomega.Succeed())
++			g.Expect(lowJob.Spec.Suspend).To(gomega.HaveValue(gomega.BeFalse()))
++			lowJob.Status.Active = 1
++			lowJob.Status.Ready = new(int32(1))
++			g.Expect(k8sClient.Status().Update(ctx, lowJob)).To(gomega.Succeed())
++		}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
++
++		gomega.Eventually(func(g gomega.Gomega) {
++			g.Expect(k8sClient.Get(ctx, lowWlKey, lowWl)).To(gomega.Succeed())
++			cond := apimeta.FindStatusCondition(lowWl.Status.Conditions, kueue.WorkloadPodsReady)
++			g.Expect(cond).NotTo(gomega.BeNil())
++			g.Expect(cond.Status).To(gomega.Equal(metav1.ConditionTrue))
++			g.Expect(cond.Reason).To(gomega.Equal(kueue.WorkloadStarted))
++		}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
++
++		ginkgo.By("creating a high-priority Job to preempt the low-priority Job")
++		highJob := testingjob.MakeJob("high-job", ns.Name).
++			Queue(kueue.LocalQueueName(lq.Name)).
++			WorkloadPriorityClass(highPrio.Name).
++			Request(corev1.ResourceCPU, "1").
++			Obj()
++		behavioral.MustCreate(ctx, k8sClient, highJob)
++
++		highWlKey := types.NamespacedName{
++			Name:      workloadjob.GetWorkloadNameForJob(highJob.Name, highJob.UID),
++			Namespace: ns.Name,
++		}
++
++		gomega.Eventually(func(g gomega.Gomega) {
++			g.Expect(k8sClient.Get(ctx, lowWlKey, lowWl)).To(gomega.Succeed())
++			evCond := apimeta.FindStatusCondition(lowWl.Status.Conditions, kueue.WorkloadEvicted)
++			g.Expect(evCond).NotTo(gomega.BeNil())
++			g.Expect(evCond.Status).To(gomega.Equal(metav1.ConditionTrue))
++			g.Expect(evCond.Reason).To(gomega.Equal(kueue.WorkloadEvictedByPreemption))
++		}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
++
++		ginkgo.By("dropping pod readiness while terminating during preemption and checking WaitForRecovery is not emitted")
++		gomega.Eventually(func(g gomega.Gomega) {
++			g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(lowJob), lowJob)).To(gomega.Succeed())
++			g.Expect(lowJob.Spec.Suspend).To(gomega.HaveValue(gomega.BeTrue()))
++			lowJob.Status.Ready = new(int32(0))
++			g.Expect(k8sClient.Status().Update(ctx, lowJob)).To(gomega.Succeed())
++		}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
++
++		gomega.Consistently(func(g gomega.Gomega) {
++			g.Expect(k8sClient.Get(ctx, lowWlKey, lowWl)).To(gomega.Succeed())
++			cond := apimeta.FindStatusCondition(lowWl.Status.Conditions, kueue.WorkloadPodsReady)
++			g.Expect(cond).NotTo(gomega.BeNil())
++			g.Expect(cond.Reason).NotTo(gomega.Equal(kueue.WorkloadWaitForRecovery))
++		}, 500*time.Millisecond, behavioral.Interval).Should(gomega.Succeed())
++
++		ginkgo.By("finishing pod termination on the preempted Job so quota is released and high-priority Job is admitted")
++		gomega.Eventually(func(g gomega.Gomega) {
++			g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(lowJob), lowJob)).To(gomega.Succeed())
++			lowJob.Status.Active = 0
++			lowJob.Status.Conditions = append(lowJob.Status.Conditions, batchv1.JobCondition{
++				Type:   batchv1.JobSuspended,
++				Status: corev1.ConditionTrue,
++			})
++			g.Expect(k8sClient.Status().Update(ctx, lowJob)).To(gomega.Succeed())
++		}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
++
++		highWl := &kueue.Workload{}
++		gomega.Eventually(func(g gomega.Gomega) {
++			g.Expect(k8sClient.Get(ctx, highWlKey, highWl)).To(gomega.Succeed())
++			g.Expect(apimeta.IsStatusConditionTrue(highWl.Status.Conditions, kueue.WorkloadAdmitted)).To(gomega.BeTrue())
++		}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
++
++		ginkgo.By("finishing the high-priority Job so the low-priority Job is re-admitted")
++		now := metav1.Now()
++		gomega.Eventually(func(g gomega.Gomega) {
++			g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(highJob), highJob)).To(gomega.Succeed())
++			highJob.Status.StartTime = &now
++			highJob.Status.CompletionTime = &now
++			highJob.Status.Succeeded = 1
++			highJob.Status.Conditions = append(highJob.Status.Conditions,
++				batchv1.JobCondition{Type: batchv1.JobSuccessCriteriaMet, Status: corev1.ConditionTrue},
++				batchv1.JobCondition{Type: batchv1.JobComplete, Status: corev1.ConditionTrue},
++			)
++			g.Expect(k8sClient.Status().Update(ctx, highJob)).To(gomega.Succeed())
++		}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
++
++		gomega.Eventually(func(g gomega.Gomega) {
++			g.Expect(k8sClient.Get(ctx, lowWlKey, lowWl)).To(gomega.Succeed())
++			g.Expect(apimeta.IsStatusConditionTrue(lowWl.Status.Conditions, kueue.WorkloadAdmitted)).To(gomega.BeTrue())
++			g.Expect(apimeta.IsStatusConditionTrue(lowWl.Status.Conditions, kueue.WorkloadEvicted)).To(gomega.BeFalse())
++		}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
++
++		ginkgo.By("keeping the re-admitted Job not ready beyond recoveryTimeout and verifying no PodsReadyTimeout occurs")
++		gomega.Consistently(func(g gomega.Gomega) {
++			g.Expect(k8sClient.Get(ctx, lowWlKey, lowWl)).To(gomega.Succeed())
++			g.Expect(apimeta.IsStatusConditionTrue(lowWl.Status.Conditions, kueue.WorkloadAdmitted)).To(gomega.BeTrue())
++			g.Expect(apimeta.IsStatusConditionTrue(lowWl.Status.Conditions, kueue.WorkloadEvicted)).To(gomega.BeFalse())
++			cond := apimeta.FindStatusCondition(lowWl.Status.Conditions, kueue.WorkloadPodsReady)
++			g.Expect(cond).NotTo(gomega.BeNil())
++			g.Expect(cond.Status).To(gomega.Equal(metav1.ConditionFalse))
++			g.Expect(cond.Reason).To(gomega.Equal(kueue.WorkloadWaitForStart))
++			g.Expect(lowWl.Status.RequeueState).To(gomega.BeNil())
++		}, 3500*time.Millisecond, behavioral.Interval).Should(gomega.Succeed())
++	})
++})

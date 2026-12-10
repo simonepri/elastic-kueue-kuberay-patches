@@ -84,6 +84,10 @@ run = "build/ray/build-wheel.sh"
 description = "Build all patched images"
 depends = ["build:kueue", "build:kuberay", "build:interlink", "build:ray"]
 
+[tasks."build:e2e"]
+description = "Build the patched images the end-to-end test deploys"
+depends = ["build:kueue", "build:kuberay", "build:ray"]
+
 [tasks."publish:kueue"]
 description = "Publish patched Kueue image to GHCR"
 run = "build/kueue/publish.sh"

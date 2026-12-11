@@ -5,7 +5,7 @@ Subject: [PATCH] feat: search and score victims for elastic partial preemption
 
 When higher-priority workloads require capacity from cohorts, standard preemption evicts victims entirely. For elastic workloads that can operate at reduced capacity without losing progress, evicting the entire workload disrupts active jobs unnecessarily and wastes reserved cluster resources.
 
-Introduce partial preemption victim search in the classical preemption strategy behind the PartialWorkerPreemption feature gate. Offer elastic candidates shrunk to their minReplicas floors, escalate to full eviction only when partial shrinkage fails to fit the preemptor, and grow survivors back in steps during fill-back.
+Introduce partial preemption victim search in the classical preemption strategy behind the PartialWorkerPreemption feature gate. Offer elastic candidates shrunk to their minReplicas floors, escalate to full eviction only when partial shrinkage fails to fit the preemptor, and grow survivors back in steps during fill-back. Keep full candidate quota available to the topology stability check when searching shrinkable victims.
 ---
 diff --git a/pkg/scheduler/assignment/native/native.go b/pkg/scheduler/assignment/native/native.go
 index 3cfd43f8f..3ca1d5c47 100644
@@ -87,7 +87,7 @@ index 696078c10..2e9d0d138 100644
 +	evictedSameQueueCandidates, nonEvictedSameQueueCandidates := splitEvicted(sameQueueCandidates, now)
  	allCandidates := make([]*candidateElem, 0, len(hierarchyCandidates)+len(priorityCandidates)+len(sameQueueCandidates))
 diff --git a/pkg/scheduler/preemption/classical_strategy.go b/pkg/scheduler/preemption/classical_strategy.go
-index d8fbeb947..eda28aa6d 100644
+index a7cc40ef9..15f9ec85b 100644
 --- a/pkg/scheduler/preemption/classical_strategy.go
 +++ b/pkg/scheduler/preemption/classical_strategy.go
 @@ -82,3 +82,3 @@ func classicalPreemptionAttempts(ctx context.Context, preemptor *Preemptor, pree
@@ -127,37 +127,38 @@ index d8fbeb947..eda28aa6d 100644
 +					snapshot.AddWorkload(target.PartialPreemption.ReducedInfo)
 +				}
  			}
-@@ -137,3 +152,3 @@ func classicalTopologyRetryAttempts(ctx context.Context, preemptor *Preemptor, p
+@@ -137,4 +152,3 @@ func classicalTopologyRetryAttempts(ctx context.Context, preemptor *Preemptor, p
  		for _, target := range targets {
--			victims = append(victims, reclaimVictim{wl: target.WorkloadInfo, freed: workload.Usage{Quota: target.WorkloadInfo.Usage().Quota}})
-+			victims = append(victims, reclaimVictim{wl: target.WorkloadInfo, freed: workload.Usage{Quota: target.FreedUsage().Quota}})
+-			quota := workload.Usage{Quota: target.WorkloadInfo.Usage().Quota}
+-			victims = append(victims, reclaimVictim{wl: target.WorkloadInfo, freed: quota, overlap: quota})
++			victims = append(victims, reclaimVictim{wl: target.WorkloadInfo, freed: workload.Usage{Quota: target.FreedUsage().Quota}, overlap: workload.Usage{Quota: target.WorkloadInfo.Usage().Quota}})
  		}
-@@ -149,3 +164,3 @@ func classicalTopologyRetryAttempts(ctx context.Context, preemptor *Preemptor, p
+@@ -150,3 +164,3 @@ func classicalTopologyRetryAttempts(ctx context.Context, preemptor *Preemptor, p
  			allowBorrowing: allowBorrowing,
 -			candidates:     eligibleCandidates(candidatesGenerator, allowBorrowing),
 +			candidates:     eligibleCandidates(preemptionCtx, candidatesGenerator, allowBorrowing),
  			stable:         stable,
-@@ -153,3 +168,3 @@ func classicalTopologyRetryAttempts(ctx context.Context, preemptor *Preemptor, p
+@@ -154,3 +168,3 @@ func classicalTopologyRetryAttempts(ctx context.Context, preemptor *Preemptor, p
  				iterator := reorderedIterator(func(a, b *workload.Info) int {
 -					return policy.CandidatesPreferenceOrdering(log, preemptor.enabledAfs, a, b, preemptionCtx.preemptorCQ.Name, preferred.Has)
 +					return policy.ClassicalCandidatesPreferenceOrdering(log, preemptor.enabledAfs, a, b, preemptionCtx.preemptorCQ.Name, now, preferred.Has)
  				}, keep)
-@@ -176,2 +191,5 @@ func iterateOverCandidates(
+@@ -177,2 +191,5 @@ func iterateOverCandidates(
  	for candidateWl, reason := iterator.Next(allowBorrowing); candidateWl != nil; candidateWl, reason = iterator.Next(allowBorrowing) {
 +		if shrunkThisCycle(preemptionCtx, candidateWl) {
 +			continue
 +		}
  		candidate := &Target{
-@@ -181,2 +199,3 @@ func iterateOverCandidates(
+@@ -182,2 +199,3 @@ func iterateOverCandidates(
  		}
 +		offerPartially(preemptionCtx, candidate)
  		if !yield(candidate) {
-@@ -190,3 +209,3 @@ func iterateOverCandidates(
+@@ -191,3 +209,3 @@ func iterateOverCandidates(
  // given borrowing option, ignoring the order.
 -func eligibleCandidates(iterator candidateIterator, allowBorrowing bool) []*workload.Info {
 +func eligibleCandidates(preemptionCtx *preemptionCtx, iterator candidateIterator, allowBorrowing bool) []*workload.Info {
  	var candidates []*workload.Info
-@@ -194,3 +213,5 @@ func eligibleCandidates(iterator candidateIterator, allowBorrowing bool) []*work
+@@ -195,3 +213,5 @@ func eligibleCandidates(iterator candidateIterator, allowBorrowing bool) []*work
  	for candidate, _ := iterator.Next(allowBorrowing); candidate != nil; candidate, _ = iterator.Next(allowBorrowing) {
 -		candidates = append(candidates, candidate)
 +		if !shrunkThisCycle(preemptionCtx, candidate) {
@@ -438,7 +439,7 @@ index a7a137da3..7b67a13ce 100644
 -// fillBackWorkloads checks in the reverse order if any of the workloads can be added back.
  func fillBackWorkloads(ctx context.Context, preemptionCtx *preemptionCtx, targets []*Target, allowBorrowing bool) []*Target {
 diff --git a/pkg/scheduler/preemption/topology_retry_limits.go b/pkg/scheduler/preemption/topology_retry_limits.go
-index 85d05e127..a195548e9 100644
+index 85d05e127..e7cb8d0a8 100644
 --- a/pkg/scheduler/preemption/topology_retry_limits.go
 +++ b/pkg/scheduler/preemption/topology_retry_limits.go
 @@ -26,2 +26,3 @@ import (
@@ -456,7 +457,7 @@ index 85d05e127..a195548e9 100644
 +		if reclaimBounds(candidate.wl, now) != nil {
 +			freed = workload.Usage{}
 +		}
-+		victims = append(victims, reclaimVictim{wl: candidate.wl, freed: freed})
++		victims = append(victims, reclaimVictim{wl: candidate.wl, freed: freed, overlap: candidate.quota})
  	}
 diff --git a/pkg/scheduler/preemption/worker_preemption.go b/pkg/scheduler/preemption/worker_preemption.go
 new file mode 100644
@@ -1081,12 +1082,78 @@ index 000000000..69ff451e5
 +	}
 +	return kept
 +}
+diff --git a/pkg/scheduler/preemption/topology_retry_partial_borrow_test.go b/pkg/scheduler/preemption/topology_retry_partial_borrow_test.go
+new file mode 100644
+index 000000000..1cb97febe
+--- /dev/null
++++ b/pkg/scheduler/preemption/topology_retry_partial_borrow_test.go
+@@ -0,0 +1,60 @@
++/*
++Copyright The Kubernetes Authors.
++
++Licensed under the Apache License, Version 2.0 (the "License");
++you may not use this file except in compliance with the License.
++You may obtain a copy of the License at
++
++    http://www.apache.org/licenses/LICENSE-2.0
++
++Unless required by applicable law or agreed to in writing, software
++distributed under the License is distributed on an "AS IS" BASIS,
++WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++See the License for the specific language governing permissions and
++limitations under the License.
++*/
++
++// Tests of partial preemption in the preemption search: which targets are
++// shrunk, escalated or grown back, that only the classical strategy shrinks,
++// and how a partial target is issued.
++
++package preemption
++
++import (
++	"testing"
++	"time"
++
++	clocktesting "k8s.io/utils/clock/testing"
++	"sigs.k8s.io/kueue/pkg/constants"
++	"sigs.k8s.io/kueue/pkg/features"
++	preemptexpectations "sigs.k8s.io/kueue/pkg/scheduler/preemption/expectations"
++	utiltesting "sigs.k8s.io/kueue/pkg/util/testing"
++	"sigs.k8s.io/kueue/pkg/workload"
++)
++
++func TestTopologySearchRejectsShrinkableVictimThatCanPreemptWhileBorrowing(t *testing.T) {
++	features.SetFeatureGateDuringTest(t, features.TASPreemptionRetry, true)
++	features.SetFeatureGateDuringTest(t, features.TopologyAwareScheduling, true)
++	features.SetFeatureGateDuringTest(t, features.PartialWorkerPreemption, true)
++	ctx, log := utiltesting.ContextWithLog(t)
++	queues := []overshootQueue{{name: "victim", nominal: "4", cohort: "nested"}, {name: "reclaimer", nominal: "6"}, {name: "other", nominal: "1", cohort: "nested"}, {name: "unused", nominal: "3", cohort: "nested"}}
++	snapshot, incoming, assignment := newOvershootCluster(ctx, t, log, []overshootWorkload{
++		{name: "victim", cq: "victim", priority: 200, podCPU: 2, nodes: []string{"n00", "n01"}},
++		{name: "protected", cq: "victim", priority: 300, podCPU: 3, nodes: []string{"n02"}},
++		{name: "other", cq: "other", priority: 300, podCPU: 1, nodes: []string{"n03"}},
++	}, "reclaimer", queues, 1)
++	*incoming.Obj.Spec.Priority = 100
++	victim := snapshot.ClusterQueue("victim").Workloads[workload.Reference("default/victim")]
++	victim.Obj.Annotations = map[string]string{constants.ReclaimMinCountsAnnotation: "main=1"}
++	p := New(nil, workload.Ordering{}, &utiltesting.EventRecorder{}, nil, false, clocktesting.NewFakeClock(time.Now()), nil, preemptexpectations.New(), nil, nil)
++	pCtx := p.buildContext(ctx, incoming, assignment, snapshot, WithNodeFeasibilityEvaluator(snapshot.NativeNodeEvaluator))
++	if reclaimBounds(victim, pCtx.clock.Now()) == nil {
++		t.Fatal("victim must be shrinkable")
++	}
++	limits := newReclaimLimits(pCtx)
++	limits.stable = func(victims []reclaimVictim) bool { return stableReclaim(log, pCtx, workload.Ordering{}, victims) }
++	candidate := &retryCandidate{wl: victim, quota: workload.Usage{Quota: victim.Usage().Quota}}
++	if limits.stableVictims([]*retryCandidate{candidate}) {
++		t.Fatal("search accepted a victim that can preempt while borrowing")
++	}
++}
 diff --git a/pkg/scheduler/preemption/worker_preemption_test.go b/pkg/scheduler/preemption/worker_preemption_test.go
 new file mode 100644
-index 000000000..7f69ba14f
+index 000000000..9fa2c5d98
 --- /dev/null
 +++ b/pkg/scheduler/preemption/worker_preemption_test.go
-@@ -0,0 +1,1104 @@
+@@ -0,0 +1,1109 @@
 +/*
 +Copyright The Kubernetes Authors.
 +
@@ -2175,6 +2242,7 @@ index 000000000..7f69ba14f
 +			pCtx := run.preemptor.buildContext(ctx, *run.incoming, run.assign, run.snapshot)
 +			cq := run.snapshot.ClusterQueue("borrower")
 +			cq.Preemption.WithinClusterQueue = kueue.PreemptionPolicyLowerPriority
++			cq.Preemption.ReclaimWithinCohort = kueue.PreemptionPolicyAny
 +			victim := cq.Workloads["default/victim"]
 +			limits := newReclaimLimits(pCtx)
 +			limits.stable = func(victims []reclaimVictim) bool {
@@ -2184,6 +2252,10 @@ index 000000000..7f69ba14f
 +			got := limits.stableVictims([]*retryCandidate{{wl: victim, quota: workload.Usage{Quota: victim.Usage().Quota}}})
 +			if got != gate {
 +				t.Errorf("placement accepted = %t, want %t", got, gate)
++			}
++			cq.Preemption.ReclaimWithinCohort = kueue.PreemptionPolicyNever
++			if !limits.stableVictims([]*retryCandidate{{wl: victim, quota: workload.Usage{Quota: victim.Usage().Quota}}}) {
++				t.Error("a victim forbidden from reclaiming the preemptor should be accepted")
 +			}
 +			if diff := gocmp.Diff(before, cq.ResourceNode.Usage); diff != "" {
 +				t.Errorf("placement changed quota (-before,+after):\n%s", diff)

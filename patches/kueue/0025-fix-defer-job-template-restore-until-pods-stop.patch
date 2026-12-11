@@ -235,11 +235,11 @@ index fde1cf3..fea2883 100644
  		j.RestorePodSetsInfo(ctx, podSetsInfo)
  		delete(j.Annotations, StoppingAnnotation)
 diff --git a/pkg/features/kube_features.go b/pkg/features/kube_features.go
-index f5903e9..eec6105 100644
+index 0e336e8..b55116f 100644
 --- a/pkg/features/kube_features.go
 +++ b/pkg/features/kube_features.go
-@@ -1059,6 +1059,9 @@ const (
- 	PartialPreemption featuregate.Feature = "PartialPreemption"
+@@ -1077,6 +1077,9 @@ const (
+ 	PartialPreemption       featuregate.Feature = "PartialPreemption"
  	PartialWorkerPreemption featuregate.Feature = "PartialWorkerPreemption"
  
 +	// DeferJobTemplateRestore waits for stopped Jobs before restoring their templates.
@@ -248,7 +248,7 @@ index f5903e9..eec6105 100644
  	// owner: @jigisha620
  	// kep: https://github.com/kubernetes-sigs/kueue/tree/main/keps/5133-capacity-buffer-support
  	//
-@@ -1192,6 +1195,10 @@ var defaultFeatureGateDependencies = map[featuregate.Feature][]featuregate.Featu
+@@ -1216,6 +1219,10 @@ var defaultFeatureGateDependencies = map[featuregate.Feature][]featuregate.Featu
  // Entries are separated from each other with blank lines to avoid sweeping gofmt changes
  // when adding or removing one entry.
  var defaultVersionedFeatureGates = map[featuregate.Feature]featuregate.VersionedSpecs{
@@ -256,9 +256,9 @@ index f5903e9..eec6105 100644
 +		{Version: version.MustParse("0.21"), Default: false, PreRelease: featuregate.Alpha},
 +	},
 +
- 	PartialAdmission: {
- 		{Version: version.MustParse("0.4"), Default: false, PreRelease: featuregate.Alpha},
- 		{Version: version.MustParse("0.5"), Default: true, PreRelease: featuregate.Beta},
+ 	TASNonTASFlavorFallback:                        {{Version: version.MustParse("0.21"), Default: false, PreRelease: featuregate.Alpha}},
+ 	TASPreemptionRetry:                             {{Version: version.MustParse("0.21"), Default: false, PreRelease: featuregate.Alpha}},
+ 	ElasticJobsViaWorkloadSlicesFlavorPlacement:    {{Version: version.MustParse("0.21"), Default: false, PreRelease: featuregate.Alpha}},
 diff --git a/pkg/controller/jobs/job/deferred_restore_test.go b/pkg/controller/jobs/job/deferred_restore_test.go
 new file mode 100644
 index 0000000..4dbeca8

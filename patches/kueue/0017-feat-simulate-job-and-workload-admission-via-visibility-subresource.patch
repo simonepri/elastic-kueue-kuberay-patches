@@ -1678,25 +1678,25 @@ index 000000000..08b650463
 +	return nil
 +}
 diff --git a/pkg/features/kube_features.go b/pkg/features/kube_features.go
-index 5ff0e9d65..5d40542f3 100644
+index dfd50c40d..fe537e5be 100644
 --- a/pkg/features/kube_features.go
 +++ b/pkg/features/kube_features.go
-@@ -204,2 +204,3 @@ const (
- 	ElasticJobsViaWorkloadSlicesFlavorSplit featuregate.Feature = "ElasticJobsViaWorkloadSlicesFlavorSplit"
-+	PreSubmissionSimulator featuregate.Feature = "PreSubmissionSimulator"
+@@ -219,2 +219,3 @@ const (
+ 	ElasticJobsViaWorkloadSlicesFlavorSplit         featuregate.Feature = "ElasticJobsViaWorkloadSlicesFlavorSplit"
++	PreSubmissionSimulator                          featuregate.Feature = "PreSubmissionSimulator"
  
-@@ -1161,2 +1162,3 @@ var defaultFeatureGateDependencies = map[featuregate.Feature][]featuregate.Featu
+@@ -1181,2 +1182,3 @@ var defaultFeatureGateDependencies = map[featuregate.Feature][]featuregate.Featu
  	PartialWorkerPreemption:                             {ElasticJobsViaWorkloadSlices, ReclaimablePods},
 +	PreSubmissionSimulator:                              {VisibilityOnDemand},
  }
-@@ -1256,2 +1258,5 @@ var defaultVersionedFeatureGates = map[featuregate.Feature]featuregate.Versioned
+@@ -1281,2 +1283,5 @@ var defaultVersionedFeatureGates = map[featuregate.Feature]featuregate.Versioned
  	},
 +	PreSubmissionSimulator: {
 +		{Version: version.MustParse("0.20"), Default: false, PreRelease: featuregate.Alpha},
 +	},
  	TASFailedNodeReplacementFailFast: {
 diff --git a/pkg/scheduler/scheduler.go b/pkg/scheduler/scheduler.go
-index 61c407936..fcf05ea36 100644
+index 7d6a4d63f..1d34f39c5 100644
 --- a/pkg/scheduler/scheduler.go
 +++ b/pkg/scheduler/scheduler.go
 @@ -403,9 +403,5 @@ func (s *Scheduler) schedule(ctx context.Context) wait.SpeedSignal {
@@ -3748,10 +3748,10 @@ index 000000000..a04a466ef
 +}
 diff --git a/pkg/visibility/server_simulate_test.go b/pkg/visibility/server_simulate_test.go
 new file mode 100644
-index 000000000..01682567d
+index 000000000..57fdb9678
 --- /dev/null
 +++ b/pkg/visibility/server_simulate_test.go
-@@ -0,0 +1,232 @@
+@@ -0,0 +1,249 @@
 +/*
 +Copyright The Kubernetes Authors.
 +
@@ -3983,6 +3983,23 @@ index 000000000..01682567d
 +// neverSynced is an informer source that never syncs.
 +type neverSynced struct {
 +	source.SyncingSource
++}
++
++func TestVisibilityOpenAPIExcludesSimulationWhenGateOff(t *testing.T) {
++	features.SetFeatureGateDuringTest(t, features.PreSubmissionSimulator, false)
++	handler := newTestVisibilityServer(t, false).PrepareRun().Handler
++	req := httptest.NewRequest(http.MethodGet, "/openapi/v2", nil)
++	req.Header.Set("Accept", "application/json")
++	rec := httptest.NewRecorder()
++	handler.ServeHTTP(rec, req)
++	if rec.Code != http.StatusOK {
++		t.Fatalf("status = %d", rec.Code)
++	}
++	for _, forbidden := range []string{"io.k8s.kueue.visibility.v1beta2.WorkloadSimulation", "/localqueues/{name}/simulate"} {
++		if strings.Contains(rec.Body.String(), forbidden) {
++			t.Errorf("gate-off OpenAPI unexpectedly contains %q", forbidden)
++		}
++	}
 +}
 diff --git a/pkg/visibility/storage/simulate_job_test.go b/pkg/visibility/storage/simulate_job_test.go
 new file mode 100644

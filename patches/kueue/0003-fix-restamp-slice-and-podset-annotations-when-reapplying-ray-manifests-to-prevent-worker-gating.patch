@@ -7,34 +7,78 @@ Re-applying declarative manifests for running elastic RayClusters strips workloa
 
 Kueue's RayCluster defaulting webhook stamps the kueue.x-k8s.io/podset label, workload slice annotations, and scheduling gates only during CREATE operations. When external configuration management tools re-apply the original RayCluster manifest, the webhook does not intercept the UPDATE, resulting in unstamped pod templates that fail Kueue scheduling gate validation.
 
-Register the RayCluster mutating webhook for UPDATE operations and re-stamp required slice annotations, podset labels, queue labels, scheduling gates, and flavor placement on each modification. Preserve existing slice assignments and first-slice workload annotations so template re-stamping operates idempotently across repeated manifest applications.
+Register the RayCluster mutating webhook for UPDATE operations and re-stamp required slice annotations, podset labels, queue labels, scheduling gates, and flavor placement on each modification. Preserve existing slice assignments and first-slice workload annotations so template re-stamping operates idempotently across repeated manifest applications. Enable Ray update restamping with ElasticJobsViaWorkloadSlicesRayTemplateRestamp and opt into its webhook rule.
 ---
 diff --git a/charts/kueue/templates/webhook/manifests.yaml b/charts/kueue/templates/webhook/manifests.yaml
-index 35f828a68..51908565a 100644
+index 35f828a68..24df5e7c8 100644
 --- a/charts/kueue/templates/webhook/manifests.yaml
 +++ b/charts/kueue/templates/webhook/manifests.yaml
-@@ -431,2 +431,3 @@ webhooks:
-           - CREATE
+@@ -430,2 +430,5 @@ webhooks:
+         operations:
++          {{- if include "kueue.isFeatureGateEnabled" (dict "List" .Values.controllerManager.featureGates "Feature" "ElasticJobsViaWorkloadSlicesRayTemplateRestamp") }}
 +          - UPDATE
-         resources:
-diff --git a/config/components/webhook/manifests.yaml b/config/components/webhook/manifests.yaml
-index 3d6d6d252..25a2cd8ac 100644
---- a/config/components/webhook/manifests.yaml
-+++ b/config/components/webhook/manifests.yaml
-@@ -253,2 +253,3 @@ webhooks:
-     - CREATE
++          {{- end }}
+           - CREATE
+diff --git a/config/components/webhook/ray-restamp/kustomization.yaml b/config/components/webhook/ray-restamp/kustomization.yaml
+new file mode 100644
+index 000000000..04352346e
+--- /dev/null
++++ b/config/components/webhook/ray-restamp/kustomization.yaml
+@@ -0,0 +1,5 @@
++# Enables update admission for the optional elastic Ray template restamp.
++apiVersion: kustomize.config.k8s.io/v1alpha1
++kind: Component
++patches:
++- path: webhook.yaml
+diff --git a/config/components/webhook/ray-restamp/webhook.yaml b/config/components/webhook/ray-restamp/webhook.yaml
+new file mode 100644
+index 000000000..c6faa2ad8
+--- /dev/null
++++ b/config/components/webhook/ray-restamp/webhook.yaml
+@@ -0,0 +1,17 @@
++# Adds update admission for elastic Ray template restoration.
++apiVersion: admissionregistration.k8s.io/v1
++kind: MutatingWebhookConfiguration
++metadata:
++  name: mutating-webhook-configuration
++webhooks:
++- name: mraycluster.kb.io
++  rules:
++  - apiGroups:
++    - ray.io
++    apiVersions:
++    - v1
++    operations:
++    - CREATE
 +    - UPDATE
-     resources:
++    resources:
++    - rayclusters
+diff --git a/hack/processing-plan.yaml b/hack/processing-plan.yaml
+index fc2585345..2f2b97dac 100644
+--- a/hack/processing-plan.yaml
++++ b/hack/processing-plan.yaml
+@@ -399,2 +399,11 @@ files:
+         onItemCondition: '.webhooks.[].clientConfig.service.path == "/validate-apps-v1-statefulset"'
++      - type: INSERT_TEXT
++        key: .webhooks.[].rules.[].operations
++        value: |
++          {{- if include "kueue.isFeatureGateEnabled" (dict "List" .Values.controllerManager.featureGates "Feature" "ElasticJobsViaWorkloadSlicesRayTemplateRestamp") }}
++          - UPDATE
++          {{- end }}
++        indentation: 2
++        onFileCondition: '.kind == "MutatingWebhookConfiguration"'
++        onItemCondition: '.webhooks.[].name == "mraycluster.kb.io"'
+   - path: ./config/components/map/manifests.yaml
 diff --git a/pkg/controller/jobframework/reconciler.go b/pkg/controller/jobframework/reconciler.go
-index 467ff7016..e96e43f2a 100644
+index 954b77e80..6ac2721a1 100644
 --- a/pkg/controller/jobframework/reconciler.go
 +++ b/pkg/controller/jobframework/reconciler.go
-@@ -2501,3 +2501,3 @@ func getPodSetsInfoFromStatus(ctx context.Context, c client.Client, w *kueue.Wor
+@@ -2507,3 +2507,3 @@ func getPodSetsInfoFromStatus(ctx context.Context, c client.Client, w *kueue.Wor
  
 -		assignQueueLabels(ctx, info.Labels, w)
 +		AssignQueueLabels(ctx, info.Labels, w)
  
-@@ -2548,5 +2548,10 @@ func podSetAssignmentsInSpecOrder(wl *kueue.Workload) ([]kueue.PodSetAssignment,
+@@ -2554,5 +2554,10 @@ func podSetAssignmentsInSpecOrder(wl *kueue.Workload) ([]kueue.PodSetAssignment,
  
 -func assignQueueLabels(ctx context.Context, labels map[string]string, wl *kueue.Workload) {
 +// AssignQueueLabels sets the local-queue-name and cluster-queue-name labels on the
@@ -212,30 +256,50 @@ index 000000000..eda9a8ae5
 +	template.Annotations[kueue.WorkloadSliceNameAnnotation] = workloadslicing.SliceName(active)
 +}
 diff --git a/pkg/controller/jobs/raycluster/raycluster_webhook.go b/pkg/controller/jobs/raycluster/raycluster_webhook.go
-index d4166284a..3b815b757 100644
+index d4166284a..9f66f3e70 100644
 --- a/pkg/controller/jobs/raycluster/raycluster_webhook.go
 +++ b/pkg/controller/jobs/raycluster/raycluster_webhook.go
 @@ -23,2 +23,3 @@ import (
  	rayv1 "github.com/ray-project/kuberay/ray-operator/apis/ray/v1"
 +	admissionv1 "k8s.io/api/admission/v1"
  	corev1 "k8s.io/api/core/v1"
-@@ -81,3 +82,3 @@ func SetupRayClusterWebhook(mgr ctrl.Manager, opts ...jobframework.Option) error
- 
--// +kubebuilder:webhook:path=/mutate-ray-io-v1-raycluster,mutating=true,failurePolicy=fail,sideEffects=None,groups=ray.io,resources=rayclusters,verbs=create,versions=v1,name=mraycluster.kb.io,admissionReviewVersions=v1
-+// +kubebuilder:webhook:path=/mutate-ray-io-v1-raycluster,mutating=true,failurePolicy=fail,sideEffects=None,groups=ray.io,resources=rayclusters,verbs=create;update,versions=v1,name=mraycluster.kb.io,admissionReviewVersions=v1
- 
-@@ -90,2 +91,5 @@ func (w *RayClusterWebhook) Default(ctx context.Context, obj *rayv1.RayCluster)
+@@ -90,2 +91,8 @@ func (w *RayClusterWebhook) Default(ctx context.Context, obj *rayv1.RayCluster)
  	log.V(10).Info("Applying defaults")
 +	if req, err := admission.RequestFromContext(ctx); err == nil && req.Operation == admissionv1.Update {
-+		return w.restampElasticTemplates(ctx, obj)
++		if features.Enabled(features.ElasticJobsViaWorkloadSlicesRayTemplateRestamp) {
++			return w.restampElasticTemplates(ctx, obj)
++		}
++		return nil
 +	}
  	if err := w.integrationManager.ApplyDefaultLocalQueue(ctx, w.client, job.Object(), w.queues.DefaultLocalQueueExist, w.managedJobsNamespaceSelector); err != nil {
+diff --git a/pkg/features/kube_features.go b/pkg/features/kube_features.go
+index ed7b9bc8b..80ac7f9f7 100644
+--- a/pkg/features/kube_features.go
++++ b/pkg/features/kube_features.go
+@@ -30,2 +30,5 @@ import (
+ const (
++	// ElasticJobsViaWorkloadSlicesRayTemplateRestamp restores elastic Ray job template metadata on update.
++	ElasticJobsViaWorkloadSlicesRayTemplateRestamp featuregate.Feature = "ElasticJobsViaWorkloadSlicesRayTemplateRestamp"
++
+ 	// ElasticJobsViaWorkloadSlicesWholeReplicaSteps keeps multi-host elastic scale-up in whole replica groups.
+@@ -1123,2 +1126,3 @@ func init() {
+ var defaultFeatureGateDependencies = map[featuregate.Feature][]featuregate.Feature{
++	ElasticJobsViaWorkloadSlicesRayTemplateRestamp:      {ElasticJobsViaWorkloadSlices},
+ 	ElasticJobsViaWorkloadSlicesWholeReplicaSteps:       {ElasticJobsViaWorkloadSlicesWithPartialReplicaScaleUp},
+@@ -1173,4 +1177,5 @@ var defaultFeatureGateDependencies = map[featuregate.Feature][]featuregate.Featu
+ var defaultVersionedFeatureGates = map[featuregate.Feature]featuregate.VersionedSpecs{
+-	ElasticJobsViaWorkloadSlicesWholeReplicaSteps: {{Version: version.MustParse("0.21"), Default: false, PreRelease: featuregate.Alpha}},
+-	ElasticJobsViaWorkloadSlicesMinCountSync:      {{Version: version.MustParse("0.21"), Default: false, PreRelease: featuregate.Alpha}},
++	ElasticJobsViaWorkloadSlicesRayTemplateRestamp: {{Version: version.MustParse("0.21"), Default: false, PreRelease: featuregate.Alpha}},
++	ElasticJobsViaWorkloadSlicesWholeReplicaSteps:  {{Version: version.MustParse("0.21"), Default: false, PreRelease: featuregate.Alpha}},
++	ElasticJobsViaWorkloadSlicesMinCountSync:       {{Version: version.MustParse("0.21"), Default: false, PreRelease: featuregate.Alpha}},
+ 	PartialAdmission: {
 diff --git a/pkg/controller/jobs/raycluster/elastic_template_restamp_test.go b/pkg/controller/jobs/raycluster/elastic_template_restamp_test.go
 new file mode 100644
-index 000000000..21458db61
+index 000000000..f57240954
 --- /dev/null
 +++ b/pkg/controller/jobs/raycluster/elastic_template_restamp_test.go
-@@ -0,0 +1,252 @@
+@@ -0,0 +1,266 @@
 +/*
 +Copyright The Kubernetes Authors.
 +
@@ -278,6 +342,7 @@ index 000000000..21458db61
 +)
 +
 +func TestRestampElasticTemplatesOnUpdate(t *testing.T) {
++	features.SetFeatureGateDuringTest(t, features.ElasticJobsViaWorkloadSlicesRayTemplateRestamp, true)
 +	now := time.Now().Truncate(time.Second)
 +	updateCtx := func(ctx context.Context) context.Context {
 +		return admission.NewContextWithRequest(ctx, admission.Request{
@@ -488,12 +553,43 @@ index 000000000..21458db61
 +		})
 +	}
 +}
++
++func TestRayClusterUpdateIsUnchangedWhenRestampGateOff(t *testing.T) {
++	features.SetFeatureGateDuringTest(t, features.ElasticJobsViaWorkloadSlicesRayTemplateRestamp, false)
++	ctx := admission.NewContextWithRequest(context.Background(), admission.Request{AdmissionRequest: admissionv1.AdmissionRequest{Operation: admissionv1.Update}})
++	cluster := testingrayutil.MakeCluster("job", "ns").SetAnnotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).Obj()
++	original := cluster.DeepCopy()
++	if err := (&RayClusterWebhook{}).Default(ctx, cluster); err != nil {
++		t.Fatal(err)
++	}
++	if diff := cmp.Diff(original, cluster); diff != "" {
++		t.Errorf("gate-off update changed the object (-want,+got): %s", diff)
++	}
++}
+diff --git a/pkg/features/kube_features_test.go b/pkg/features/kube_features_test.go
+index 0b6acc345..d31ebba9a 100644
+--- a/pkg/features/kube_features_test.go
++++ b/pkg/features/kube_features_test.go
+@@ -296,2 +296,13 @@ func TestFeatureGateDependencies(t *testing.T) {
+ 
++		"ElasticJobsViaWorkloadSlicesRayTemplateRestamp: rejects missing ElasticJobsViaWorkloadSlices": {
++			feature: ElasticJobsViaWorkloadSlicesRayTemplateRestamp,
++			set:     map[string]bool{string(ElasticJobsViaWorkloadSlicesRayTemplateRestamp): true, string(ElasticJobsViaWorkloadSlices): false},
++			wantErr: cmpopts.AnyError,
++		},
++		"ElasticJobsViaWorkloadSlicesRayTemplateRestamp: accepts ElasticJobsViaWorkloadSlices": {
++			feature:     ElasticJobsViaWorkloadSlicesRayTemplateRestamp,
++			set:         map[string]bool{string(ElasticJobsViaWorkloadSlicesRayTemplateRestamp): true, string(ElasticJobsViaWorkloadSlices): true},
++			wantEnabled: map[featuregate.Feature]bool{ElasticJobsViaWorkloadSlicesRayTemplateRestamp: true},
++		},
++
+ 		// AdmissionFairSharingAnchorAtQuotaReservation only does anything while AdmissionFairSharing
 diff --git a/test/integration/singlecluster/controller/jobs/raycluster/reapply/raycluster_reapply_tas_test.go b/test/integration/singlecluster/controller/jobs/raycluster/reapply/raycluster_reapply_tas_test.go
 new file mode 100644
-index 000000000..64217d787
+index 000000000..30b162465
 --- /dev/null
 +++ b/test/integration/singlecluster/controller/jobs/raycluster/reapply/raycluster_reapply_tas_test.go
-@@ -0,0 +1,126 @@
+@@ -0,0 +1,127 @@
 +/*
 +Copyright The Kubernetes Authors.
 +
@@ -547,6 +643,7 @@ index 000000000..64217d787
 +
 +	ginkgo.BeforeAll(func() {
 +		features.SetFeatureGateDuringTest(ginkgo.GinkgoTB(), features.ElasticJobsViaWorkloadSlices, true)
++		features.SetFeatureGateDuringTest(ginkgo.GinkgoTB(), features.ElasticJobsViaWorkloadSlicesRayTemplateRestamp, true)
 +		features.SetFeatureGateDuringTest(ginkgo.GinkgoTB(), features.TopologyAwareScheduling, true)
 +		fwk.StartManager(ctx, cfg, managerAndSchedulerWithTASSetup())
 +	})
@@ -622,10 +719,10 @@ index 000000000..64217d787
 +})
 diff --git a/test/integration/singlecluster/controller/jobs/raycluster/reapply/raycluster_reapply_test.go b/test/integration/singlecluster/controller/jobs/raycluster/reapply/raycluster_reapply_test.go
 new file mode 100644
-index 000000000..b51c82806
+index 000000000..c9fb48e6c
 --- /dev/null
 +++ b/test/integration/singlecluster/controller/jobs/raycluster/reapply/raycluster_reapply_test.go
-@@ -0,0 +1,254 @@
+@@ -0,0 +1,255 @@
 +/*
 +Copyright The Kubernetes Authors.
 +
@@ -690,6 +787,7 @@ index 000000000..b51c82806
 +
 +		ginkgo.BeforeAll(func() {
 +			features.SetFeatureGateDuringTest(ginkgo.GinkgoTB(), features.ElasticJobsViaWorkloadSlices, true)
++			features.SetFeatureGateDuringTest(ginkgo.GinkgoTB(), features.ElasticJobsViaWorkloadSlicesRayTemplateRestamp, true)
 +			features.SetFeatureGateDuringTest(ginkgo.GinkgoTB(), features.ElasticJobsViaWorkloadSlicesFlavorChangeFromZero, false)
 +			fwk.StartManager(ctx, cfg, managerAndSchedulerSetup())
 +		})
@@ -1012,10 +1110,10 @@ index 000000000..673102737
 +}
 diff --git a/test/integration/singlecluster/controller/jobs/raycluster/reapply/webhook_manifests_test.go b/test/integration/singlecluster/controller/jobs/raycluster/reapply/webhook_manifests_test.go
 new file mode 100644
-index 000000000..fff4495e6
+index 000000000..f9e6bc1e8
 --- /dev/null
 +++ b/test/integration/singlecluster/controller/jobs/raycluster/reapply/webhook_manifests_test.go
-@@ -0,0 +1,79 @@
+@@ -0,0 +1,80 @@
 +/*
 +Copyright The Kubernetes Authors.
 +
@@ -1067,6 +1165,7 @@ index 000000000..fff4495e6
 +			kept := cfg.Webhooks[:0]
 +			for _, wh := range cfg.Webhooks {
 +				if wh.Name == "mraycluster.kb.io" {
++					wh.Rules[0].Operations = append(wh.Rules[0].Operations, admissionregistrationv1.Update)
 +					kept = append(kept, wh)
 +				}
 +			}

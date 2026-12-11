@@ -471,10 +471,10 @@ index 0d29dbda5..3528d2fb2 100644
 +
  						status.reasons = append(status.reasons, msg)
 diff --git a/pkg/scheduler/scheduler.go b/pkg/scheduler/scheduler.go
-index 3f4f09259..61c407936 100644
+index 63433ed6e..7d6a4d63f 100644
 --- a/pkg/scheduler/scheduler.go
 +++ b/pkg/scheduler/scheduler.go
-@@ -1867,3 +1867,4 @@ func (s *Scheduler) computeAssignmentPlan(ctx context.Context, log logr.Logger,
+@@ -1864,3 +1864,4 @@ func (s *Scheduler) computeAssignmentPlan(ctx context.Context, log logr.Logger,
  
 -	if !assignmentPlan.CanFit() && assignmentPlan.Error == nil && workload.MinCountsUsable(wl.Obj) {
 +	_, needsGreedySplit := flavorassigner.ParseGreedySplit(initialAssignment.Message())
@@ -600,10 +600,10 @@ index bfff290a4..1ae87c092 100644
 +	}
 +}
 diff --git a/pkg/workloadslicing/initial_min_counts.go b/pkg/workloadslicing/initial_min_counts.go
-index 241041de5..174bc7ab5 100644
+index b882d8ddf..a46c07f92 100644
 --- a/pkg/workloadslicing/initial_min_counts.go
 +++ b/pkg/workloadslicing/initial_min_counts.go
-@@ -37,2 +37,6 @@ func syncInitialMinCounts(wl *kueue.Workload, jobPodSets []kueue.PodSet) {
+@@ -41,2 +41,6 @@ func syncInitialMinCounts(wl *kueue.Workload, jobPodSets []kueue.PodSet) {
  	}
 +	if HasSplitEntries(wl.Spec.PodSets) {
 +		refreshInitialSplitMinCounts(wl, jobPodSets)
@@ -611,12 +611,12 @@ index 241041de5..174bc7ab5 100644
 +	}
  	for i := range wl.Spec.PodSets {
 diff --git a/pkg/workloadslicing/manager.go b/pkg/workloadslicing/manager.go
-index 0050ad191..9195ee6ff 100644
+index 62cb1c7ac..4f9c6d953 100644
 --- a/pkg/workloadslicing/manager.go
 +++ b/pkg/workloadslicing/manager.go
 @@ -167,2 +167,5 @@ func (r *Manager) EnsureWorkloadSlices(
  			}
-+			if err := r.splitRefusedProbe(ctx, jobObject, workloads, wl); err != nil {
++			if err := r.splitRefusedProbe(ctx, jobObject, workloads, wl, options); err != nil {
 +				return nil, true, err
 +			}
  			return wl, true, nil
@@ -625,7 +625,7 @@ index 0050ad191..9195ee6ff 100644
 -	if replaced == nil {
 +	if replaced == nil && ReplacementForKey(probe) != nil {
  		return nil
-@@ -286,3 +289,3 @@ func (r *Manager) splitRefusedProbe(ctx context.Context, jobObject client.Object
+@@ -292,3 +295,3 @@ func (r *Manager) splitRefusedProbe(ctx context.Context, jobObject client.Object
  		ctrl.LoggerFrom(ctx).V(3).Info("Splitting the growth of a refused workload slice into PodSets that may take another flavor",
 -			"workload", workload.Key(probe), "replaced", workload.Key(replaced))
 +			"workload", workload.Key(probe))
@@ -1280,7 +1280,7 @@ index 000000000..11d06fbed
 +	}
 +}
 diff --git a/pkg/workloadslicing/flavor_split_test.go b/pkg/workloadslicing/flavor_split_test.go
-index 703a5d8ac..e9caf5ca6 100644
+index a82b1c4a7..a1fbf366a 100644
 --- a/pkg/workloadslicing/flavor_split_test.go
 +++ b/pkg/workloadslicing/flavor_split_test.go
 @@ -292,2 +292,8 @@ func TestSplitGrowth(t *testing.T) {
@@ -1294,7 +1294,7 @@ index 703a5d8ac..e9caf5ca6 100644
  		"a PodSet whose topology request only names pod index labels is split": {
 diff --git a/pkg/workloadslicing/greedy_split_test.go b/pkg/workloadslicing/greedy_split_test.go
 new file mode 100644
-index 000000000..cce7800d4
+index 000000000..467df560a
 --- /dev/null
 +++ b/pkg/workloadslicing/greedy_split_test.go
 @@ -0,0 +1,142 @@
@@ -1396,7 +1396,7 @@ index 000000000..cce7800d4
 +func TestInitialNonzeroSliceSplitsThroughManager(t *testing.T) {
 +	for _, partial := range []bool{false, true} {
 +		t.Run(fmt.Sprint(partial), func(t *testing.T) {
-+			features.SetFeatureGatesDuringTest(t, map[featuregate.Feature]bool{features.ElasticJobsViaWorkloadSlicesFlavorSplit: true, features.ElasticJobsViaWorkloadSlicesFlavorChangeFromZero: true})
++			features.SetFeatureGatesDuringTest(t, map[featuregate.Feature]bool{features.ElasticJobsViaWorkloadSlicesFlavorSplit: true, features.ElasticJobsViaWorkloadSlicesFlavorChangeFromZero: true, features.ElasticJobsViaWorkloadSlicesMinCountSync: true})
 +			ctx, _ := utiltesting.ContextWithLog(t)
 +			job := &batchv1.Job{ObjectMeta: metav1.ObjectMeta{Name: "job", Namespace: "ns", UID: "job-uid"}}
 +			ps := api.MakePodSet("workers", 24).Obj()
@@ -1442,10 +1442,10 @@ index 000000000..cce7800d4
 +}
 diff --git a/test/integration/singlecluster/controller/jobs/rayjob/greedy_split_test.go b/test/integration/singlecluster/controller/jobs/rayjob/greedy_split_test.go
 new file mode 100644
-index 000000000..3427395d6
+index 000000000..4df614916
 --- /dev/null
 +++ b/test/integration/singlecluster/controller/jobs/rayjob/greedy_split_test.go
-@@ -0,0 +1,82 @@
+@@ -0,0 +1,83 @@
 +// Verifies that a first nonzero RayJob slice consumes a greedy proposal and reaches admission through the job reconciler.
 +
 +package rayjob
@@ -1472,6 +1472,7 @@ index 000000000..3427395d6
 +		features.SetFeatureGatesDuringTest(ginkgo.GinkgoTB(), map[featuregate.Feature]bool{
 +			features.ElasticJobsViaWorkloadSlices:                          true,
 +			features.ElasticJobsViaWorkloadSlicesWithPartialReplicaScaleUp: true,
++			features.ElasticJobsViaWorkloadSlicesMinCountSync:              true,
 +			features.ElasticJobsViaWorkloadSlicesFlavorChangeFromZero:      true,
 +			features.ElasticJobsViaWorkloadSlicesFlavorSplit:               true,
 +		})

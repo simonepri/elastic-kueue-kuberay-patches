@@ -6,7 +6,7 @@ Subject: [PATCH] feat: retry preemption with topology-aware victim selection
 
 When Kueue selects preemption candidates purely by priority without considering topology domains, the preemption targets can be spread across different domains. The resulting placement fails topology assignment checks, leaving the preemptor unadmitted and preventing quota from being utilized effectively.
 
-Introduce a topology-aware preemption retry mechanism that searches candidate placements across topology domains when standard preemption fails TAS constraints. Free candidates within coherent topology domains and select the candidate group with the lowest preemption cost. In classical preemption, evict a workload of another ClusterQueue only if that ClusterQueue keeps the nominal quota it borrowed, or if the workload, once evicted, still could not take its quota back by preempting within its own ClusterQueue; otherwise the two ClusterQueues reclaim the same capacity from each other in turn.
+Introduce a topology-aware preemption retry mechanism that searches candidate placements across topology domains when standard preemption fails TAS constraints. Free candidates within coherent topology domains and select the candidate group with the lowest preemption cost. In classical preemption, evict a workload of another ClusterQueue only if that ClusterQueue keeps the nominal quota it borrowed, or if the workload, once evicted, still could not take its quota back by preempting within its own ClusterQueue; otherwise the two ClusterQueues reclaim the same capacity from each other in turn. Enable topology retries with TASPreemptionRetry.
 ---
 diff --git a/pkg/cache/scheduler/snapshot_workload_usage.go b/pkg/cache/scheduler/snapshot_workload_usage.go
 new file mode 100644
@@ -149,6 +149,29 @@ index 000000000..7a3fd978c
 +	}
 +	return sum
 +}
+diff --git a/pkg/features/kube_features.go b/pkg/features/kube_features.go
+index da1176db0..3b6923eda 100644
+--- a/pkg/features/kube_features.go
++++ b/pkg/features/kube_features.go
+@@ -30,2 +30,5 @@ import (
+ const (
++	// TASPreemptionRetry searches topology placements after ordinary preemption fails.
++	TASPreemptionRetry featuregate.Feature = "TASPreemptionRetry"
++
+ 	// ElasticJobsViaWorkloadSlicesFlavorPlacement applies flavor placement to elastic pods.
+@@ -1062,3 +1065,3 @@ const (
+ 	// workload tolerates downscaling.
+-	PartialPreemption featuregate.Feature = "PartialPreemption"
++	PartialPreemption       featuregate.Feature = "PartialPreemption"
+ 	PartialWorkerPreemption featuregate.Feature = "PartialWorkerPreemption"
+@@ -1131,2 +1134,3 @@ func init() {
+ var defaultFeatureGateDependencies = map[featuregate.Feature][]featuregate.Feature{
++	TASPreemptionRetry:                                  {TopologyAwareScheduling},
+ 	ElasticJobsViaWorkloadSlicesFlavorPlacement:         {ElasticJobsViaWorkloadSlicesFlavorChangeFromZero},
+@@ -1184,2 +1188,3 @@ var defaultFeatureGateDependencies = map[featuregate.Feature][]featuregate.Featu
+ var defaultVersionedFeatureGates = map[featuregate.Feature]featuregate.VersionedSpecs{
++	TASPreemptionRetry:                             {{Version: version.MustParse("0.21"), Default: false, PreRelease: featuregate.Alpha}},
+ 	ElasticJobsViaWorkloadSlicesFlavorPlacement:    {{Version: version.MustParse("0.21"), Default: false, PreRelease: featuregate.Alpha}},
 diff --git a/pkg/scheduler/assignment/native/native.go b/pkg/scheduler/assignment/native/native.go
 index 653528962..3cfd43f8f 100644
 --- a/pkg/scheduler/assignment/native/native.go
@@ -569,10 +592,10 @@ index 2a5204110..a7a137da3 100644
  // workloadQuotaFits determines if the quota requested by the workload is available in
 diff --git a/pkg/scheduler/preemption/topology_retry.go b/pkg/scheduler/preemption/topology_retry.go
 new file mode 100644
-index 000000000..9248a4196
+index 000000000..c8f9f02c1
 --- /dev/null
 +++ b/pkg/scheduler/preemption/topology_retry.go
-@@ -0,0 +1,557 @@
+@@ -0,0 +1,558 @@
 +/*
 +Copyright The Kubernetes Authors.
 +
@@ -604,6 +627,7 @@ index 000000000..9248a4196
 +
 +	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
 +	schdcache "sigs.k8s.io/kueue/pkg/cache/scheduler"
++	"sigs.k8s.io/kueue/pkg/features"
 +	"sigs.k8s.io/kueue/pkg/scheduler/flavorassigner"
 +	"sigs.k8s.io/kueue/pkg/util/priority"
 +	utiltas "sigs.k8s.io/kueue/pkg/util/tas"
@@ -644,7 +668,7 @@ index 000000000..9248a4196
 +) ([]*Target, TopologyRetry) {
 +	pCtx := p.buildContext(ctx, wl, assignment, snapshot, opts...)
 +	targets := p.getTargets(ctx, p.getPreemptionStrategyIterator(ctx, pCtx))
-+	if len(targets) > 0 || !pCtx.topologyBlocked {
++	if len(targets) > 0 || !pCtx.topologyBlocked || !features.Enabled(features.TASPreemptionRetry) {
 +		return targets, nil
 +	}
 +	return nil, func(ctx context.Context) []*Target {
@@ -1835,6 +1859,24 @@ index 3dfc90088..da847a30d 100644
 +		assignmentPlan = topologyRetry(ctx)
 +	}
  
+diff --git a/pkg/features/kube_features_test.go b/pkg/features/kube_features_test.go
+index 50cf7bc82..fded7dbda 100644
+--- a/pkg/features/kube_features_test.go
++++ b/pkg/features/kube_features_test.go
+@@ -318,2 +318,13 @@ func TestFeatureGateDependencies(t *testing.T) {
+ 
++		"TASPreemptionRetry: rejects missing TopologyAwareScheduling": {
++			feature: TASPreemptionRetry,
++			set:     map[string]bool{string(TASPreemptionRetry): true, string(TopologyAwareScheduling): false},
++			wantErr: cmpopts.AnyError,
++		},
++		"TASPreemptionRetry: accepts TopologyAwareScheduling": {
++			feature:     TASPreemptionRetry,
++			set:         map[string]bool{string(TASPreemptionRetry): true, string(TopologyAwareScheduling): true},
++			wantEnabled: map[featuregate.Feature]bool{TASPreemptionRetry: true},
++		},
++
+ 		// AdmissionFairSharingAnchorAtQuotaReservation only does anything while AdmissionFairSharing
 diff --git a/pkg/scheduler/preemption/preemption_tas_bench_test.go b/pkg/scheduler/preemption/preemption_tas_bench_test.go
 new file mode 100644
 index 000000000..2ed96e848
@@ -2005,10 +2047,10 @@ index 000000000..2ed96e848
 +}
 diff --git a/pkg/scheduler/preemption/preemption_tas_test.go b/pkg/scheduler/preemption/preemption_tas_test.go
 new file mode 100644
-index 000000000..0bc21968e
+index 000000000..c9d759796
 --- /dev/null
 +++ b/pkg/scheduler/preemption/preemption_tas_test.go
-@@ -0,0 +1,256 @@
+@@ -0,0 +1,257 @@
 +/*
 +Copyright The Kubernetes Authors.
 +
@@ -2056,6 +2098,7 @@ index 000000000..0bc21968e
 +)
 +
 +func TestPreemptionReclaimsTopologyDomain(t *testing.T) {
++	features.SetFeatureGateDuringTest(t, features.TASPreemptionRetry, true)
 +	now := time.Now().Truncate(time.Second)
 +	worker := utiltestingapi.MakeWorkload("worker", "default").Priority(1).
 +		PodSets(*utiltestingapi.MakePodSet("main", 1).Request(corev1.ResourceCPU, "1").UnconstrainedTopologyRequest().Obj())
@@ -2267,10 +2310,10 @@ index 000000000..0bc21968e
 +}
 diff --git a/pkg/scheduler/preemption/topology_retry_limits_test.go b/pkg/scheduler/preemption/topology_retry_limits_test.go
 new file mode 100644
-index 000000000..8f5adc8fd
+index 000000000..edeac5259
 --- /dev/null
 +++ b/pkg/scheduler/preemption/topology_retry_limits_test.go
-@@ -0,0 +1,357 @@
+@@ -0,0 +1,359 @@
 +/*
 +Copyright The Kubernetes Authors.
 +
@@ -2325,6 +2368,7 @@ index 000000000..8f5adc8fd
 +// taking 3 CPUs from "b", which stops being a candidate once it is back at
 +// its nominal quota, so only the last node can be freed.
 +func TestTopologyRetryRespectsReclaimLimits(t *testing.T) {
++	features.SetFeatureGateDuringTest(t, features.TASPreemptionRetry, true)
 +	modes := []struct {
 +		name         string
 +		cacheEnabled bool
@@ -2448,6 +2492,7 @@ index 000000000..8f5adc8fd
 +// quota to its parent only past its guaranteed quota, and a cheap victim the
 +// placement does not need must not use up what a lender may give.
 +func TestTopologyRetryMatchesStrategyLimits(t *testing.T) {
++	features.SetFeatureGateDuringTest(t, features.TASPreemptionRetry, true)
 +	gpu := corev1.ResourceName("example.com/gpu")
 +	cpu := func(nominal string, limits ...string) kueue.FlavorQuotas {
 +		return *utiltestingapi.MakeFlavorQuotas("tas").Resource(corev1.ResourceCPU, append([]string{nominal}, limits...)...).Obj()
@@ -2630,10 +2675,10 @@ index 000000000..8f5adc8fd
 +}
 diff --git a/pkg/scheduler/preemption/topology_retry_stability_test.go b/pkg/scheduler/preemption/topology_retry_stability_test.go
 new file mode 100644
-index 000000000..c5a82c937
+index 000000000..7b013c021
 --- /dev/null
 +++ b/pkg/scheduler/preemption/topology_retry_stability_test.go
-@@ -0,0 +1,271 @@
+@@ -0,0 +1,299 @@
 +/*
 +Copyright The Kubernetes Authors.
 +
@@ -2791,6 +2836,7 @@ index 000000000..c5a82c937
 +// back the reclaimer's medium workload, whose queue borrows only through its
 +// own low workload.
 +func TestTopologyRetryStableReclaim(t *testing.T) {
++	features.SetFeatureGateDuringTest(t, features.TASPreemptionRetry, true)
 +	cases := map[string]struct {
 +		admitted   []overshootWorkload
 +		incomingCQ kueue.ClusterQueueReference
@@ -2905,12 +2951,39 @@ index 000000000..c5a82c937
 +		}
 +	}
 +}
++
++func TestTopologyRetryPreservesUpstreamBehaviorWhenGateOff(t *testing.T) {
++	for _, tc := range []struct {
++		name    string
++		enabled bool
++	}{
++		{name: "disabled"},
++		{name: "enabled", enabled: true},
++	} {
++		t.Run(tc.name, func(t *testing.T) {
++			features.SetFeatureGateDuringTest(t, features.TopologyAwareScheduling, true)
++			features.SetFeatureGateDuringTest(t, features.TASPreemptionRetry, tc.enabled)
++			ctx, log := utiltesting.ContextWithLog(t)
++			snapshot, incoming, assignment := newOvershootCluster(ctx, t, log, []overshootWorkload{
++				{name: "victim-medium", cq: "victim", priority: overshootMedium, podCPU: 4, nodes: []string{"n00", "n01"}, age: 100},
++				{name: "victim-low", cq: "victim", priority: overshootLow, podCPU: 1, nodes: []string{"n02"}, age: 1},
++				{name: "other-a", cq: "other", priority: overshootMedium, podCPU: 1, nodes: []string{"n02"}, age: 50},
++				{name: "other-b", cq: "other", priority: overshootMedium, podCPU: 1, nodes: []string{"n03"}, age: 50},
++			}, "reclaimer", nil, 0)
++			p := New(nil, workload.Ordering{}, &utiltesting.EventRecorder{}, nil, false, clocktesting.NewFakeClock(time.Now()), nil, preemptexpectations.New(), nil, nil)
++			targets, retry := p.GetTargets(ctx, incoming, snapshot, assignment, WithNodeFeasibilityEvaluator(snapshot.NativeNodeEvaluator))
++			if len(targets) != 0 || (retry != nil) != tc.enabled {
++				t.Fatalf("ordinary targets = %v, retry = %t; want no targets and retry %t", targets, retry != nil, tc.enabled)
++			}
++		})
++	}
++}
 diff --git a/pkg/scheduler/preemption/topology_retry_test.go b/pkg/scheduler/preemption/topology_retry_test.go
 new file mode 100644
-index 000000000..7bfda2f2a
+index 000000000..2dc8f8ec8
 --- /dev/null
 +++ b/pkg/scheduler/preemption/topology_retry_test.go
-@@ -0,0 +1,401 @@
+@@ -0,0 +1,407 @@
 +/*
 +Copyright The Kubernetes Authors.
 +
@@ -3064,6 +3137,7 @@ index 000000000..7bfda2f2a
 +}
 +
 +func TestTopologyRetryComparesEveryDomain(t *testing.T) {
++	features.SetFeatureGateDuringTest(t, features.TASPreemptionRetry, true)
 +	cases := map[string]struct {
 +		priorities  [][]int32
 +		wantTargets []string
@@ -3121,6 +3195,7 @@ index 000000000..7bfda2f2a
 +}
 +
 +func TestTopologyRetryPreservesFairSharingFallback(t *testing.T) {
++	features.SetFeatureGateDuringTest(t, features.TASPreemptionRetry, true)
 +	for _, enabled := range []bool{false, true} {
 +		t.Run(fmt.Sprintf("fallback=%t", enabled), func(t *testing.T) {
 +			features.SetFeatureGateDuringTest(t, features.FairSharingPreemptWithinClusterQueueFallback, enabled)
@@ -3156,6 +3231,7 @@ index 000000000..7bfda2f2a
 +}
 +
 +func TestTopologyRetryRemembersFailures(t *testing.T) {
++	features.SetFeatureGateDuringTest(t, features.TASPreemptionRetry, true)
 +	features.SetFeatureGateDuringTest(t, features.TopologyAwareScheduling, true)
 +	ctx, log := utiltesting.ContextWithLog(t)
 +	// Every node holds a workload of the incoming workload's priority, so no
@@ -3218,6 +3294,7 @@ index 000000000..7bfda2f2a
 +}
 +
 +func TestTopologyRetryForgetsFailuresAfterPriorityBoost(t *testing.T) {
++	features.SetFeatureGateDuringTest(t, features.TASPreemptionRetry, true)
 +	features.SetFeatureGateDuringTest(t, features.TopologyAwareScheduling, true)
 +	features.SetFeatureGateDuringTest(t, features.PriorityBoost, true)
 +	ctx, log := utiltesting.ContextWithLog(t)
@@ -3265,6 +3342,7 @@ index 000000000..7bfda2f2a
 +}
 +
 +func TestTopologyRetryWithDistinctPriorities(t *testing.T) {
++	features.SetFeatureGateDuringTest(t, features.TASPreemptionRetry, true)
 +	const nodes, slots = 64, 4
 +	for _, fairSharing := range []*config.FairSharing{nil, {}} {
 +		t.Run(fmt.Sprintf("fairsharing=%t", fairSharing != nil), func(t *testing.T) {
@@ -3290,6 +3368,7 @@ index 000000000..7bfda2f2a
 +// all have different priorities, so the lowest priority ceiling at which a
 +// node can be freed is three quarters of the way up.
 +func BenchmarkTopologyRetryDistinctPriorities(b *testing.B) {
++	features.SetFeatureGateDuringTest(b, features.TASPreemptionRetry, true)
 +	const slots = 4
 +	for _, nodes := range []int{64, 256, 1024} {
 +		b.Run(fmt.Sprintf("nodes=%d", nodes), func(b *testing.B) {
@@ -3314,10 +3393,10 @@ index 000000000..7bfda2f2a
 +}
 diff --git a/pkg/scheduler/scheduler_tas_topology_retry_test.go b/pkg/scheduler/scheduler_tas_topology_retry_test.go
 new file mode 100644
-index 000000000..7d9f1f090
+index 000000000..389813e3f
 --- /dev/null
 +++ b/pkg/scheduler/scheduler_tas_topology_retry_test.go
-@@ -0,0 +1,160 @@
+@@ -0,0 +1,161 @@
 +/*
 +Copyright The Kubernetes Authors.
 +
@@ -3364,6 +3443,7 @@ index 000000000..7d9f1f090
 +// partially admitted takes ordinary preemption at a reduced count whenever
 +// one succeeds, and otherwise frees a whole node at the full count.
 +func TestTopologyRetryWithPartialAdmission(t *testing.T) {
++	features.SetFeatureGateDuringTest(t, features.TASPreemptionRetry, true)
 +	now := time.Now().Truncate(time.Second)
 +	cases := map[string]struct {
 +		oldX1CPU    string
@@ -3480,10 +3560,10 @@ index 000000000..7d9f1f090
 +}
 diff --git a/test/integration/singlecluster/tas/tas_cohort_reclaim_loop_test.go b/test/integration/singlecluster/tas/tas_cohort_reclaim_loop_test.go
 new file mode 100644
-index 000000000..0452d0679
+index 000000000..3ced2c76a
 --- /dev/null
 +++ b/test/integration/singlecluster/tas/tas_cohort_reclaim_loop_test.go
-@@ -0,0 +1,222 @@
+@@ -0,0 +1,224 @@
 +/*
 +Copyright The Kubernetes Authors.
 +
@@ -3516,6 +3596,7 @@ index 000000000..0452d0679
 +
 +	config "sigs.k8s.io/kueue/apis/config/v1beta2"
 +	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
++	"sigs.k8s.io/kueue/pkg/features"
 +	utiltesting "sigs.k8s.io/kueue/pkg/util/testing"
 +	utiltestingapi "sigs.k8s.io/kueue/pkg/util/testing/v1beta2"
 +	testingnode "sigs.k8s.io/kueue/pkg/util/testingjobs/node"
@@ -3545,6 +3626,7 @@ index 000000000..0452d0679
 +		fwk.StopManager(ctx)
 +	})
 +	ginkgo.BeforeEach(func() {
++		features.SetFeatureGateDuringTest(ginkgo.GinkgoTB(), features.TASPreemptionRetry, true)
 +		ns = behavioral.CreateNamespaceFromPrefixWithLog(ctx, k8sClient, "tas-reclaim-loop-")
 +	})
 +	ginkgo.AfterEach(func() {
@@ -3708,10 +3790,10 @@ index 000000000..0452d0679
 +})
 diff --git a/test/integration/singlecluster/tas/tas_preemption_topology_test.go b/test/integration/singlecluster/tas/tas_preemption_topology_test.go
 new file mode 100644
-index 000000000..ab54e42c0
+index 000000000..93e0d2ee6
 --- /dev/null
 +++ b/test/integration/singlecluster/tas/tas_preemption_topology_test.go
-@@ -0,0 +1,305 @@
+@@ -0,0 +1,307 @@
 +/*
 +Copyright The Kubernetes Authors.
 +
@@ -3745,6 +3827,7 @@ index 000000000..ab54e42c0
 +
 +	config "sigs.k8s.io/kueue/apis/config/v1beta2"
 +	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
++	"sigs.k8s.io/kueue/pkg/features"
 +	utiltas "sigs.k8s.io/kueue/pkg/util/tas"
 +	utiltesting "sigs.k8s.io/kueue/pkg/util/testing"
 +	utiltestingapi "sigs.k8s.io/kueue/pkg/util/testing/v1beta2"
@@ -3836,6 +3919,7 @@ index 000000000..ab54e42c0
 +			fwk.StopManager(ctx)
 +		})
 +		ginkgo.BeforeEach(func() {
++			features.SetFeatureGateDuringTest(ginkgo.GinkgoTB(), features.TASPreemptionRetry, true)
 +			ns = behavioral.CreateNamespaceFromPrefixWithLog(ctx, k8sClient, "tas-reclaim-")
 +		})
 +		ginkgo.AfterEach(func() {

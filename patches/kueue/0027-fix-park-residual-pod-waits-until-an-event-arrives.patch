@@ -1,0 +1,1437 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Simone Primarosa <simone.primarosa@gmail.com>
+Date: Fri, 11 Dec 2026 17:30:00 +0100
+Subject: [PATCH] fix: park residual pod waits until an event arrives
+
+A workload whose flavor assignment evaluates to DeferredFit because it is waiting for bound Pods of released TAS reservations to terminate or be deleted is requeued immediately as a sticky ClusterQueue head on every scheduling cycle. Because no event gates the next evaluation and WaitUntilWithBackoff caps backoff at 10ms, the scheduler busy-loops at roughly 100 cycles per second for the entire duration of the wait (and also repeatedly re-evaluates lower-priority cohort siblings skipped by the held capacity), generating high CPU usage and thousands of WaitingForPreemptedWorkloads events (kubernetes-sigs/kueue#20299).
+
+Behind the default-off Alpha feature gate ParkResidualWaitUntilEvent (depending on TASResidualPodAccounting), keep residual-wait workloads in the active heap as sticky heads so every cycle that runs still books their capacity, but park them (along with lower-priority siblings skipped during no-op cycles) so QueueManager.Heads blocks until an event can change the outcome. Wake parked workloads immediately via a direct WakeParked() call from PodUsageReconciler.notifyFreedNode when a node frees capacity, on requeuer runs even when zero inadmissible workloads move, on any external Broadcast(), and via a 5-second safety-net recheck timer.
+---
+diff --git a/pkg/cache/queue/cluster_queue.go b/pkg/cache/queue/cluster_queue.go
+index 8019aed7..29fefb6d 100644
+--- a/pkg/cache/queue/cluster_queue.go
++++ b/pkg/cache/queue/cluster_queue.go
+@@ -558,7 +558,7 @@ func (c *ClusterQueue) requeueIfNotPresent(log logr.Logger, wInfo *workload.Info
+ 	// of preemptorWorkload). For BestEffortFIFO queues, this also makes it sticky at the head.
+ 	// The preemptor workload is set under the lock so heap operations, which also hold the lock,
+ 	// never observe it changing mid-sort. See Kueue#12740.
+-	if reason == RequeueReasonPendingPreemption || reason == RequeueReasonPendingMigration {
++	if reason == RequeueReasonPendingPreemption || reason == RequeueReasonPendingMigration || reason == RequeueReasonResidualWait {
+ 		if logV := log.V(5); logV.Enabled() {
+ 			logV.Info("Setting preemptor workload", "clusterQueue", klog.KRef("", string(wInfo.ClusterQueue)), "workload", klog.KObj(wInfo.Obj))
+ 		}
+@@ -858,6 +858,8 @@ func (c *ClusterQueue) RequeueIfNotPresent(ctx context.Context, wInfo *workload.
+ 		immediate = reason == RequeueReasonFailedAfterNomination ||
+ 			reason == RequeueReasonSnapshotFailed ||
+ 			reason == RequeueReasonPendingPreemption ||
++			reason == RequeueReasonResidualWait ||
++			reason == RequeueReasonParkedSkip ||
+ 			reason == RequeueReasonPendingMigration ||
+ 			reason == RequeueReasonPreemptionFailed
+ 	}
+diff --git a/pkg/cache/queue/inadmissible_workloads.go b/pkg/cache/queue/inadmissible_workloads.go
+index 5d2a328e..a801d02d 100644
+--- a/pkg/cache/queue/inadmissible_workloads.go
++++ b/pkg/cache/queue/inadmissible_workloads.go
+@@ -116,6 +116,8 @@ func requeueWorkloadsCQWithRetry(ctx context.Context, m *Manager, clusterQueueNa
+ 		log.V(3).Info("Moved workloads", "clusterQueue", klog.KRef("", string(cq.name)), "count", moved)
+ 		reportPendingWorkloads(m, cq.name)
+ 		m.Broadcast()
++	} else {
++		m.wakeParkedLocked()
+ 	}
+ 	return moved, retry
+ }
+@@ -147,6 +149,8 @@ func requeueWorkloadsCohortWithRetry(ctx context.Context, m *Manager, rootCohort
+ 	if moved > 0 {
+ 		log.V(3).Info("Moved inadmissible workloads in tree", "rootCohort", klog.KRef("", string(cohort.Name)), "count", moved)
+ 		m.Broadcast()
++	} else {
++		m.wakeParkedLocked()
+ 	}
+ 	return moved, retry
+ }
+diff --git a/pkg/cache/queue/manager.go b/pkg/cache/queue/manager.go
+index 6b99155f..4f93e9a0 100644
+--- a/pkg/cache/queue/manager.go
++++ b/pkg/cache/queue/manager.go
+@@ -197,6 +197,8 @@ type Manager struct {
+ 	// Once the Evicted condition is observed by scheduler the expectation
+ 	// can be removed - the expectation is satisfied.
+ 	preemptionExpectations *expectations.Store
++
++	residualParking residualParking
+ }
+ 
+ // NewManager is a factory for cache.queue.Manager. For tests,
+@@ -941,9 +943,7 @@ func (m *Manager) requeueWorkloadLocked(ctx context.Context, info *workload.Info
+ 	}
+ 	reportCQPendingWorkloads(m, cq)
+ 	reportLQPendingWorkloads(m, q)
+-	if added {
+-		m.Broadcast()
+-	}
++	m.afterRequeueLocked(wlKey, reason, added)
+ 	return added, nil
+ }
+ 
+@@ -1076,7 +1076,7 @@ func (m *Manager) Heads(ctx context.Context) []Head {
+ 	defer m.Unlock()
+ 	log := ctrl.LoggerFrom(ctx)
+ 	for {
+-		workloads := m.heads()
++		workloads := m.headsUnlessParked()
+ 		log.V(3).Info("Obtained ClusterQueue heads", "count", len(workloads))
+ 		if len(workloads) != 0 {
+ 			return workloads
+@@ -1175,6 +1175,7 @@ func (m *Manager) ForgetInflight(cqName kueue.ClusterQueueReference, key workloa
+ }
+ 
+ func (m *Manager) Broadcast() {
++	m.residualParking.seq.Add(1)
+ 	m.cond.Broadcast()
+ }
+ 
+diff --git a/pkg/cache/queue/residual_wait_parking.go b/pkg/cache/queue/residual_wait_parking.go
+new file mode 100644
+index 00000000..bcd2b8ce
+--- /dev/null
++++ b/pkg/cache/queue/residual_wait_parking.go
+@@ -0,0 +1,163 @@
++/*
++Copyright The Kubernetes Authors.
++
++Licensed under the Apache License, Version 2.0 (the "License");
++you may not use this file except in compliance with the License.
++You may obtain a copy of the License at
++
++    http://www.apache.org/licenses/LICENSE-2.0
++
++Unless required by applicable law or agreed to in writing, software
++distributed under the License is distributed on an "AS IS" BASIS,
++WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++See the License for the specific language governing permissions and
++limitations under the License.
++*/
++
++// Parking of workloads that wait only for residual TAS Pods: they stay the
++// sticky head of their ClusterQueue, but Heads blocks until an event arrives
++// instead of handing them back to the scheduler loop immediately.
++
++package queue
++
++import (
++	"sync/atomic"
++	"time"
++
++	"sigs.k8s.io/kueue/pkg/workload"
++)
++
++// RequeueReasonResidualWait requeues a workload that waits only for bound Pods
++// of released TAS reservations to leave. It behaves like
++// RequeueReasonPendingPreemption (immediate requeue, sticky preemptor), and in
++// addition parks the workload: Heads does not return it again until an event
++// that can change the outcome of its evaluation arrives.
++const RequeueReasonResidualWait RequeueReason = "ResidualWait"
++
++// RequeueReasonParkedSkip requeues a workload that the scheduler skipped
++// because the capacity it needs is held by a workload with
++// RequeueReasonResidualWait, in a cycle that changed nothing. It behaves like
++// RequeueReasonFailedAfterNomination and parks the workload the same way.
++const RequeueReasonParkedSkip RequeueReason = "ParkedSkip"
++
++// residualParkRecheck bounds how long a parked workload waits for an event
++// before it is evaluated again, as a safety net for events that do not reach
++// the queue manager.
++var residualParkRecheck = 5 * time.Second
++
++// residualParking is the parked-workload state of the Manager. Every field
++// except seq is guarded by the Manager lock.
++type residualParking struct {
++	// seq counts the events that can change an evaluation: every Broadcast
++	// except the scheduler's own requeues, requeuer runs, and freed-Pod wakes.
++	seq atomic.Uint64
++	// headsSeq is seq as read when the current scheduling cycle took its heads.
++	headsSeq uint64
++	// parked maps a workload to the seq it was evaluated at.
++	parked map[workload.Reference]uint64
++	// recheckArmed is true while a recheck timer is pending.
++	recheckArmed bool
++}
++
++// headsUnlessParked returns the heads of the queues, or nil when every
++// ClusterQueue with pending workloads has a parked workload at its head and no
++// event arrived since it was evaluated. The caller holds the Manager lock.
++func (m *Manager) headsUnlessParked() []Head {
++	p := &m.residualParking
++	p.headsSeq = p.seq.Load()
++	if len(p.parked) > 0 && m.allHeadsParkedLocked() {
++		return nil
++	}
++	return m.heads()
++}
++
++func (m *Manager) allHeadsParkedLocked() bool {
++	p := &m.residualParking
++	cur := p.seq.Load()
++	if m.secondPassQueue.hasReady() {
++		return false
++	}
++	for cqName, cq := range m.hm.ClusterQueues() {
++		if m.statusChecker != nil && !m.statusChecker.ClusterQueueActive(cqName) {
++			continue
++		}
++		cq.rwm.RLock()
++		penalties := cq.hasPendingPenalties()
++		cq.rwm.RUnlock()
++		if penalties {
++			return false
++		}
++		head := cq.workloads.peekActive()
++		if head == nil {
++			continue
++		}
++		if seq, ok := p.parked[workload.Key(head.Obj)]; !ok || seq != cur {
++			return false
++		}
++	}
++	return true
++}
++
++// afterRequeueLocked records the parked state of a requeued workload and wakes
++// Heads for it, unless the workload is parked.
++func (m *Manager) afterRequeueLocked(key workload.Reference, reason RequeueReason, added bool) {
++	p := &m.residualParking
++	delete(p.parked, key)
++	if added && (reason == RequeueReasonResidualWait || reason == RequeueReasonParkedSkip) {
++		for k, seq := range p.parked {
++			if seq < p.headsSeq {
++				delete(p.parked, k)
++			}
++		}
++		if p.parked == nil {
++			p.parked = make(map[workload.Reference]uint64)
++		}
++		p.parked[key] = p.headsSeq
++		m.armRecheckLocked()
++		return
++	}
++	if added {
++		m.cond.Broadcast()
++	}
++}
++
++func (m *Manager) armRecheckLocked() {
++	p := &m.residualParking
++	if p.recheckArmed {
++		return
++	}
++	p.recheckArmed = true
++	time.AfterFunc(residualParkRecheck, func() {
++		m.Lock()
++		defer m.Unlock()
++		m.residualParking.recheckArmed = false
++		m.wakeParkedLocked()
++	})
++}
++
++// WakeParked makes Heads return parked workloads again. It is a no-op when
++// nothing is parked.
++func (m *Manager) WakeParked() {
++	m.Lock()
++	defer m.Unlock()
++	m.wakeParkedLocked()
++}
++
++func (m *Manager) wakeParkedLocked() {
++	if len(m.residualParking.parked) == 0 {
++		return
++	}
++	m.Broadcast()
++}
++
++func (p *PendingWorkloads) peekActive() *workload.Info {
++	p.RLock()
++	defer p.RUnlock()
++	return p.active.Peek()
++}
++
++func (q *secondPassQueue) hasReady() bool {
++	q.Lock()
++	defer q.Unlock()
++	return len(q.queued) > 0
++}
+diff --git a/pkg/controller/tas/pod_usage_controller.go b/pkg/controller/tas/pod_usage_controller.go
+index cce8bf03..da3b011a 100644
+--- a/pkg/controller/tas/pod_usage_controller.go
++++ b/pkg/controller/tas/pod_usage_controller.go
+@@ -194,6 +194,9 @@ func belongsToNonTASCache(pod *corev1.Pod) bool {
+ 
+ func (r *PodUsageReconciler) notifyFreedNode(nodeName string) {
+ 	r.pending.notify(nodeName)
++	if features.Enabled(features.ParkResidualWaitUntilEvent) {
++		r.queues.WakeParked()
++	}
+ }
+ 
+ // Start implements the Runnable interface. It drains accumulated freed node
+diff --git a/pkg/features/kube_features.go b/pkg/features/kube_features.go
+index 10730f3e..b92775e5 100644
+--- a/pkg/features/kube_features.go
++++ b/pkg/features/kube_features.go
+@@ -766,6 +766,13 @@ const (
+ 	// the earlier flavor, or reporting partial-scan NoFit reasons when remaining flavors fail.
+ 	FlavorFungibilityRescanOnNoFit featuregate.Feature = "FlavorFungibilityRescanOnNoFit"
+ 
++	// Parks a Workload that waits only for the bound Pods of released TAS reservations to
++	// leave: it stays the sticky head of its ClusterQueue and keeps its capacity booked in every
++	// scheduling cycle that runs, but the scheduler loop sleeps until an event can change the
++	// outcome (Pod freed, workload or quota change, requeuer run) instead of re-evaluating it
++	// every few milliseconds.
++	ParkResidualWaitUntilEvent featuregate.Feature = "ParkResidualWaitUntilEvent"
++
+ 	// owner: @iaalm
+ 	//
+ 	// pr: https://github.com/kubernetes-sigs/kueue/pull/10009
+@@ -1223,6 +1230,7 @@ var defaultFeatureGateDependencies = map[featuregate.Feature][]featuregate.Featu
+ 	KueueDRAIntegrationPrioritizedList:                  {KueueDRAIntegration},
+ 	FlavorFungibilityPreserveScanProgress:               {FlavorFungibility},
+ 	FlavorFungibilityRescanOnNoFit:                      {FlavorFungibility, FlavorFungibilityPreserveScanProgress},
++	ParkResidualWaitUntilEvent:                          {TASResidualPodAccounting},
+ 	SchedulingEquivalenceHashingIgnorePodSetName:        {SchedulingEquivalenceHashing},
+ 	MultiKueueReuseClientConnectionConfigForWorkers:     {MultiKueue},
+ 	TASTopologySpreading:                                {TopologyAwareScheduling},
+@@ -1641,6 +1649,10 @@ var defaultVersionedFeatureGates = map[featuregate.Feature]featuregate.Versioned
+ 		{Version: version.MustParse("0.21"), Default: false, PreRelease: featuregate.Alpha},
+ 	},
+ 
++	ParkResidualWaitUntilEvent: {
++		{Version: version.MustParse("0.21"), Default: false, PreRelease: featuregate.Alpha},
++	},
++
+ 	SkipAncestorCheckForDeletedWorkloads: {
+ 		{Version: version.MustParse("0.20"), Default: true, PreRelease: featuregate.Beta},
+ 	},
+diff --git a/pkg/scheduler/residual_wait_parking.go b/pkg/scheduler/residual_wait_parking.go
+new file mode 100644
+index 00000000..24372046
+--- /dev/null
++++ b/pkg/scheduler/residual_wait_parking.go
+@@ -0,0 +1,92 @@
++/*
++Copyright The Kubernetes Authors.
++
++Licensed under the Apache License, Version 2.0 (the "License");
++you may not use this file except in compliance with the License.
++You may obtain a copy of the License at
++
++    http://www.apache.org/licenses/LICENSE-2.0
++
++Unless required by applicable law or agreed to in writing, software
++distributed under the License is distributed on an "AS IS" BASIS,
++WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++See the License for the specific language governing permissions and
++limitations under the License.
++*/
++
++// Chooses the requeue reason of a DeferredFit entry, parking entries that wait
++// only for residual TAS Pods so the scheduler loop does not spin on them.
++
++package scheduler
++
++import (
++	qcache "sigs.k8s.io/kueue/pkg/cache/queue"
++	"sigs.k8s.io/kueue/pkg/features"
++)
++
++// deferredFitRequeueReason returns RequeueReasonResidualWait for an entry that
++// waits only for residual TAS Pods, and RequeueReasonPendingPreemption for
++// every other DeferredFit entry. Waits that other events end (overlapping
++// preemptions, preemption limits, device deallocation) keep the immediate
++// requeue.
++func deferredFitRequeueReason(e *entry) qcache.RequeueReason {
++	if features.Enabled(features.ParkResidualWaitUntilEvent) &&
++		e.assignment.WaitingForResidualTASPods &&
++		!e.assignment.WaitingForDeallocatingDevices &&
++		!e.waitingForOverlappingPreemptions &&
++		!e.waitingForOtherPreemptionsBlockedByPreemptionLimits {
++		return qcache.RequeueReasonResidualWait
++	}
++	return qcache.RequeueReasonPendingPreemption
++}
++
++// parkIfCycleChangedNothing parks the entries that the scheduler would only
++// requeue to be evaluated again, when the cycle changed nothing a later cycle
++// could observe and at least one entry waits only for residual TAS Pods.
++//
++// Such a cycle admitted nothing, issued no preemption, and left every other
++// entry either waiting for residual Pods, skipped because those waiting
++// entries booked the capacity, or inadmissible. Without an external event
++// (Pod freed, Workload, quota or topology change, requeuer run) the next cycle
++// computes the same outcome, so entries skipped by the held capacity are
++// requeued with RequeueReasonParkedSkip to let the loop sleep as well.
++func (s *Scheduler) parkIfCycleChangedNothing(entries, inadmissible []entry, refilled []*entry) {
++	if !features.Enabled(features.ParkResidualWaitUntilEvent) || len(refilled) > 0 {
++		return
++	}
++	waiting := false
++	for _, group := range [][]entry{entries, inadmissible} {
++		for i := range group {
++			e := &group[i]
++			switch {
++			case e.requeueReason == qcache.RequeueReasonResidualWait:
++				waiting = true
++			case isSkippedAfterNomination(e):
++			case e.status == notNominated && isParkSafeRequeueReason(e.requeueReason):
++			default:
++				return
++			}
++		}
++	}
++	if !waiting {
++		return
++	}
++	for _, group := range [][]entry{entries, inadmissible} {
++		for i := range group {
++			if e := &group[i]; isSkippedAfterNomination(e) {
++				e.requeueReason = qcache.RequeueReasonParkedSkip
++			}
++		}
++	}
++}
++
++func isParkSafeRequeueReason(r qcache.RequeueReason) bool {
++	return r == qcache.RequeueReasonNoFit || r == qcache.RequeueReasonPreemptionNoCandidates || r == qcache.RequeueReasonGeneric
++}
++
++// isSkippedAfterNomination reports whether the entry will be requeued as
++// RequeueReasonFailedAfterNomination.
++func isSkippedAfterNomination(e *entry) bool {
++	return e.status == skipped &&
++		(e.requeueReason == qcache.RequeueReasonGeneric || e.requeueReason == qcache.RequeueReasonFailedAfterNomination)
++}
+diff --git a/pkg/scheduler/scheduler.go b/pkg/scheduler/scheduler.go
+index e0967a7c..f2023518 100644
+--- a/pkg/scheduler/scheduler.go
++++ b/pkg/scheduler/scheduler.go
+@@ -435,6 +435,7 @@ func (s *Scheduler) schedule(ctx context.Context) wait.SpeedSignal {
+ 	}
+ 
+ 	// 6. Requeue the heads that were not scheduled.
++	s.parkIfCycleChangedNothing(entries, inadmissibleEntries, refill.refilledEntries())
+ 	result := metrics.AdmissionResultInadmissible
+ 	for i := range entries {
+ 		if s.finishEntry(ctx, log, &entries[i]) {
+@@ -678,7 +679,7 @@ func (s *Scheduler) blockPreempt(log logr.Logger, e *entry, snapshot *schdcache.
+ func deferUntilPreemptionsComplete(ctx context.Context, log logr.Logger, e *entry, snapshot *schdcache.Snapshot, cq *schdcache.ClusterQueueSnapshot) {
+ 	setDeferredFitMessage(e)
+ 	e.quotaReservedReason = kueue.WorkloadQuotaReservedReasonWaitingForPreemptedWorkloads
+-	e.requeueReason = qcache.RequeueReasonPendingPreemption
++	e.requeueReason = deferredFitRequeueReason(e)
+ 	bookUsage(ctx, log, snapshot, cq, e)
+ }
+ 
+diff --git a/pkg/cache/queue/residual_wait_parking_test.go b/pkg/cache/queue/residual_wait_parking_test.go
+new file mode 100644
+index 00000000..4b54a95e
+--- /dev/null
++++ b/pkg/cache/queue/residual_wait_parking_test.go
+@@ -0,0 +1,162 @@
++/*
++Copyright The Kubernetes Authors.
++
++Licensed under the Apache License, Version 2.0 (the "License");
++you may not use this file except in compliance with the License.
++You may obtain a copy of the License at
++
++    http://www.apache.org/licenses/LICENSE-2.0
++
++Unless required by applicable law or agreed to in writing, software
++distributed under the License is distributed on an "AS IS" BASIS,
++WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++See the License for the specific language governing permissions and
++limitations under the License.
++*/
++
++// Tests for Heads blocking on parked residual-wait workloads and the events
++// that wake them.
++
++package queue
++
++import (
++	"context"
++	"testing"
++	"time"
++
++	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
++	preemptexpectations "sigs.k8s.io/kueue/pkg/scheduler/preemption/expectations"
++	utiltesting "sigs.k8s.io/kueue/pkg/util/testing"
++	utiltestingapi "sigs.k8s.io/kueue/pkg/util/testing/v1beta2"
++)
++
++func parkedFixture(t *testing.T, reason RequeueReason) (context.Context, *Manager, *testInadmissibleWorkloadRequeuer, Head) {
++	t.Helper()
++	ctx, log := utiltesting.ContextWithLog(t)
++	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
++	t.Cleanup(cancel)
++	wl := utiltestingapi.MakeWorkload("wl", "ns").Queue("lq").Obj()
++	cl := utiltesting.NewClientBuilder().WithObjects(wl).Build()
++	m, requeuer := NewManagerForUnitTestsWithRequeuer(cl, nil, WithPreemptionExpectations(preemptexpectations.New()))
++	if err := m.AddClusterQueue(ctx, utiltestingapi.MakeClusterQueue("cq").QueueingStrategy(kueue.BestEffortFIFO).Obj()); err != nil {
++		t.Fatal(err)
++	}
++	if err := m.AddLocalQueue(ctx, utiltestingapi.MakeLocalQueue("lq", "ns").ClusterQueue("cq").Obj()); err != nil {
++		t.Fatal(err)
++	}
++	if err := m.AddOrUpdateWorkload(ctx, log, wl); err != nil {
++		t.Fatal(err)
++	}
++	go m.CleanUpOnContext(ctx)
++	heads := m.Heads(ctx)
++	if len(heads) != 1 {
++		t.Fatalf("Heads returned %d workloads, want 1", len(heads))
++	}
++	if !m.RequeueWorkload(ctx, &heads[0].Info, reason, "") {
++		t.Fatal("RequeueWorkload returned false")
++	}
++	return ctx, m, requeuer, heads[0]
++}
++
++// startHeads calls Heads in a goroutine and returns its result channel.
++func startHeads(ctx context.Context, m *Manager) <-chan []Head {
++	ch := make(chan []Head, 1)
++	go func() { ch <- m.Heads(ctx) }()
++	return ch
++}
++
++// awaitHeads reports whether Heads returned within wait.
++func awaitHeads(ch <-chan []Head, wait time.Duration) (bool, []Head) {
++	select {
++	case h := <-ch:
++		return true, h
++	case <-time.After(wait):
++		return false, nil
++	}
++}
++
++func TestHeadsParkedUntilEvent(t *testing.T) {
++	cases := map[string]struct {
++		reason     RequeueReason
++		wantParked bool
++		wake       func(t *testing.T, ctx context.Context, m *Manager, r *testInadmissibleWorkloadRequeuer)
++	}{
++		"residual wait stays parked without events": {reason: RequeueReasonResidualWait, wantParked: true},
++		"residual wait is returned after WakeParked": {
++			reason: RequeueReasonResidualWait, wantParked: true,
++			wake: func(_ *testing.T, _ context.Context, m *Manager, _ *testInadmissibleWorkloadRequeuer) { m.WakeParked() },
++		},
++		"residual wait is returned after a requeuer run that moves nothing": {
++			reason: RequeueReasonResidualWait, wantParked: true,
++			wake: func(_ *testing.T, ctx context.Context, m *Manager, r *testInadmissibleWorkloadRequeuer) {
++				m.QueueAssociatedInadmissibleWorkloadsAfter(ctx, "ns/wl", nil)
++				r.ProcessRequeues(ctx)
++			},
++		},
++		"residual wait is returned after an external Broadcast": {
++			reason: RequeueReasonResidualWait, wantParked: true,
++			wake: func(_ *testing.T, _ context.Context, m *Manager, _ *testInadmissibleWorkloadRequeuer) { m.Broadcast() },
++		},
++		"parked skip stays parked without events":         {reason: RequeueReasonParkedSkip, wantParked: true},
++		"pending preemption is returned immediately":      {reason: RequeueReasonPendingPreemption},
++		"failed after nomination is returned immediately": {reason: RequeueReasonFailedAfterNomination},
++	}
++	for name, tc := range cases {
++		t.Run(name, func(t *testing.T) {
++			ctx, m, requeuer, _ := parkedFixture(t, tc.reason)
++			ch := startHeads(ctx, m)
++			returned, heads := awaitHeads(ch, 300*time.Millisecond)
++			if tc.wantParked {
++				if returned {
++					t.Fatalf("Heads returned %d workloads for a parked workload without an event", len(heads))
++				}
++				if tc.wake == nil {
++					return
++				}
++				tc.wake(t, ctx, m, requeuer)
++				returned, heads = awaitHeads(ch, 5*time.Second)
++			}
++			if !returned || len(heads) != 1 {
++				t.Fatalf("Heads returned (%t, %d workloads), want one workload", returned, len(heads))
++			}
++		})
++	}
++}
++
++func TestHeadsParkedRecheckTimer(t *testing.T) {
++	old := residualParkRecheck
++	residualParkRecheck = 100 * time.Millisecond
++	t.Cleanup(func() { residualParkRecheck = old })
++
++	ctx, m, _, _ := parkedFixture(t, RequeueReasonResidualWait)
++	start := time.Now()
++	returned, heads := awaitHeads(startHeads(ctx, m), 5*time.Second)
++	if !returned || len(heads) != 1 {
++		t.Fatalf("Heads returned (%t, %d workloads), want the parked workload after the recheck", returned, len(heads))
++	}
++	if elapsed := time.Since(start); elapsed < 90*time.Millisecond {
++		t.Errorf("Heads returned after %v, want after the recheck interval", elapsed)
++	}
++}
++
++func TestHeadsParkedSecondWorkloadNotBlocked(t *testing.T) {
++	ctx, m, _, _ := parkedFixture(t, RequeueReasonResidualWait)
++	other := utiltestingapi.MakeWorkload("other", "ns").Queue("lq2").Obj()
++	if err := m.client.Create(ctx, other); err != nil {
++		t.Fatal(err)
++	}
++	if err := m.AddClusterQueue(ctx, utiltestingapi.MakeClusterQueue("cq2").Obj()); err != nil {
++		t.Fatal(err)
++	}
++	if err := m.AddLocalQueue(ctx, utiltestingapi.MakeLocalQueue("lq2", "ns").ClusterQueue("cq2").Obj()); err != nil {
++		t.Fatal(err)
++	}
++	_, log := utiltesting.ContextWithLog(t)
++	if err := m.AddOrUpdateWorkload(ctx, log, other); err != nil {
++		t.Fatal(err)
++	}
++	returned, heads := awaitHeads(startHeads(ctx, m), 5*time.Second)
++	if !returned || len(heads) != 2 {
++		t.Fatalf("Heads returned (%t, %d workloads), want the parked head and the new workload", returned, len(heads))
++	}
++}
+diff --git a/pkg/controller/tas/pod_usage_controller_test.go b/pkg/controller/tas/pod_usage_controller_test.go
+index 183891e4..5524b26b 100644
+--- a/pkg/controller/tas/pod_usage_controller_test.go
++++ b/pkg/controller/tas/pod_usage_controller_test.go
+@@ -20,6 +20,7 @@ import (
+ 	"context"
+ 	"errors"
+ 	"testing"
++	"time"
+ 
+ 	corev1 "k8s.io/api/core/v1"
+ 	"k8s.io/apimachinery/pkg/api/resource"
+@@ -38,6 +39,7 @@ import (
+ 	"sigs.k8s.io/kueue/pkg/cache/scheduler/simulator"
+ 	"sigs.k8s.io/kueue/pkg/constants"
+ 	"sigs.k8s.io/kueue/pkg/features"
++	preemptexpectations "sigs.k8s.io/kueue/pkg/scheduler/preemption/expectations"
+ 	utiltesting "sigs.k8s.io/kueue/pkg/util/testing"
+ 	utiltestingapi "sigs.k8s.io/kueue/pkg/util/testing/v1beta2"
+ 	testingnode "sigs.k8s.io/kueue/pkg/util/testingjobs/node"
+@@ -619,3 +621,59 @@ func TestReconcileNotifiesFreedNodeOnUntrackPod(t *testing.T) {
+ 		})
+ 	}
+ }
++
++func TestNotifyFreedNodeWakesParkedWorkload(t *testing.T) {
++	cases := map[string]struct {
++		gate     bool
++		wantWake bool
++	}{
++		"gate enabled wakes the parked workload": {gate: true, wantWake: true},
++		"gate disabled leaves it parked":         {gate: false, wantWake: false},
++	}
++	for name, tc := range cases {
++		t.Run(name, func(t *testing.T) {
++			features.SetFeatureGateDuringTest(t, features.ParkResidualWaitUntilEvent, tc.gate)
++			ctx, log := utiltesting.ContextWithLog(t)
++			ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
++			defer cancel()
++
++			wl := utiltestingapi.MakeWorkload("wl", "ns").Queue("lq").Obj()
++			cl := utiltesting.NewClientBuilder().WithObjects(wl).Build()
++			queues := qcache.NewManagerForUnitTests(cl, nil, qcache.WithPreemptionExpectations(preemptexpectations.New()))
++			if err := queues.AddClusterQueue(ctx, utiltestingapi.MakeClusterQueue("cq").Obj()); err != nil {
++				t.Fatal(err)
++			}
++			if err := queues.AddLocalQueue(ctx, utiltestingapi.MakeLocalQueue("lq", "ns").ClusterQueue("cq").Obj()); err != nil {
++				t.Fatal(err)
++			}
++			if err := queues.AddOrUpdateWorkload(ctx, log, wl); err != nil {
++				t.Fatal(err)
++			}
++			go queues.CleanUpOnContext(ctx)
++			heads := queues.Heads(ctx)
++			if len(heads) != 1 || !queues.RequeueWorkload(ctx, &heads[0].Info, qcache.RequeueReasonResidualWait, "") {
++				t.Fatalf("could not park the workload, heads=%d", len(heads))
++			}
++
++			woken := make(chan int, 1)
++			go func() { woken <- len(queues.Heads(ctx)) }()
++			r := newPodUsageReconciler(cl, queues, schdcache.New(cl), nil)
++			time.Sleep(100 * time.Millisecond)
++			r.notifyFreedNode("node")
++
++			select {
++			case n := <-woken:
++				if !tc.wantWake {
++					t.Fatalf("Heads returned %d workloads, want it to stay blocked", n)
++				}
++				if n != 1 {
++					t.Fatalf("Heads returned %d workloads, want 1", n)
++				}
++			case <-time.After(500 * time.Millisecond):
++				if tc.wantWake {
++					t.Fatal("Heads stayed blocked after a node was freed")
++				}
++			}
++		})
++	}
++}
+diff --git a/pkg/scheduler/scheduler_residual_wait_parking_test.go b/pkg/scheduler/scheduler_residual_wait_parking_test.go
+new file mode 100644
+index 00000000..240ec79f
+--- /dev/null
++++ b/pkg/scheduler/scheduler_residual_wait_parking_test.go
+@@ -0,0 +1,415 @@
++/*
++Copyright The Kubernetes Authors.
++
++Licensed under the Apache License, Version 2.0 (the "License");
++you may not use this file except in compliance with the License.
++You may obtain a copy of the License at
++
++    http://www.apache.org/licenses/LICENSE-2.0
++
++Unless required by applicable law or agreed to in writing, software
++distributed under the License is distributed on an "AS IS" BASIS,
++WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++See the License for the specific language governing permissions and
++limitations under the License.
++*/
++
++// Tests that a workload waiting only for residual TAS Pods stops spinning the
++// scheduler loop under ParkResidualWaitUntilEvent while still holding capacity.
++
++package scheduler
++
++import (
++	"context"
++	"sync"
++	"sync/atomic"
++	"testing"
++	"time"
++
++	"github.com/go-logr/logr"
++	corev1 "k8s.io/api/core/v1"
++	"k8s.io/apimachinery/pkg/api/resource"
++	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
++	"k8s.io/component-base/featuregate"
++	testingclock "k8s.io/utils/clock/testing"
++	"sigs.k8s.io/controller-runtime/pkg/client"
++	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
++
++	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
++	qcache "sigs.k8s.io/kueue/pkg/cache/queue"
++	schdcache "sigs.k8s.io/kueue/pkg/cache/scheduler"
++	tasindexer "sigs.k8s.io/kueue/pkg/controller/tas/indexer"
++	"sigs.k8s.io/kueue/pkg/features"
++	"sigs.k8s.io/kueue/pkg/scheduler/preemption/expectations"
++	"sigs.k8s.io/kueue/pkg/util/routine"
++	utiltesting "sigs.k8s.io/kueue/pkg/util/testing"
++	utiltestingapi "sigs.k8s.io/kueue/pkg/util/testing/v1beta2"
++	testingnode "sigs.k8s.io/kueue/pkg/util/testingjobs/node"
++	testingpod "sigs.k8s.io/kueue/pkg/util/testingjobs/pod"
++	utilwait "sigs.k8s.io/kueue/pkg/util/wait"
++)
++
++type residualWaitFixture struct {
++	t         *testing.T
++	ctx       context.Context
++	cancel    context.CancelFunc
++	cl        client.Client
++	cache     *schdcache.Cache
++	qManager  *qcache.Manager
++	requeuer  interface{ ProcessRequeues(context.Context) int }
++	log       logr.Logger
++	scheduler *Scheduler
++	wg        *sync.WaitGroup
++	cqs       []*kueue.ClusterQueue
++	pod       *corev1.Pod
++}
++
++// newResidualWaitFixture builds a cohort with a TAS node holding a terminating
++// residual Pod, a priority-100 workload "preemptor" that needs the whole node
++// in flavor "a" (and, with twoFlavors, falls back to a node-affinity-mismatching
++// flavor "b" on TryNextFlavor), and, with withLow, a priority-1 workload "low"
++// in a second ClusterQueue of the cohort that needs the free half of the node.
++func newResidualWaitFixture(t *testing.T, twoFlavors, withLow bool) *residualWaitFixture {
++	t.Helper()
++	ctx, log := utiltesting.ContextWithLog(t)
++	now := time.Now().Truncate(time.Second)
++
++	topology := *utiltestingapi.MakeDefaultOneLevelTopology("topology")
++	nodeFor := func(group string) corev1.Node {
++		return *testingnode.MakeNode("node-"+group).
++			Label("group", group).
++			Label(corev1.LabelHostname, "node-"+group).
++			StatusAllocatable(corev1.ResourceList{
++				corev1.ResourceCPU:  resource.MustParse("2"),
++				corev1.ResourcePods: resource.MustParse("10"),
++			}).Ready().Obj()
++	}
++	nodes := []corev1.Node{nodeFor("a"), nodeFor("b")}
++	flavors := []kueue.ResourceFlavor{
++		*utiltestingapi.MakeResourceFlavor("a").NodeLabel("group", "a").TopologyName("topology").Obj(),
++		*utiltestingapi.MakeResourceFlavor("b").NodeLabel("group", "b").TopologyName("topology").Obj(),
++	}
++
++	flavorQuotas := []kueue.FlavorQuotas{*utiltestingapi.MakeFlavorQuotas("a").Resource(corev1.ResourceCPU, "2").Obj()}
++	if twoFlavors {
++		flavorQuotas = append(flavorQuotas, *utiltestingapi.MakeFlavorQuotas("b").Resource(corev1.ResourceCPU, "2").Obj())
++	}
++	preemptorCQ := utiltestingapi.MakeClusterQueue("preemptor-cq").
++		Cohort("cohort").
++		FlavorFungibility(kueue.FlavorFungibility{WhenCanBorrow: kueue.MayStopSearch, WhenCanPreempt: kueue.TryNextFlavor}).
++		Preemption(kueue.ClusterQueuePreemption{
++			ReclaimWithinCohort: kueue.PreemptionPolicyAny,
++			WithinClusterQueue:  kueue.PreemptionPolicyLowerPriority,
++		}).
++		ResourceGroup(flavorQuotas...).
++		Obj()
++	borrowerCQ := utiltestingapi.MakeClusterQueue("borrower-cq").
++		Cohort("cohort").
++		ResourceGroup(*utiltestingapi.MakeFlavorQuotas("a").Resource(corev1.ResourceCPU, "0").Obj()).
++		Obj()
++	otherCQ := utiltestingapi.MakeClusterQueue("other-cq").
++		ResourceGroup(*utiltestingapi.MakeFlavorQuotas("plain").Resource(corev1.ResourceCPU, "1").Obj()).
++		Obj()
++	flavors = append(flavors, *utiltestingapi.MakeResourceFlavor("plain").Obj())
++	queues := []kueue.LocalQueue{
++		*utiltestingapi.MakeLocalQueue("other-lq", "default").ClusterQueue("other-cq").Obj(),
++		*utiltestingapi.MakeLocalQueue("preemptor-lq", "default").ClusterQueue("preemptor-cq").Obj(),
++		*utiltestingapi.MakeLocalQueue("borrower-lq", "default").ClusterQueue("borrower-cq").Obj(),
++	}
++
++	podSet := func(cpu string) *kueue.PodSet {
++		return utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 1).
++			NodeSelector(map[string]string{"group": "a"}).
++			RequiredTopologyRequest(corev1.LabelHostname).
++			Request(corev1.ResourceCPU, cpu).Obj()
++	}
++	wls := []kueue.Workload{*utiltestingapi.MakeWorkload("preemptor", "default").
++		Queue("preemptor-lq").Creation(now).Priority(100).PodSets(*podSet("2")).Obj()}
++	if withLow {
++		wls = append(wls, *utiltestingapi.MakeWorkload("low", "default").
++			Queue("borrower-lq").Creation(now).Priority(1).PodSets(*podSet("1")).Obj())
++	}
++
++	clientBuilder := utiltesting.NewClientBuilder().
++		WithLists(
++			&kueue.WorkloadList{Items: wls},
++			&kueue.TopologyList{Items: []kueue.Topology{topology}},
++			&corev1.NodeList{Items: nodes},
++			&kueue.LocalQueueList{Items: queues},
++		).
++		WithObjects(utiltesting.MakeNamespace("default")).
++		WithInterceptorFuncs(interceptor.Funcs{SubResourceApply: utiltesting.TreatSSAAsStrategicMergeForApplyConfiguration}).
++		WithStatusSubresource(&kueue.Workload{})
++	_ = tasindexer.SetupIndexes(ctx, utiltesting.AsIndexer(clientBuilder))
++	cl := clientBuilder.Build()
++
++	cqCache := schdcache.New(cl)
++	expect := expectations.New()
++	qManager, requeuer := qcache.NewManagerForUnitTestsWithRequeuer(cl, cqCache, qcache.WithPreemptionExpectations(expect))
++	for i := range nodes {
++		cqCache.TASCache().SyncNode(&nodes[i])
++	}
++	cqCache.AddOrUpdateTopology(log, &topology)
++	for i := range flavors {
++		cqCache.AddOrUpdateResourceFlavor(log, &flavors[i])
++	}
++	cqs := []*kueue.ClusterQueue{preemptorCQ, borrowerCQ, otherCQ}
++	for _, cq := range cqs {
++		if err := cqCache.AddClusterQueue(ctx, cq); err != nil {
++			t.Fatalf("adding ClusterQueue %s to cache: %v", cq.Name, err)
++		}
++		if err := qManager.AddClusterQueue(ctx, cq); err != nil {
++			t.Fatalf("adding ClusterQueue %s to queue manager: %v", cq.Name, err)
++		}
++		cqCopy := cq.DeepCopy()
++		cqCopy.ResourceVersion = ""
++		if err := cl.Create(ctx, cqCopy); err != nil {
++			t.Fatalf("creating ClusterQueue %s: %v", cq.Name, err)
++		}
++	}
++	for i := range queues {
++		if err := qManager.AddLocalQueue(ctx, &queues[i]); err != nil {
++			t.Fatalf("adding LocalQueue %s: %v", queues[i].Name, err)
++		}
++	}
++
++	deletingAt := metav1.NewTime(now)
++	pod := testingpod.MakePod("old", "default").NodeName("node-a").
++		Request(corev1.ResourceCPU, "1").Annotation(kueue.WorkloadAnnotation, "released").Obj()
++	pod.DeletionTimestamp = &deletingAt
++	cqCache.TASCache().UpdateTASPodUsage(pod, log)
++
++	s := New(qManager, cqCache, cl, &utiltesting.EventRecorder{},
++		WithClock(t, testingclock.NewFakeClock(now)),
++		WithPreemptionExpectations(expect))
++	wg := &sync.WaitGroup{}
++	s.setAdmissionRoutineWrapper(routine.NewWrapper(func() { wg.Add(1) }, func() { wg.Done() }))
++
++	ctx, cancel := context.WithCancel(ctx)
++	go qManager.CleanUpOnContext(ctx)
++	t.Cleanup(cancel)
++
++	return &residualWaitFixture{
++		t: t, ctx: ctx, cancel: cancel, cl: cl, cache: cqCache, qManager: qManager,
++		requeuer: requeuer, log: log, scheduler: s, wg: wg, cqs: cqs, pod: pod,
++	}
++}
++
++func (f *residualWaitFixture) setGates(parking, rescan bool) {
++	features.SetFeatureGatesDuringTest(f.t, map[featuregate.Feature]bool{
++		features.FlavorFungibility:                     true,
++		features.FlavorFungibilityPreserveScanProgress: true,
++		features.FlavorFungibilityRescanOnNoFit:        rescan,
++		features.TASResidualPodAccounting:              true,
++		features.ParkResidualWaitUntilEvent:            parking,
++		features.UnadmittedWorkloadsObservability:      true,
++	})
++}
++
++func (f *residualWaitFixture) admittedFlavor(name string) string {
++	f.t.Helper()
++	return string(admittedFlavorForPodSet(f.ctx, f.t, f.cl, name))
++}
++
++// cycler runs scheduling cycles that may block in Heads.
++type cycler struct {
++	f       *residualWaitFixture
++	pending chan struct{}
++}
++
++func (c *cycler) close() {
++	if c.pending != nil {
++		c.f.cancel()
++		c.f.qManager.Broadcast()
++		<-c.pending
++		c.pending = nil
++	}
++	c.f.wg.Wait()
++}
++
++// step lets a cycle run, and reports whether one completed within wait. A cycle
++// that stays blocked in Heads remains pending and runs once an event arrives.
++func (c *cycler) step(wait time.Duration) bool {
++	if c.pending == nil {
++		done := make(chan struct{})
++		c.pending = done
++		go func() {
++			c.f.scheduler.schedule(c.f.ctx)
++			close(done)
++		}()
++	}
++	select {
++	case <-c.pending:
++		c.pending = nil
++		c.f.wg.Wait()
++		return true
++	case <-time.After(wait):
++		return false
++	}
++}
++
++// event emulates the requeuer batch that follows a cluster event: it moves
++// inadmissible workloads back to the heaps.
++func (f *residualWaitFixture) event() {
++	f.t.Helper()
++	f.requeuer.ProcessRequeues(f.ctx)
++	for _, cq := range f.cqs {
++		if err := f.qManager.UpdateClusterQueue(cq, true); err != nil {
++			f.t.Fatalf("requeuing inadmissible workloads for %s: %v", cq.Name, err)
++		}
++	}
++}
++
++// TestResidualWaitSchedulerLoopRate counts the scheduling cycles that the real
++// scheduler loop (wait.UntilWithBackoff) starts while one workload waits for a
++// residual Pod. Without the gate the loop re-evaluates the workload at the
++// backoff cap even with a single flavor; with the gate it sleeps.
++func TestResidualWaitSchedulerLoopRate(t *testing.T) {
++	const window = 500 * time.Millisecond
++	cases := map[string]struct {
++		twoFlavors bool
++		withLow    bool
++		parking    bool
++		rescan     bool
++		wantMin    int64
++		wantMax    int64
++	}{
++		"single flavor, upstream behavior":                     {twoFlavors: false, parking: false, wantMin: 20, wantMax: 1000},
++		"single flavor, parking":                               {twoFlavors: false, parking: true, wantMax: 3},
++		"two flavors with rescan, upstream loop":               {twoFlavors: true, rescan: true, wantMin: 20, wantMax: 1000},
++		"two flavors with rescan, parking":                     {twoFlavors: true, rescan: true, parking: true, wantMax: 3},
++		"sibling skipped by the hold, upstream loop":           {twoFlavors: true, rescan: true, withLow: true, wantMin: 20, wantMax: 1000},
++		"sibling skipped by the hold, parking":                 {twoFlavors: true, rescan: true, withLow: true, parking: true, wantMax: 3},
++		"two flavors without rescan alternates, upstream loop": {twoFlavors: true, wantMax: 3},
++	}
++	for name, tc := range cases {
++		t.Run(name, func(t *testing.T) {
++			f := newResidualWaitFixture(t, tc.twoFlavors, tc.withLow)
++			f.setGates(tc.parking, tc.rescan)
++
++			var cycles atomic.Int64
++			loopCtx, stop := context.WithCancel(f.ctx)
++			defer stop()
++			loopDone := make(chan struct{})
++			go func() {
++				defer close(loopDone)
++				utilwait.UntilWithBackoff(loopCtx, func(ctx context.Context) utilwait.SpeedSignal {
++					cycles.Add(1)
++					return f.scheduler.schedule(ctx)
++				})
++			}()
++			time.Sleep(window)
++			got := cycles.Load()
++			stop()
++			f.qManager.Broadcast()
++			<-loopDone
++			t.Logf("cycles started in %v: %d", window, got)
++			if got < tc.wantMin || got > tc.wantMax {
++				t.Errorf("cycles in %v = %d, want in [%d, %d]", window, got, tc.wantMin, tc.wantMax)
++			}
++		})
++	}
++}
++
++// TestResidualWaitParkingKeepsCapacityHeld replays the preemption-churn
++// scenario with the parking gate on: a lower-priority workload in another
++// ClusterQueue of the cohort is evaluated by every cycle that an event
++// triggers and must never take the capacity held for the waiting preemptor,
++// the loop must sleep without events, and the preemptor must be admitted
++// promptly once the residual Pod leaves.
++func TestResidualWaitParkingKeepsCapacityHeld(t *testing.T) {
++	f := newResidualWaitFixture(t, true, true)
++	f.setGates(true, true)
++	c := &cycler{f: f}
++	defer c.close()
++
++	if !c.step(5 * time.Second) {
++		t.Fatal("first cycle did not run")
++	}
++	if f.admittedFlavor("low") != "" || f.admittedFlavor("preemptor") != "" {
++		t.Fatal("nothing may be admitted while the residual Pod exists")
++	}
++
++	for i := 1; i <= 5; i++ {
++		if c.step(200 * time.Millisecond) {
++			t.Fatalf("round %d: a cycle ran without any event", i)
++		}
++		f.event()
++		if !c.step(5 * time.Second) {
++			t.Fatalf("round %d: no cycle ran after an event", i)
++		}
++		if got := f.admittedFlavor("low"); got != "" {
++			t.Fatalf("round %d: lower-priority workload admitted in flavor %q into held capacity", i, got)
++		}
++		if got := f.admittedFlavor("preemptor"); got != "" {
++			t.Fatalf("round %d: preemptor admitted in flavor %q while the residual Pod exists", i, got)
++		}
++	}
++
++	if c.step(200 * time.Millisecond) {
++		t.Fatal("a cycle ran without any event before the residual Pod left")
++	}
++
++	// The Pod controller removes the Pod from the TAS cache and wakes the
++	// parked workloads in notifyFreedNode.
++	f.cache.TASCache().DeleteTASPodUsageByKey(client.ObjectKeyFromObject(f.pod), f.log)
++	start := time.Now()
++	f.qManager.WakeParked()
++	if !c.step(5 * time.Second) {
++		t.Fatal("no cycle ran after the residual Pod left")
++	}
++	t.Logf("admission cycle ran %v after the Pod was freed", time.Since(start))
++	if got := f.admittedFlavor("preemptor"); got != "a" {
++		t.Errorf("preemptor admitted flavor = %q, want %q", got, "a")
++	}
++	if got := f.admittedFlavor("low"); got != "" {
++		t.Errorf("lower-priority workload admitted flavor = %q, want unadmitted", got)
++	}
++}
++
++// TestResidualWaitParkingAdmitsUnrelatedWorkload verifies that a workload in an
++// unrelated ClusterQueue is admitted by the cycle its arrival triggers, while
++// the waiting preemptor stays deferred and the lower-priority sibling stays
++// blocked.
++func TestResidualWaitParkingAdmitsUnrelatedWorkload(t *testing.T) {
++	f := newResidualWaitFixture(t, true, true)
++	f.setGates(true, true)
++	c := &cycler{f: f}
++	defer c.close()
++	if !c.step(5 * time.Second) {
++		t.Fatal("first cycle did not run")
++	}
++	if c.step(200 * time.Millisecond) {
++		t.Fatal("a cycle ran without any event")
++	}
++
++	other := utiltestingapi.MakeWorkload("other", "default").
++		Queue("other-lq").
++		PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 1).Request(corev1.ResourceCPU, "1").Obj()).
++		Obj()
++	if err := f.cl.Create(f.ctx, other); err != nil {
++		t.Fatalf("creating workload: %v", err)
++	}
++	if err := f.qManager.AddOrUpdateWorkload(f.ctx, f.log, other.DeepCopy()); err != nil {
++		t.Fatalf("queueing workload: %v", err)
++	}
++	if !c.step(5 * time.Second) {
++		t.Fatal("no cycle ran after a workload arrived")
++	}
++	if got := f.admittedFlavor("other"); got != "plain" {
++		t.Errorf("unrelated workload admitted flavor = %q, want %q", got, "plain")
++	}
++	if got := f.admittedFlavor("preemptor") + f.admittedFlavor("low"); got != "" {
++		t.Errorf("preemptor or lower-priority workload admitted (%q) while the residual Pod exists", got)
++	}
++	extra := 0
++	for c.step(200*time.Millisecond) && extra < 5 {
++		extra++
++	}
++	if extra > 1 {
++		t.Errorf("%d cycles ran after the admission, want at most one to observe it", extra)
++	}
++	if got := f.admittedFlavor("preemptor") + f.admittedFlavor("low"); got != "" {
++		t.Errorf("preemptor or lower-priority workload admitted (%q) after the admission settled", got)
++	}
++}
+diff --git a/test/integration/singlecluster/tas/tas_residual_wait_parking_test.go b/test/integration/singlecluster/tas/tas_residual_wait_parking_test.go
+new file mode 100644
+index 00000000..72b867ca
+--- /dev/null
++++ b/test/integration/singlecluster/tas/tas_residual_wait_parking_test.go
+@@ -0,0 +1,329 @@
++/*
++Copyright The Kubernetes Authors.
++
++Licensed under the Apache License, Version 2.0 (the "License");
++you may not use this file except in compliance with the License.
++You may obtain a copy of the License at
++
++    http://www.apache.org/licenses/LICENSE-2.0
++
++Unless required by applicable law or agreed to in writing, software
++distributed under the License is distributed on an "AS IS" BASIS,
++WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++See the License for the specific language governing permissions and
++limitations under the License.
++*/
++
++package tas
++
++import (
++	"time"
++
++	"github.com/onsi/ginkgo/v2"
++	"github.com/onsi/gomega"
++	corev1 "k8s.io/api/core/v1"
++	eventsv1 "k8s.io/api/events/v1"
++	apimeta "k8s.io/apimachinery/pkg/api/meta"
++	"k8s.io/apimachinery/pkg/api/resource"
++	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
++	"k8s.io/component-base/metrics/testutil"
++	"sigs.k8s.io/controller-runtime/pkg/client"
++
++	config "sigs.k8s.io/kueue/apis/config/v1beta2"
++	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
++	"sigs.k8s.io/kueue/pkg/features"
++	"sigs.k8s.io/kueue/pkg/metrics"
++	"sigs.k8s.io/kueue/pkg/util/roletracker"
++	utiltas "sigs.k8s.io/kueue/pkg/util/tas"
++	utiltestingapi "sigs.k8s.io/kueue/pkg/util/testing/v1beta2"
++	testingnode "sigs.k8s.io/kueue/pkg/util/testingjobs/node"
++	testingpod "sigs.k8s.io/kueue/pkg/util/testingjobs/pod"
++	"sigs.k8s.io/kueue/pkg/workload"
++	"sigs.k8s.io/kueue/test/util/behavioral"
++	"sigs.k8s.io/kueue/test/util/behavioral/integration"
++)
++
++var _ = ginkgo.Describe("Topology Aware Scheduling residual wait parking", func() {
++	const (
++		holdFinalizer          = "kueue.x-k8s.io/residual-wait-parking-test"
++		residualTASWaitMessage = "Workload will fit after bound Pods from released TAS reservations terminate or are deleted"
++	)
++
++	var (
++		ns          *corev1.Namespace
++		nodes       []corev1.Node
++		topology    *kueue.Topology
++		flavorA     *kueue.ResourceFlavor
++		flavorB     *kueue.ResourceFlavor
++		preemptorCQ *kueue.ClusterQueue
++		borrowerCQ  *kueue.ClusterQueue
++		preemptorLQ *kueue.LocalQueue
++		borrowerLQ  *kueue.LocalQueue
++	)
++
++	ginkgo.BeforeEach(func() {
++		features.SetFeatureGateDuringTest(ginkgo.GinkgoTB(), features.ParkResidualWaitUntilEvent, true)
++		features.SetFeatureGateDuringTest(ginkgo.GinkgoTB(), features.FlavorFungibilityRescanOnNoFit, true)
++		fwk.StartManagerForSpec(ctx, cfg, managerSetupWithConfig(&config.Configuration{}))
++
++		ns = behavioral.CreateNamespaceFromPrefixWithLog(ctx, k8sClient, "tas-residual-wait-parking-")
++
++		// Two 4-CPU nodes on flavorA (8 CPU physical) with 8 CPU cohort quota:
++		// one node holds the victim's lingering bound Pod while the second node
++		// is physically free. The 2-pod preemptor must wait for the residual Pod
++		// without spinning, while holding cohort quota so lower-priority
++		// workloads cannot slip onto the free node.
++		nodes = []corev1.Node{
++			*testingnode.MakeNode("park-a-1").
++				Label("node-group", "park-a").
++				Label(corev1.LabelHostname, "park-a-1").
++				StatusAllocatable(corev1.ResourceList{
++					corev1.ResourceCPU:  resource.MustParse("4"),
++					corev1.ResourcePods: resource.MustParse("10"),
++				}).
++				Ready().
++				Obj(),
++			*testingnode.MakeNode("park-a-2").
++				Label("node-group", "park-a").
++				Label(corev1.LabelHostname, "park-a-2").
++				StatusAllocatable(corev1.ResourceList{
++					corev1.ResourceCPU:  resource.MustParse("4"),
++					corev1.ResourcePods: resource.MustParse("10"),
++				}).
++				Ready().
++				Obj(),
++			*testingnode.MakeNode("park-b-1").
++				Label("node-group", "park-b").
++				Label(corev1.LabelHostname, "park-b-1").
++				StatusAllocatable(corev1.ResourceList{
++					corev1.ResourceCPU:  resource.MustParse("4"),
++					corev1.ResourcePods: resource.MustParse("10"),
++				}).
++				Ready().
++				Obj(),
++		}
++		integration.CreateNodesWithStatus(ctx, k8sClient, nodes)
++
++		topology = utiltestingapi.MakeDefaultOneLevelTopology("park-topo")
++		behavioral.MustCreate(ctx, k8sClient, topology)
++
++		flavorA = utiltestingapi.MakeResourceFlavor("park-flavor-a").
++			NodeLabel("node-group", "park-a").
++			TopologyName(topology.Name).
++			Obj()
++		behavioral.MustCreate(ctx, k8sClient, flavorA)
++
++		flavorB = utiltestingapi.MakeResourceFlavor("park-flavor-b").
++			NodeLabel("node-group", "park-b").
++			TopologyName(topology.Name).
++			Obj()
++		behavioral.MustCreate(ctx, k8sClient, flavorB)
++
++		preemptorCQ = utiltestingapi.MakeClusterQueue("park-preemptor-cq").
++			Cohort("park-cohort").
++			FlavorFungibility(kueue.FlavorFungibility{
++				WhenCanBorrow:  kueue.MayStopSearch,
++				WhenCanPreempt: kueue.TryNextFlavor,
++			}).
++			Preemption(kueue.ClusterQueuePreemption{
++				ReclaimWithinCohort: kueue.PreemptionPolicyAny,
++				WithinClusterQueue:  kueue.PreemptionPolicyLowerPriority,
++			}).
++			ResourceGroup(
++				*utiltestingapi.MakeFlavorQuotas(flavorA.Name).Resource(corev1.ResourceCPU, "8").Obj(),
++				*utiltestingapi.MakeFlavorQuotas(flavorB.Name).Resource(corev1.ResourceCPU, "4").Obj(),
++			).
++			Obj()
++		borrowerCQ = utiltestingapi.MakeClusterQueue("park-borrower-cq").
++			Cohort("park-cohort").
++			ResourceGroup(
++				*utiltestingapi.MakeFlavorQuotas(flavorA.Name).Resource(corev1.ResourceCPU, "0", "8").Obj(),
++			).
++			Obj()
++		behavioral.MustCreate(ctx, k8sClient, preemptorCQ)
++		behavioral.MustCreate(ctx, k8sClient, borrowerCQ)
++		behavioral.ExpectClusterQueuesToBeActive(ctx, k8sClient, preemptorCQ, borrowerCQ)
++
++		preemptorLQ = utiltestingapi.MakeLocalQueue("preemptor-lq", ns.Name).ClusterQueue(preemptorCQ.Name).Obj()
++		borrowerLQ = utiltestingapi.MakeLocalQueue("borrower-lq", ns.Name).ClusterQueue(borrowerCQ.Name).Obj()
++		behavioral.MustCreate(ctx, k8sClient, preemptorLQ)
++		behavioral.MustCreate(ctx, k8sClient, borrowerLQ)
++	})
++
++	ginkgo.AfterEach(func() {
++		var podList corev1.PodList
++		if err := k8sClient.List(ctx, &podList, client.InNamespace(ns.Name)); err == nil {
++			for i := range podList.Items {
++				pod := &podList.Items[i]
++				if len(pod.Finalizers) != 0 {
++					pod.Finalizers = nil
++					_ = k8sClient.Update(ctx, pod)
++				}
++			}
++		}
++		gomega.Expect(behavioral.DeleteWorkloadsInNamespace(ctx, k8sClient, ns)).Should(gomega.Succeed())
++		gomega.Expect(behavioral.DeleteObject(ctx, k8sClient, preemptorLQ)).Should(gomega.Succeed())
++		gomega.Expect(behavioral.DeleteObject(ctx, k8sClient, borrowerLQ)).Should(gomega.Succeed())
++		behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, preemptorCQ, true)
++		behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, borrowerCQ, true)
++		behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, flavorA, true)
++		behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, flavorB, true)
++		behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, topology, true)
++		for i := range nodes {
++			behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, &nodes[i], true)
++		}
++		gomega.Expect(forceDeleteNamespace(ctx, k8sClient, ns)).To(gomega.Succeed())
++	})
++
++	waitingEventCount := func(g gomega.Gomega, wlName string) int32 {
++		var evList eventsv1.EventList
++		g.Expect(k8sClient.List(ctx, &evList, client.InNamespace(ns.Name))).To(gomega.Succeed())
++		var count int32
++		for i := range evList.Items {
++			ev := evList.Items[i]
++			if ev.Reason == kueue.WorkloadQuotaReservedReasonWaitingForPreemptedWorkloads && ev.Regarding.Name == wlName {
++				if ev.Series != nil {
++					count += ev.Series.Count + 1
++				} else {
++					count++
++				}
++			}
++		}
++		return count
++	}
++
++	ginkgo.It("parks residual TAS pod waits without spinning, holds capacity, and admits promptly once freed", func() {
++		victim := utiltestingapi.MakeWorkload("victim", ns.Name).
++			Queue(kueue.LocalQueueName(borrowerLQ.Name)).
++			Priority(10).
++			PodSets(*utiltestingapi.MakePodSet("worker", 1).
++				NodeSelector(map[string]string{"node-group": "park-a"}).
++				RequiredTopologyRequest(corev1.LabelHostname).
++				Request(corev1.ResourceCPU, "4").
++				Obj()).
++			Obj()
++		var victimPod *corev1.Pod
++
++		ginkgo.By("admitting the victim and binding a Pod with a finalizer to its TAS node", func() {
++			behavioral.MustCreate(ctx, k8sClient, victim)
++			behavioral.ExpectWorkloadsToBeAdmitted(ctx, k8sClient, victim)
++			gomega.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(victim), victim)).To(gomega.Succeed())
++			nodeName := utiltas.InternalFrom(victim.Status.Admission.PodSetAssignments[0].TopologyAssignment).Domains[0].Values[0]
++
++			victimPod = testingpod.MakePod("victim-pod", ns.Name).
++				NodeName(nodeName).
++				StatusPhase(corev1.PodRunning).
++				TerminationGracePeriod(0).
++				Request(corev1.ResourceCPU, "4").
++				Annotation(kueue.WorkloadAnnotation, victim.Name).
++				Annotation(kueue.PodSetRequiredTopologyAnnotation, corev1.LabelHostname).
++				Finalizer(holdFinalizer).
++				Obj()
++			behavioral.MustCreate(ctx, k8sClient, victimPod)
++			integration.SetPodsPhase(ctx, k8sClient, corev1.PodRunning, victimPod)
++		})
++
++		var preemptor *kueue.Workload
++		ginkgo.By("creating a higher-priority preemptor that preempts the victim", func() {
++			preemptor = utiltestingapi.MakeWorkload("preemptor", ns.Name).
++				Queue(kueue.LocalQueueName(preemptorLQ.Name)).
++				Priority(100).
++				PodSets(*utiltestingapi.MakePodSet("worker", 2).
++					NodeSelector(map[string]string{"node-group": "park-a"}).
++					UnconstrainedTopologyRequest().
++					Request(corev1.ResourceCPU, "4").
++					Obj()).
++				Obj()
++			behavioral.MustCreate(ctx, k8sClient, preemptor)
++			behavioral.ExpectWorkloadsToBePreempted(ctx, k8sClient, victim)
++		})
++
++		ginkgo.By("deleting the victim Pod (kept Terminating by finalizer) and releasing victim quota", func() {
++			gomega.Expect(k8sClient.Delete(ctx, victimPod)).To(gomega.Succeed())
++			gomega.Eventually(func(g gomega.Gomega) {
++				g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(victimPod), victimPod)).To(gomega.Succeed())
++				g.Expect(victimPod.DeletionTimestamp).NotTo(gomega.BeNil())
++			}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
++			behavioral.FinishEvictionForWorkloads(ctx, k8sClient, victim)
++		})
++
++		var low *kueue.Workload
++		ginkgo.By("waiting for the preemptor to defer for the residual Pod and queuing a lower-priority sibling", func() {
++			gomega.Eventually(func(g gomega.Gomega) {
++				g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(preemptor), preemptor)).To(gomega.Succeed())
++				cond := apimeta.FindStatusCondition(preemptor.Status.Conditions, kueue.WorkloadQuotaReserved)
++				g.Expect(cond).NotTo(gomega.BeNil())
++				g.Expect(cond.Reason).To(gomega.Equal(kueue.WorkloadQuotaReservedReasonWaitingForPreemptedWorkloads))
++				g.Expect(cond.Message).To(gomega.Equal(residualTASWaitMessage))
++			}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
++
++			low = utiltestingapi.MakeWorkload("low", ns.Name).
++				Queue(kueue.LocalQueueName(borrowerLQ.Name)).
++				Priority(20).
++				PodSets(*utiltestingapi.MakePodSet("worker", 1).
++					NodeSelector(map[string]string{"node-group": "park-a"}).
++					RequiredTopologyRequest(corev1.LabelHostname).
++					Request(corev1.ResourceCPU, "4").
++					Obj()).
++				Obj()
++			behavioral.MustCreate(ctx, k8sClient, low)
++			gomega.Eventually(func(g gomega.Gomega) {
++				g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(low), low)).To(gomega.Succeed())
++				cond := apimeta.FindStatusCondition(low.Status.Conditions, kueue.WorkloadQuotaReserved)
++				g.Expect(cond).NotTo(gomega.BeNil())
++				g.Expect(cond.Status).To(gomega.Equal(metav1.ConditionFalse))
++			}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
++		})
++
++		ginkgo.By("verifying evaluations stay low and neither lower-priority workload is admitted while the residual Pod lingers", func() {
++			inadmissibleMetric := metrics.AdmissionAttemptsTotal.WithLabelValues(
++				string(metrics.AdmissionResultInadmissible),
++				roletracker.RoleStandalone,
++			)
++			// Allow the cycle triggered by low's creation to settle before snapshotting.
++			time.Sleep(250 * time.Millisecond)
++			baseAttempts, err := testutil.GetCounterMetricValue(inadmissibleMetric)
++			gomega.Expect(err).NotTo(gomega.HaveOccurred())
++			baseEvents := waitingEventCount(gomega.Default, preemptor.Name)
++
++			gomega.Consistently(func(g gomega.Gomega) {
++				g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(preemptor), preemptor)).To(gomega.Succeed())
++				g.Expect(workload.IsAdmitted(preemptor)).To(gomega.BeFalse())
++
++				for _, blocked := range []*kueue.Workload{victim, low} {
++					g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(blocked), blocked)).To(gomega.Succeed())
++					g.Expect(workload.HasQuotaReservation(blocked)).To(gomega.BeFalse())
++					g.Expect(workload.IsAdmitted(blocked)).To(gomega.BeFalse())
++				}
++
++				g.Expect(waitingEventCount(g, preemptor.Name) - baseEvents).To(gomega.BeNumerically("<=", int32(5)))
++
++				attempts, err := testutil.GetCounterMetricValue(inadmissibleMetric)
++				g.Expect(err).NotTo(gomega.HaveOccurred())
++				g.Expect(attempts - baseAttempts).To(gomega.BeNumerically("<=", float64(5)))
++			}, behavioral.LongConsistentDuration, behavioral.ShortInterval).Should(gomega.Succeed())
++		})
++
++		ginkgo.By("removing the finalizer so the residual Pod is deleted and verifying prompt admission", func() {
++			gomega.Eventually(func(g gomega.Gomega) {
++				g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(victimPod), victimPod)).To(gomega.Succeed())
++				victimPod.Finalizers = nil
++				g.Expect(k8sClient.Update(ctx, victimPod)).To(gomega.Succeed())
++			}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
++			behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, victimPod, true)
++
++			// Must be admitted well before the 5s recheck timer via the direct Pod-freed wake.
++			gomega.Eventually(func(g gomega.Gomega) {
++				g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(preemptor), preemptor)).To(gomega.Succeed())
++				g.Expect(workload.IsAdmitted(preemptor)).To(gomega.BeTrue())
++				g.Expect(preemptor.Status.Admission.PodSetAssignments[0].Flavors[corev1.ResourceCPU]).To(
++					gomega.Equal(kueue.ResourceFlavorReference(flavorA.Name)))
++			}, 4*time.Second, behavioral.ShortInterval).Should(gomega.Succeed())
++
++			for _, blocked := range []*kueue.Workload{victim, low} {
++				gomega.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(blocked), blocked)).To(gomega.Succeed())
++				gomega.Expect(workload.IsAdmitted(blocked)).To(gomega.BeFalse())
++			}
++		})
++	})
++})

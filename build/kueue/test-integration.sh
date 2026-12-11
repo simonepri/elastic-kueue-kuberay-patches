@@ -21,6 +21,11 @@ make test-integration \
   'INTEGRATION_FILTERS=--focus="Greedy flavor fill"'
 
 make test-integration \
+  INTEGRATION_TARGET=./test/integration/singlecluster/tas \
+  INTEGRATION_NPROCS=1 \
+  'INTEGRATION_FILTERS=--focus="Topology Aware Scheduling residual wait parking"'
+
+make test-integration \
   INTEGRATION_TARGET=./test/integration/singlecluster/tas/... \
   INTEGRATION_NPROCS=4
 

@@ -1726,7 +1726,7 @@ index 00000000..ed9fc116
 +	return nil
 +}
 diff --git a/pkg/features/kube_features.go b/pkg/features/kube_features.go
-index fa6ce280..783b22c1 100644
+index e11e41cf..3ac9a241 100644
 --- a/pkg/features/kube_features.go
 +++ b/pkg/features/kube_features.go
 @@ -217,6 +217,7 @@ const (
@@ -3304,7 +3304,7 @@ index 00000000..1d989dc3
 +}
 diff --git a/pkg/scheduler/simulate_consistency_test.go b/pkg/scheduler/simulate_consistency_test.go
 new file mode 100644
-index 00000000..6585597e
+index 00000000..4d10f5e1
 --- /dev/null
 +++ b/pkg/scheduler/simulate_consistency_test.go
 @@ -0,0 +1,264 @@
@@ -3345,7 +3345,6 @@ index 00000000..6585597e
 +	qcache "sigs.k8s.io/kueue/pkg/cache/queue"
 +	schdcache "sigs.k8s.io/kueue/pkg/cache/scheduler"
 +	"sigs.k8s.io/kueue/pkg/constants"
-+	"sigs.k8s.io/kueue/pkg/workload"
 +	"sigs.k8s.io/kueue/pkg/controller/core/indexer"
 +	tasindexer "sigs.k8s.io/kueue/pkg/controller/tas/indexer"
 +	"sigs.k8s.io/kueue/pkg/features"
@@ -3354,6 +3353,7 @@ index 00000000..6585597e
 +	utiltesting "sigs.k8s.io/kueue/pkg/util/testing"
 +	utiltestingapi "sigs.k8s.io/kueue/pkg/util/testing/v1beta2"
 +	testingnode "sigs.k8s.io/kueue/pkg/util/testingjobs/node"
++	"sigs.k8s.io/kueue/pkg/workload"
 +)
 +
 +// outcome is what a simulation predicts, or what the scheduler then does with
@@ -3574,7 +3574,7 @@ index 00000000..6585597e
 +}
 diff --git a/pkg/scheduler/simulate_test.go b/pkg/scheduler/simulate_test.go
 new file mode 100644
-index 00000000..e3d2e39a
+index 00000000..03edebde
 --- /dev/null
 +++ b/pkg/scheduler/simulate_test.go
 @@ -0,0 +1,252 @@
@@ -3615,7 +3615,6 @@ index 00000000..e3d2e39a
 +	qcache "sigs.k8s.io/kueue/pkg/cache/queue"
 +	schdcache "sigs.k8s.io/kueue/pkg/cache/scheduler"
 +	"sigs.k8s.io/kueue/pkg/constants"
-+	"sigs.k8s.io/kueue/pkg/workload"
 +	"sigs.k8s.io/kueue/pkg/controller/core/indexer"
 +	tasindexer "sigs.k8s.io/kueue/pkg/controller/tas/indexer"
 +	"sigs.k8s.io/kueue/pkg/features"
@@ -3625,6 +3624,7 @@ index 00000000..e3d2e39a
 +	utiltesting "sigs.k8s.io/kueue/pkg/util/testing"
 +	utiltestingapi "sigs.k8s.io/kueue/pkg/util/testing/v1beta2"
 +	testingnode "sigs.k8s.io/kueue/pkg/util/testingjobs/node"
++	"sigs.k8s.io/kueue/pkg/workload"
 +)
 +
 +// TestSimulateWhileScheduling runs simulations while the scheduler works on the

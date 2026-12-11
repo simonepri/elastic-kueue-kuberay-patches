@@ -153,7 +153,7 @@ index 9228377b..e0567a7a 100644
  			kueue.WorkloadWaitForRecovery,
  			waitingForRecoveryMsg,
 diff --git a/pkg/features/kube_features.go b/pkg/features/kube_features.go
-index 87457588..6503f225 100644
+index 1f8acc3c..65b699c8 100644
 --- a/pkg/features/kube_features.go
 +++ b/pkg/features/kube_features.go
 @@ -1092,6 +1092,12 @@ const (
@@ -561,7 +561,7 @@ index 00000000..abc5103b
 +}
 diff --git a/pkg/controller/jobframework/reconciler_podsready_staleness_test.go b/pkg/controller/jobframework/reconciler_podsready_staleness_test.go
 new file mode 100644
-index 00000000..f904e718
+index 00000000..dd7b2455
 --- /dev/null
 +++ b/pkg/controller/jobframework/reconciler_podsready_staleness_test.go
 @@ -0,0 +1,438 @@
@@ -655,11 +655,11 @@ index 00000000..f904e718
 +	}
 +
 +	testCases := map[string]struct {
-+		features                map[featuregate.Feature]bool
-+		workload                *kueue.Workload
-+		job                     *job.Job
-+		wantPodCondition        *metav1.Condition
-+		wantRefreshedTimestamp  bool
++		features               map[featuregate.Feature]bool
++		workload               *kueue.Workload
++		job                    *job.Job
++		wantPodCondition       *metav1.Condition
++		wantRefreshedTimestamp bool
 +	}{
 +		"gate enabled: True condition older than Admitted does not become WaitForRecovery": {
 +			features: map[featuregate.Feature]bool{
@@ -1005,7 +1005,7 @@ index 00000000..f904e718
 +}
 diff --git a/pkg/workload/pods_ready_staleness_test.go b/pkg/workload/pods_ready_staleness_test.go
 new file mode 100644
-index 00000000..4d1a8688
+index 00000000..7b213402
 --- /dev/null
 +++ b/pkg/workload/pods_ready_staleness_test.go
 @@ -0,0 +1,387 @@
@@ -1183,11 +1183,11 @@ index 00000000..4d1a8688
 +	}
 +
 +	cases := map[string]struct {
-+		featureGates      map[featuregate.Feature]bool
-+		initialPodsReady  *metav1.Condition
-+		wantPodsReady     bool
-+		wantStatus        metav1.ConditionStatus
-+		wantReason        string
++		featureGates     map[featuregate.Feature]bool
++		initialPodsReady *metav1.Condition
++		wantPodsReady    bool
++		wantStatus       metav1.ConditionStatus
++		wantReason       string
 +	}{
 +		"gate enabled resets True PodsReady to WaitForStart": {
 +			featureGates: map[featuregate.Feature]bool{

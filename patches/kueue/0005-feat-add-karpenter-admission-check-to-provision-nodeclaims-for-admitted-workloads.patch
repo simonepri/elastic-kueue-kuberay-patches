@@ -205,7 +205,7 @@ index 00000000..f678d98b
 +)
 diff --git a/pkg/controller/admissionchecks/karpenter/controller.go b/pkg/controller/admissionchecks/karpenter/controller.go
 new file mode 100644
-index 00000000..c9736868
+index 00000000..c76ef06a
 --- /dev/null
 +++ b/pkg/controller/admissionchecks/karpenter/controller.go
 @@ -0,0 +1,1445 @@
@@ -261,11 +261,11 @@ index 00000000..c9736868
 +)
 +
 +const (
-+	ControllerName     = constants.KarpenterControllerName
-+	AdmissionCheckName = "karpenter-provision"
-+	AntiTheftTaintKey  = constants.KarpenterAntiTheftTaintKey
-+	GangIDLabelKey     = "kueue.x-k8s.io/gang-id"
-+	ManagedLabelKey    = "kueue.x-k8s.io/managed-by"
++	ControllerName        = constants.KarpenterControllerName
++	AdmissionCheckName    = "karpenter-provision"
++	AntiTheftTaintKey     = constants.KarpenterAntiTheftTaintKey
++	GangIDLabelKey        = "kueue.x-k8s.io/gang-id"
++	ManagedLabelKey       = "kueue.x-k8s.io/managed-by"
 +	WorkloadLabelKey      = "kueue.x-k8s.io/workload"
 +	WorkloadAnnotation    = kueue.WorkloadAnnotation
 +	ClaimSuffixAnnotation = "kueue.x-k8s.io/karpenter-claim-suffix"
@@ -2211,7 +2211,7 @@ index 00000000..1568bf68
 +	return ordered, ""
 +}
 diff --git a/pkg/features/kube_features.go b/pkg/features/kube_features.go
-index cf4bbf2b..377acdff 100644
+index cf4bbf2b..c35cdef1 100644
 --- a/pkg/features/kube_features.go
 +++ b/pkg/features/kube_features.go
 @@ -1130,6 +1130,8 @@ const (
@@ -2219,7 +2219,7 @@ index cf4bbf2b..377acdff 100644
  	// which can take up to about 17 minutes.
  	JobsWatchWorkloadPriorityClasses featuregate.Feature = "JobsWatchWorkloadPriorityClasses"
 +
-+	KarpenterAdmissionCheck              featuregate.Feature = "KarpenterAdmissionCheck"
++	KarpenterAdmissionCheck featuregate.Feature = "KarpenterAdmissionCheck"
  )
  
  func init() {

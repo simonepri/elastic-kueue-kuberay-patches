@@ -9,10 +9,10 @@ Defer flavor node selectors and tolerations from elastic job pod templates to in
 ---
 diff --git a/pkg/controller/elasticjobs/elastic_flavor_placement.go b/pkg/controller/elasticjobs/elastic_flavor_placement.go
 new file mode 100644
-index 00000000..05f5312b
+index 00000000..4c3b2af2
 --- /dev/null
 +++ b/pkg/controller/elasticjobs/elastic_flavor_placement.go
-@@ -0,0 +1,130 @@
+@@ -0,0 +1,129 @@
 +/*
 +Copyright The Kubernetes Authors.
 +
@@ -89,7 +89,6 @@ index 00000000..05f5312b
 +	update.tolerations = append(update.tolerations, info.Tolerations...)
 +	return nil
 +}
-+
 +
 +func nodeSelectorConflicts(selector map[string]string, update podAdmissionUpdate) bool {
 +	for key, value := range update.nodeSelector {
@@ -406,7 +405,7 @@ index eda9a8ae..a36a9745 100644
  		if _, found := template.Spec.NodeSelector[key]; !found {
  			if template.Spec.NodeSelector == nil {
 diff --git a/pkg/features/kube_features.go b/pkg/features/kube_features.go
-index 377acdff..0994dfcf 100644
+index c35cdef1..e914649f 100644
 --- a/pkg/features/kube_features.go
 +++ b/pkg/features/kube_features.go
 @@ -28,6 +28,9 @@ import (

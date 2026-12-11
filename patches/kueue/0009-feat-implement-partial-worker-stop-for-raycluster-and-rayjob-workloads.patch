@@ -9,7 +9,7 @@ Implement collaborative partial worker stopping for RayCluster and RayJob worklo
 ---
 diff --git a/pkg/constants/partial_preemption.go b/pkg/constants/partial_preemption.go
 new file mode 100644
-index 000000000..ecf389b07
+index 00000000..ecf389b0
 --- /dev/null
 +++ b/pkg/constants/partial_preemption.go
 @@ -0,0 +1,45 @@
@@ -60,7 +60,7 @@ index 000000000..ecf389b07
 +)
 diff --git a/pkg/constants/ray.go b/pkg/constants/ray.go
 new file mode 100644
-index 000000000..666317b07
+index 00000000..666317b0
 --- /dev/null
 +++ b/pkg/constants/ray.go
 @@ -0,0 +1,8 @@
@@ -73,14 +73,20 @@ index 000000000..666317b07
 +	RaySubmitterPodSetName = "submitter"
 +)
 diff --git a/pkg/controller/core/indexer/indexer.go b/pkg/controller/core/indexer/indexer.go
-index eb50cf42e..bdfafbf05 100644
+index 271bd605..fc5dd445 100644
 --- a/pkg/controller/core/indexer/indexer.go
 +++ b/pkg/controller/core/indexer/indexer.go
-@@ -38,2 +38,3 @@ import (
+@@ -36,6 +36,7 @@ import (
+ )
+ 
  const (
 +	PodNodeNameKey                              = "spec.nodeName"
  	WorkloadQueueKey                            = "spec.queueName"
-@@ -219,2 +220,11 @@ func IndexPodWorkloadSliceName(obj client.Object) []string {
+ 	WorkloadClusterQueueKey                     = "status.admission.clusterQueue"
+ 	QueueClusterQueueKey                        = "spec.clusterQueue"
+@@ -218,6 +219,15 @@ func IndexPodWorkloadSliceName(obj client.Object) []string {
+ 	return nil
+ }
  
 +// IndexPodNodeName indexes Pods by spec.nodeName.
 +func IndexPodNodeName(obj client.Object) []string {
@@ -92,7 +98,11 @@ index eb50cf42e..bdfafbf05 100644
 +}
 +
  func IndexWorkloadAdmissionCheck(obj client.Object) []string {
-@@ -353,2 +363,7 @@ func Setup(ctx context.Context, indexer client.FieldIndexer, opts ...Option) err
+ 	wl, ok := obj.(*kueue.Workload)
+ 	if !ok || len(wl.Status.AdmissionChecks) == 0 {
+@@ -375,6 +385,11 @@ func Setup(ctx context.Context, indexer client.FieldIndexer, opts ...Option) err
+ 	for _, opt := range opts {
+ 		opt(&o)
  	}
 +	if features.Enabled(features.PartialWorkerPreemption) && !features.Enabled(features.TopologyAwareScheduling) {
 +		if err := indexer.IndexField(ctx, &corev1.Pod{}, PodNodeNameKey, IndexPodNodeName); err != nil {
@@ -100,12 +110,14 @@ index eb50cf42e..bdfafbf05 100644
 +		}
 +	}
  	if err := indexer.IndexField(ctx, &kueue.Workload{}, WorkloadQueueKey, IndexWorkloadQueue); err != nil {
+ 		return fmt.Errorf("setting index on queue for Workload: %w", err)
+ 	}
 diff --git a/pkg/controller/jobframework/partial_stop.go b/pkg/controller/jobframework/partial_stop.go
 new file mode 100644
-index 000000000..2d4405e66
+index 00000000..61e61514
 --- /dev/null
 +++ b/pkg/controller/jobframework/partial_stop.go
-@@ -0,0 +1,108 @@
+@@ -0,0 +1,107 @@
 +/*
 +Copyright The Kubernetes Authors.
 +
@@ -137,7 +149,6 @@ index 000000000..2d4405e66
 +	"sigs.k8s.io/kueue/pkg/features"
 +	clientutil "sigs.k8s.io/kueue/pkg/util/client"
 +	"sigs.k8s.io/kueue/pkg/workload"
-+	workloadevict "sigs.k8s.io/kueue/pkg/workload/evict"
 +	"sigs.k8s.io/kueue/pkg/workloadslicing"
 +)
 +
@@ -164,7 +175,7 @@ index 000000000..2d4405e66
 +// the reconcile ends here and is requeued until the ElasticJobUngater releases the quota.
 +func (r *JobReconciler) stopJobPartially(ctx context.Context, job GenericJob, wl *kueue.Workload) (ctrl.Result, bool, error) {
 +	partialJob, ok := job.(JobWithPartialStop)
-+	if !ok || !features.Enabled(features.PartialWorkerPreemption) || job.IsSuspended() || !workload.IsAdmitted(wl) || workloadevict.IsEvicted(wl) {
++	if !ok || !features.Enabled(features.PartialWorkerPreemption) || job.IsSuspended() || !workload.IsAdmitted(wl) || workload.IsEvicted(wl) {
 +		return ctrl.Result{}, false, nil
 +	}
 +	// The workers stop once per reclaim request, which a mark on the Workload records.
@@ -215,25 +226,33 @@ index 000000000..2d4405e66
 +	return client.IgnoreNotFound(err)
 +}
 diff --git a/pkg/controller/jobframework/reconciler.go b/pkg/controller/jobframework/reconciler.go
-index b86681e5c..d6e31618f 100644
+index 3f1d109a..8a33da27 100644
 --- a/pkg/controller/jobframework/reconciler.go
 +++ b/pkg/controller/jobframework/reconciler.go
-@@ -505,2 +505,6 @@ func (r *JobReconciler) ReconcileGenericJob(ctx context.Context, req ctrl.Reques
+@@ -493,6 +493,10 @@ func (r *JobReconciler) ReconcileGenericJob(ctx context.Context, req ctrl.Reques
+ 	}
+ 
  	// The helpers below require a non-nil wl.
 +	if result, pending, err := r.stopJobPartially(ctx, job, wl); pending || err != nil {
 +		return result, err
 +	}
 +
  	if done, result, err := r.reconcileReclaimablePods(ctx, job, wl); done {
-@@ -810,2 +814,5 @@ func (r *JobReconciler) reconcileEvicted(ctx context.Context, job GenericJob, wl
+ 		return result, err
+ 	}
+@@ -798,6 +802,9 @@ func (r *JobReconciler) reconcileEvicted(ctx context.Context, job GenericJob, wl
+ 			if err := r.clearAdmissionAfterEviction(ctx, job, wl); err != nil {
+ 				return true, ctrl.Result{}, fmt.Errorf("clearing admission: %w", err)
  			}
 +			if err := r.clearReclaimedPods(ctx, wl); err != nil {
 +				return true, ctrl.Result{}, fmt.Errorf("clearing reclaimed pods: %w", err)
 +			}
  		}
+ 		requeueAfter, err := r.handleWorkloadAfterDeactivatedPolicy(ctx, job, wl)
+ 		return true, ctrl.Result{RequeueAfter: requeueAfter}, err
 diff --git a/pkg/controller/jobs/raycluster/partial_stop.go b/pkg/controller/jobs/raycluster/partial_stop.go
 new file mode 100644
-index 000000000..896138453
+index 00000000..89613845
 --- /dev/null
 +++ b/pkg/controller/jobs/raycluster/partial_stop.go
 @@ -0,0 +1,216 @@
@@ -454,19 +473,23 @@ index 000000000..896138453
 +	return wl != nil && len(workload.ReclaimTargetCounts(wl)) > 0
 +}
 diff --git a/pkg/controller/jobs/raycluster/raycluster_controller.go b/pkg/controller/jobs/raycluster/raycluster_controller.go
-index edfc2fec8..e4750c422 100644
+index edfc2fec..e4750c42 100644
 --- a/pkg/controller/jobs/raycluster/raycluster_controller.go
 +++ b/pkg/controller/jobs/raycluster/raycluster_controller.go
-@@ -157,4 +157,4 @@ func (j *RayCluster) Finished(ctx context.Context) (message string, success, fin
+@@ -155,8 +155,8 @@ func (j *RayCluster) Finished(ctx context.Context) (message string, success, fin
+ 	return j.Status.Reason, j.Status.State != rayv1.Failed, false
+ }
  
 -func (j *RayCluster) PodsReady(ctx context.Context, _ client.Client, _ ...jobframework.PodsReadyOption) bool {
 -	if !features.Enabled(features.RayClusterHeadPodReady) {
 +func (j *RayCluster) PodsReady(ctx context.Context, _ client.Client, opts ...jobframework.PodsReadyOption) bool {
 +	if !features.Enabled(features.RayClusterHeadPodReady) && !readyWithHeadPod(j, opts...) {
  		return j.Status.State == rayv1.Ready
+ 	}
+ 	// RayClusters are commonly used as devboxes, where users may already be
 diff --git a/pkg/controller/jobs/rayjob/partial_stop.go b/pkg/controller/jobs/rayjob/partial_stop.go
 new file mode 100644
-index 000000000..73e24316f
+index 00000000..73e24316
 --- /dev/null
 +++ b/pkg/controller/jobs/rayjob/partial_stop.go
 @@ -0,0 +1,53 @@
@@ -524,21 +547,31 @@ index 000000000..73e24316f
 +		wl != nil && len(workload.ReclaimTargetCounts(wl)) > 0
 +}
 diff --git a/pkg/controller/jobs/rayjob/rayjob_controller.go b/pkg/controller/jobs/rayjob/rayjob_controller.go
-index 5a49d1732..0815cf047 100644
+index 5a49d173..0815cf04 100644
 --- a/pkg/controller/jobs/rayjob/rayjob_controller.go
 +++ b/pkg/controller/jobs/rayjob/rayjob_controller.go
-@@ -35,2 +35,3 @@ import (
+@@ -33,6 +33,7 @@ import (
+ 	"sigs.k8s.io/controller-runtime/pkg/handler"
+ 
  	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
 +	"sigs.k8s.io/kueue/pkg/constants"
  	"sigs.k8s.io/kueue/pkg/controller/jobframework"
-@@ -49,4 +50,4 @@ var (
+ 	jobframeworktas "sigs.k8s.io/kueue/pkg/controller/jobframework/tas"
+ 	"sigs.k8s.io/kueue/pkg/controller/jobs/ray"
+@@ -47,8 +48,8 @@ var (
+ )
+ 
  const (
 -	headGroupPodSetName    = "head"
 -	submitterJobPodSetName = "submitter"
 +	headGroupPodSetName    = constants.RayHeadPodSetName
 +	submitterJobPodSetName = constants.RaySubmitterPodSetName
  	FrameworkName          = "ray.io/rayjob"
-@@ -241,3 +242,6 @@ func (j *RayJob) Finished(ctx context.Context) (message string, success, finishe
+ )
+ 
+@@ -239,7 +240,10 @@ func (j *RayJob) Finished(ctx context.Context) (message string, success, finishe
+ 	return message, success, finished
+ }
  
 -func (j *RayJob) PodsReady(ctx context.Context, _ client.Client, _ ...jobframework.PodsReadyOption) bool {
 +func (j *RayJob) PodsReady(ctx context.Context, c client.Client, opts ...jobframework.PodsReadyOption) bool {
@@ -546,41 +579,63 @@ index 5a49d1732..0815cf047 100644
 +		return j.workerCluster().PodsReady(ctx, c, opts...)
 +	}
  	return j.Status.RayClusterStatus.State == rayv1.Ready
+ }
+ 
 diff --git a/pkg/controller/jobs/rayservice/rayservice_controller.go b/pkg/controller/jobs/rayservice/rayservice_controller.go
-index a2409cf14..99c5d4fd0 100644
+index cb73f757..58c02f59 100644
 --- a/pkg/controller/jobs/rayservice/rayservice_controller.go
 +++ b/pkg/controller/jobs/rayservice/rayservice_controller.go
-@@ -34,2 +34,3 @@ import (
+@@ -32,6 +32,7 @@ import (
+ 	"sigs.k8s.io/controller-runtime/pkg/handler"
+ 
  	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
 +	"sigs.k8s.io/kueue/pkg/constants"
  	"sigs.k8s.io/kueue/pkg/controller/jobframework"
-@@ -47,3 +48,3 @@ var (
+ 	"sigs.k8s.io/kueue/pkg/controller/jobs/ray"
+ 	"sigs.k8s.io/kueue/pkg/controller/jobs/raycluster"
+@@ -45,7 +46,7 @@ var (
+ )
+ 
  const (
 -	headGroupPodSetName = "head"
 +	headGroupPodSetName = constants.RayHeadPodSetName
  	FrameworkName       = "ray.io/rayservice"
+ )
+ 
 diff --git a/pkg/features/kube_features.go b/pkg/features/kube_features.go
-index 79d85c7a2..1dfa9f173 100644
+index 0994dfcf..54ddca57 100644
 --- a/pkg/features/kube_features.go
 +++ b/pkg/features/kube_features.go
-@@ -1051,2 +1051,3 @@ const (
+@@ -1061,6 +1061,7 @@ const (
+ 	// (scaling it down towards its minCount) instead of evicting the whole workload, when the
+ 	// workload tolerates downscaling.
  	PartialPreemption featuregate.Feature = "PartialPreemption"
 +	PartialWorkerPreemption featuregate.Feature = "PartialWorkerPreemption"
  
-@@ -1157,2 +1158,3 @@ var defaultFeatureGateDependencies = map[featuregate.Feature][]featuregate.Featu
+ 	// owner: @jigisha620
+ 	// kep: https://github.com/kubernetes-sigs/kueue/tree/main/keps/5133-capacity-buffer-support
+@@ -1198,6 +1199,7 @@ var defaultFeatureGateDependencies = map[featuregate.Feature][]featuregate.Featu
+ 	KueueDRAExcludeDeviceClasses:                        {KueueDRAIntegration},
+ 	ConfigurablePreemptionLimits:                        {ConfigurablePreemptions},
  	FairSharingPreemptWithinClusterQueueFallback:        {FairSharingVerifyFinalTargets},
 +	PartialWorkerPreemption:                             {ElasticJobsViaWorkloadSlices, ReclaimablePods},
  }
-@@ -1681,2 +1683,6 @@ var defaultVersionedFeatureGates = map[featuregate.Feature]featuregate.Versioned
+ 
+ // defaultVersionedFeatureGates consists of all known Kueue-specific feature keys.
+@@ -1726,6 +1728,10 @@ var defaultVersionedFeatureGates = map[featuregate.Feature]featuregate.Versioned
+ 		{Version: version.MustParse("0.21"), Default: false, PreRelease: featuregate.Alpha},
+ 	},
  
 +	PartialWorkerPreemption: {
 +		{Version: version.MustParse("0.21"), Default: false, PreRelease: featuregate.Alpha},
 +	},
 +
  	CapacityBufferACC: {
+ 		{Version: version.MustParse("0.21"), Default: false, PreRelease: featuregate.Alpha},
+ 	},
 diff --git a/pkg/workload/reclaim_targets.go b/pkg/workload/reclaim_targets.go
 new file mode 100644
-index 000000000..49fcc188e
+index 00000000..49fcc188
 --- /dev/null
 +++ b/pkg/workload/reclaim_targets.go
 @@ -0,0 +1,223 @@
@@ -808,16 +863,20 @@ index 000000000..49fcc188e
 +	return reclaimable
 +}
 diff --git a/pkg/workload/workload.go b/pkg/workload/workload.go
-index d9f5860a3..6c8cb0c3d 100644
+index 1771fbdb..ad073024 100644
 --- a/pkg/workload/workload.go
 +++ b/pkg/workload/workload.go
-@@ -761,2 +761,3 @@ func podSetsCountsAfterReclaim(wl *kueue.Workload) PodSetsCounts {
+@@ -794,6 +794,7 @@ func podSetsCountsAfterReclaim(wl *kueue.Workload) PodSetsCounts {
+ 			totalCounts[podSetName] -= min(rc, totalCounts[podSetName])
+ 		}
  	}
 +	chargedCountsAfterReclaim(wl, totalCounts)
  	return totalCounts
+ }
+ 
 diff --git a/pkg/workloadslicing/partial_preemption.go b/pkg/workloadslicing/partial_preemption.go
 new file mode 100644
-index 000000000..718489b5e
+index 00000000..718489b5
 --- /dev/null
 +++ b/pkg/workloadslicing/partial_preemption.go
 @@ -0,0 +1,462 @@
@@ -1285,7 +1344,7 @@ index 000000000..718489b5e
 +}
 diff --git a/pkg/controller/core/indexer/pod_node_name_test.go b/pkg/controller/core/indexer/pod_node_name_test.go
 new file mode 100644
-index 000000000..67c4f2ca7
+index 00000000..67c4f2ca
 --- /dev/null
 +++ b/pkg/controller/core/indexer/pod_node_name_test.go
 @@ -0,0 +1,82 @@
@@ -1373,7 +1432,7 @@ index 000000000..67c4f2ca7
 +}
 diff --git a/pkg/controller/jobs/raycluster/partial_stop_test.go b/pkg/controller/jobs/raycluster/partial_stop_test.go
 new file mode 100644
-index 000000000..e327a5ed3
+index 00000000..e327a5ed
 --- /dev/null
 +++ b/pkg/controller/jobs/raycluster/partial_stop_test.go
 @@ -0,0 +1,492 @@
@@ -1871,7 +1930,7 @@ index 000000000..e327a5ed3
 +}
 diff --git a/pkg/controller/jobs/rayjob/partial_stop_test.go b/pkg/controller/jobs/rayjob/partial_stop_test.go
 new file mode 100644
-index 000000000..9c49af493
+index 00000000..9c49af49
 --- /dev/null
 +++ b/pkg/controller/jobs/rayjob/partial_stop_test.go
 @@ -0,0 +1,109 @@
@@ -1986,7 +2045,7 @@ index 000000000..9c49af493
 +}
 diff --git a/pkg/workload/reclaim_targets_test.go b/pkg/workload/reclaim_targets_test.go
 new file mode 100644
-index 000000000..21b0b2e06
+index 00000000..21b0b2e0
 --- /dev/null
 +++ b/pkg/workload/reclaim_targets_test.go
 @@ -0,0 +1,320 @@
@@ -2312,7 +2371,7 @@ index 000000000..21b0b2e06
 +}
 diff --git a/pkg/workloadslicing/partial_preemption_test.go b/pkg/workloadslicing/partial_preemption_test.go
 new file mode 100644
-index 000000000..cbbd8e864
+index 00000000..cbbd8e86
 --- /dev/null
 +++ b/pkg/workloadslicing/partial_preemption_test.go
 @@ -0,0 +1,453 @@

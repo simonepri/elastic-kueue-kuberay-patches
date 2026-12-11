@@ -8,20 +8,26 @@ When an elastic workload scales up, the scheduler assigns flavors per PodSet. If
 Split elastic worker groups into sub-group PodSets with deterministic numeric suffixes upon scheduler refusal. Each split entry preserves the original group's template and properties while allowing independent flavor assignment and ungate tracking. Update workload slicing, flavor assignment, preemption scoring, and pod admission ungating to reconcile split entries transparently without altering the parent job specification. ElasticJobsViaWorkloadSlicesFlavorSplit requires per-pod flavor placement; RayJob update restamping uses ElasticJobsViaWorkloadSlicesRayTemplateRestamp.
 ---
 diff --git a/charts/kueue/templates/webhook/manifests.yaml b/charts/kueue/templates/webhook/manifests.yaml
-index 24df5e7c8..77c942ddb 100644
+index 24df5e7c..77c942dd 100644
 --- a/charts/kueue/templates/webhook/manifests.yaml
 +++ b/charts/kueue/templates/webhook/manifests.yaml
-@@ -464,2 +464,5 @@ webhooks:
+@@ -462,6 +462,9 @@ webhooks:
+         apiVersions:
+           - v1
          operations:
 +          {{- if include "kueue.isFeatureGateEnabled" (dict "List" .Values.controllerManager.featureGates "Feature" "ElasticJobsViaWorkloadSlicesRayTemplateRestamp") }}
 +          - UPDATE
 +          {{- end }}
            - CREATE
+         resources:
+           - rayjobs
 diff --git a/config/components/webhook/ray-restamp/webhook.yaml b/config/components/webhook/ray-restamp/webhook.yaml
-index c6faa2ad8..e9aa613c6 100644
+index c6faa2ad..e9aa613c 100644
 --- a/config/components/webhook/ray-restamp/webhook.yaml
 +++ b/config/components/webhook/ray-restamp/webhook.yaml
-@@ -17 +17,12 @@ webhooks:
+@@ -15,3 +15,14 @@ webhooks:
+     - UPDATE
+     resources:
      - rayclusters
 +- name: mrayjob.kb.io
 +  rules:
@@ -35,40 +41,58 @@ index c6faa2ad8..e9aa613c6 100644
 +    resources:
 +    - rayjobs
 diff --git a/hack/processing-plan.yaml b/hack/processing-plan.yaml
-index 2f2b97dac..720b057ad 100644
+index ace454b4..bea27ac0 100644
 --- a/hack/processing-plan.yaml
 +++ b/hack/processing-plan.yaml
-@@ -407,3 +407,3 @@ files:
+@@ -405,7 +405,7 @@ files:
+           {{- end }}
+         indentation: 2
          onFileCondition: '.kind == "MutatingWebhookConfiguration"'
 -        onItemCondition: '.webhooks.[].name == "mraycluster.kb.io"'
 +        onItemCondition: '.webhooks.[].name == "mraycluster.kb.io" or .name == "mrayjob.kb.io"'
    - path: ./config/components/map/manifests.yaml
+     outputDir: ./charts/kueue/templates/map/
+     removeComments: true
 diff --git a/pkg/controller/elasticjobs/elastic_flavor_placement.go b/pkg/controller/elasticjobs/elastic_flavor_placement.go
-index 05f5312b9..3da21c5ba 100644
+index 05f5312b..3da21c5b 100644
 --- a/pkg/controller/elasticjobs/elastic_flavor_placement.go
 +++ b/pkg/controller/elasticjobs/elastic_flavor_placement.go
-@@ -55,3 +55,3 @@ func (r *elasticJobUngater) admissionUpdate(ctx context.Context, wl *kueue.Workl
+@@ -53,7 +53,7 @@ func (r *elasticJobUngater) admissionUpdate(ctx context.Context, wl *kueue.Workl
+ // deferFlavorPlacementToPods in the job framework), because a PodSet that had no
+ // Pods may move to another flavor, and only the Pods can follow it.
  func addFlavorPlacement(ctx context.Context, c client.Client, wl *kueue.Workload, podSetName kueue.PodSetReference, update *podAdmissionUpdate) error {
 -	if !workloadslicing.FlavorPlacementOnPods(wl) || wl.Status.Admission == nil {
 +	if wl.Status.Admission == nil {
  		return nil
-@@ -63,2 +63,5 @@ func addFlavorPlacement(ctx context.Context, c client.Client, wl *kueue.Workload
+ 	}
+ 	psIdx := slices.IndexFunc(wl.Spec.PodSets, func(ps kueue.PodSet) bool { return ps.Name == podSetName })
+@@ -61,6 +61,9 @@ func addFlavorPlacement(ctx context.Context, c client.Client, wl *kueue.Workload
+ 	if psIdx == -1 || psaIdx == -1 {
+ 		return nil
  	}
 +	if !workloadslicing.FlavorPlacementOnPods(wl) && !workloadslicing.IsSplitEntry(&wl.Spec.PodSets[psIdx]) {
 +		return nil
 +	}
  	info, err := podset.FromAssignment(ctx, c, &wl.Status.Admission.PodSetAssignments[psaIdx], &wl.Spec.PodSets[psIdx])
+ 	if err != nil {
+ 		return fmt.Errorf("reading the ResourceFlavors of PodSet %q: %w", podSetName, err)
 diff --git a/pkg/controller/elasticjobs/elastic_job_ungater.go b/pkg/controller/elasticjobs/elastic_job_ungater.go
-index 54ecebb9e..11c693458 100644
+index f13f9ee1..3a82fec0 100644
 --- a/pkg/controller/elasticjobs/elastic_job_ungater.go
 +++ b/pkg/controller/elasticjobs/elastic_job_ungater.go
-@@ -153,3 +153,3 @@ func (r *elasticJobUngater) Reconcile(ctx context.Context, req reconcile.Request
+@@ -149,7 +149,7 @@ func (r *elasticJobUngater) Reconcile(ctx context.Context, req reconcile.Request
+ 		return reconcile.Result{}, err
+ 	}
  
 -	pods, ungatedPerPodSet, err := r.podsToUngate(ctx, active)
 +	pods, entries, ungatedPerPodSet, err := r.podsToUngate(ctx, active)
  	if err != nil {
-@@ -185,2 +185,8 @@ func (r *elasticJobUngater) Reconcile(ctx context.Context, req reconcile.Request
- 			podSetName := kueue.PodSetReference(pod.Labels[constants.PodSetLabel])
+ 		return reconcile.Result{}, err
+ 	}
+@@ -181,11 +181,18 @@ func (r *elasticJobUngater) Reconcile(ctx context.Context, req reconcile.Request
+ 		var ungated bool
+ 		e := utilclient.Patch(ctx, r.client, pod, func() (bool, error) {
+ 			podSetName := utilpod.PodSetName(pod)
 +			relabeled := false
 +			if entry, found := entries[pod.Name]; found && entry != podSetName {
 +				// The pod starts in a split entry of its PodSet and stays in it for life.
@@ -76,11 +100,17 @@ index 54ecebb9e..11c693458 100644
 +				podSetName, relabeled = entry, true
 +			}
  			update, err := r.admissionUpdate(ctx, active, podSetName)
-@@ -190,2 +196,3 @@ func (r *elasticJobUngater) Reconcile(ctx context.Context, req reconcile.Request
+ 			if err != nil {
+ 				return false, err
+ 			}
  			changed, err := refreshPodAdmission(pod, update)
 +			changed = changed || relabeled
  			if err != nil {
-@@ -313,8 +320,7 @@ func addTolerations(pod *corev1.Pod, tolerations []corev1.Toleration) bool {
+ 				return false, err
+ 			}
+@@ -309,12 +316,11 @@ func addTolerations(pod *corev1.Pod, tolerations []corev1.Toleration) bool {
+ // podsToUngate lists the slice's Pods once and returns the Pods to ungate plus the per-PodSet count
+ // of already-ungated non-terminal Pods (which consume quota). The caller feeds that count to
  // releaseReclaimedQuota, so a reconcile lists the Pods only once.
 -func (r *elasticJobUngater) podsToUngate(ctx context.Context, wl *kueue.Workload) ([]*corev1.Pod, map[kueue.PodSetReference]int32, error) {
 +func (r *elasticJobUngater) podsToUngate(ctx context.Context, wl *kueue.Workload) ([]*corev1.Pod, map[string]kueue.PodSetReference, map[kueue.PodSetReference]int32, error) {
@@ -91,17 +121,27 @@ index 54ecebb9e..11c693458 100644
 -		return nil, nil, fmt.Errorf("listing pods for workload slice: %w", err)
 +		return nil, nil, nil, fmt.Errorf("listing pods for workload slice: %w", err)
  	}
-@@ -335,3 +341,3 @@ func (r *elasticJobUngater) podsToUngate(ctx context.Context, wl *kueue.Workload
+ 
+ 	gatedPerPodSet := make(map[kueue.PodSetReference][]*corev1.Pod)
+@@ -331,13 +337,13 @@ func (r *elasticJobUngater) podsToUngate(ctx context.Context, wl *kueue.Workload
+ 				var err error
+ 				update, err = r.admissionUpdate(ctx, wl, ps)
  				if err != nil {
 -					return nil, nil, err
 +					return nil, nil, nil, err
  				}
-@@ -341,3 +347,3 @@ func (r *elasticJobUngater) podsToUngate(ctx context.Context, wl *kueue.Workload
+ 				admissionUpdates[ps] = update
+ 			}
+ 			if !podAdmissionCompatible(p, update) {
  				if recycled, err := r.recycleStalePod(ctx, wl, p, ps, update); err != nil {
 -					return nil, nil, err
 +					return nil, nil, nil, err
  				} else if recycled {
-@@ -360,3 +366,7 @@ func (r *elasticJobUngater) podsToUngate(ctx context.Context, wl *kueue.Workload
+ 					continue
+ 				}
+@@ -356,7 +362,11 @@ func (r *elasticJobUngater) podsToUngate(ctx context.Context, wl *kueue.Workload
+ 	capAtReclaimTargets(wl, granted)
+ 	steps := workload.PodSetCountSteps(wl)
  	var gated []*corev1.Pod
 +	groups := splitGroupsOf(wl)
  	for ps, candidates := range gatedPerPodSet {
@@ -109,7 +149,11 @@ index 54ecebb9e..11c693458 100644
 +			continue
 +		}
  		// While a partial-preemption request is in flight, cap ungating at the target so Pods
-@@ -391,3 +401,12 @@ func (r *elasticJobUngater) podsToUngate(ctx context.Context, wl *kueue.Workload
+ 		// recreated above it stay gated.
+ 		ungateCap := granted[ps]
+@@ -387,7 +397,16 @@ func (r *elasticJobUngater) podsToUngate(ctx context.Context, wl *kueue.Workload
+ 		)
+ 		gated = append(gated, toUngate...)
  	}
 -	return gated, ungatedPerPodSet, nil
 +	entries, err := r.ungateSplitGroups(ctx, wl, groups, gatedPerPodSet, ungatedPerPodSet, granted, admissionUpdates)
@@ -123,9 +167,11 @@ index 54ecebb9e..11c693458 100644
 +	}
 +	return gated, entries, ungatedPerPodSet, nil
  }
+ 
+ // releaseReclaimedQuota lowers each partial-preemption PodSet's admitted count toward its retained
 diff --git a/pkg/controller/elasticjobs/ungate_split_entries.go b/pkg/controller/elasticjobs/ungate_split_entries.go
 new file mode 100644
-index 000000000..e0dec0dd1
+index 00000000..e0dec0dd
 --- /dev/null
 +++ b/pkg/controller/elasticjobs/ungate_split_entries.go
 @@ -0,0 +1,118 @@
@@ -249,7 +295,7 @@ index 000000000..e0dec0dd1
 +}
 diff --git a/pkg/controller/jobframework/flavor_split.go b/pkg/controller/jobframework/flavor_split.go
 new file mode 100644
-index 000000000..2d4c794a0
+index 00000000..2d4c794a
 --- /dev/null
 +++ b/pkg/controller/jobframework/flavor_split.go
 @@ -0,0 +1,237 @@
@@ -491,10 +537,12 @@ index 000000000..2d4c794a0
 +	return kept
 +}
 diff --git a/pkg/controller/jobframework/podset_steps.go b/pkg/controller/jobframework/podset_steps.go
-index fe5dea3dc..c911bbd60 100644
+index fe5dea3d..c911bbd6 100644
 --- a/pkg/controller/jobframework/podset_steps.go
 +++ b/pkg/controller/jobframework/podset_steps.go
-@@ -65,3 +65,11 @@ func applyPodSetCountSteps(job GenericJob, wl *kueue.Workload) {
+@@ -63,7 +63,15 @@ func applyPodSetCountSteps(job GenericJob, wl *kueue.Workload) {
+ // podSetCountStepsOption makes EnsureWorkloadSlices keep the steps of the job's
+ // Workload current. It is nil with partial scale-up off, which leaves the Workload alone.
  func podSetCountStepsOption(job GenericJob) workloadslicing.EnsureOption {
 -	if !features.Enabled(features.ElasticJobsViaWorkloadSlicesWholeReplicaSteps) || !features.Enabled(features.ElasticJobsViaWorkloadSlicesWithPartialReplicaScaleUp) {
 +	if !features.Enabled(features.ElasticJobsViaWorkloadSlicesWholeReplicaSteps) {
@@ -507,19 +555,27 @@ index fe5dea3dc..c911bbd60 100644
 +	}
 +	if !features.Enabled(features.ElasticJobsViaWorkloadSlicesWithPartialReplicaScaleUp) {
  		return nil
+ 	}
+ 	steps := PodSetCountSteps(job)
 diff --git a/pkg/controller/jobframework/reclaim_floors.go b/pkg/controller/jobframework/reclaim_floors.go
-index 940759f58..dffeff940 100644
+index 940759f5..dffeff94 100644
 --- a/pkg/controller/jobframework/reclaim_floors.go
 +++ b/pkg/controller/jobframework/reclaim_floors.go
-@@ -55,2 +55,3 @@ func applyReclaimFloors(job GenericJob, wl *kueue.Workload) {
+@@ -53,6 +53,7 @@ func applyReclaimFloors(job GenericJob, wl *kueue.Workload) {
+ 		return
+ 	}
  	floors := ReclaimFloors(job)
 +	floors, _ = workloadslicing.ExpandToSplitEntries(wl.Spec.PodSets, floors, nil)
  	workload.SetReclaimMinCounts(wl, floors)
+ }
+ 
 diff --git a/pkg/controller/jobframework/reconciler.go b/pkg/controller/jobframework/reconciler.go
-index 4fc8b96f1..1dfe7c766 100644
+index e1a59749..9228377b 100644
 --- a/pkg/controller/jobframework/reconciler.go
 +++ b/pkg/controller/jobframework/reconciler.go
-@@ -2352,2 +2352,10 @@ func ConstructWorkload(ctx context.Context, c client.Client, job GenericJob, lab
+@@ -2426,6 +2426,14 @@ func ConstructWorkload(ctx context.Context, c client.Client, job GenericJob, lab
+ 	if err != nil {
+ 		return nil, err
  	}
 +	if WorkloadSliceEnabled(job) {
 +		if err = stripInjectedAdmission(ctx, c, job, podSets); err != nil {
@@ -530,64 +586,103 @@ index 4fc8b96f1..1dfe7c766 100644
 +		}
 +	}
  	extra := ""
-@@ -2642,3 +2650,3 @@ func getPodSetsInfoFromStatus(ctx context.Context, c client.Client, w *kueue.Wor
+ 	var previous *kueue.Workload
+ 	if ElasticPartialScaleUpEnabled(job) {
+@@ -2716,7 +2724,7 @@ func getPodSetsInfoFromStatus(ctx context.Context, c client.Client, w *kueue.Wor
+ 		addCapacityBufferGate(&info)
+ 		podSetsInfo[i] = info
  	}
 -	return podSetsInfo, nil
 +	return withoutSplitEntries(w, podSetsInfo), nil
  }
-@@ -2934,3 +2942,3 @@ func GetPodSetsInfoFromWorkload(wl *kueue.Workload) []podset.PodSetInfo {
+ 
+ // The CapacityBuffer check cannot set scheduling gates through PodSetUpdate,
+@@ -2997,7 +3005,7 @@ func GetPodSetsInfoFromWorkload(wl *kueue.Workload) []podset.PodSetInfo {
+ 		return nil
+ 	}
  
 -	return slices.Map(wl.Spec.PodSets, podset.FromPodSet)
 +	return withoutSplitEntries(wl, slices.Map(wl.Spec.PodSets, podset.FromPodSet))
  }
+ 
+ type ReconcilerSetup func(*builder.Builder, client.Client) *builder.Builder
 diff --git a/pkg/controller/jobs/raycluster/elastic_template_restamp.go b/pkg/controller/jobs/raycluster/elastic_template_restamp.go
-index a36a97454..2ec783ca4 100644
+index a36a9745..2ec783ca 100644
 --- a/pkg/controller/jobs/raycluster/elastic_template_restamp.go
 +++ b/pkg/controller/jobs/raycluster/elastic_template_restamp.go
-@@ -24,2 +24,3 @@ import (
+@@ -22,6 +22,7 @@ import (
+ 
+ 	rayv1 "github.com/ray-project/kuberay/ray-operator/apis/ray/v1"
  	corev1 "k8s.io/api/core/v1"
 +	"sigs.k8s.io/controller-runtime/pkg/client"
  
-@@ -79,3 +80,3 @@ func (w *RayClusterWebhook) restampElasticTemplates(ctx context.Context, obj *ra
+ 	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
+ 	"sigs.k8s.io/kueue/pkg/constants"
+@@ -77,18 +78,18 @@ func (w *RayClusterWebhook) restampElasticTemplates(ctx context.Context, obj *ra
+ 		templates[kueue.NewPodSetReference(wgs.GroupName)] = &wgs.Template
+ 	}
  	for podSet, template := range templates {
 -		stampPodSet(ctx, template, podSet, active)
 +		StampPodSet(ctx, template, podSet, active)
  		// The name of the slice that started the cluster stays: changing it would change the
-@@ -83,3 +84,3 @@ func (w *RayClusterWebhook) restampElasticTemplates(ctx context.Context, obj *ra
+ 		// template of a running cluster, and with upgradeStrategy Recreate KubeRay deletes every
  		// Pod when the template changes. It only fills a gap that a re-apply left.
 -		if _, found := template.Annotations[kueue.WorkloadAnnotation]; !found && podsScheduledTracking() {
 +		if _, found := template.Annotations[kueue.WorkloadAnnotation]; !found && PodsScheduledTracking() {
  			startingWorkload := job.Spec.HeadGroupSpec.Template.Annotations[kueue.WorkloadAnnotation]
-@@ -90,3 +91,3 @@ func (w *RayClusterWebhook) restampElasticTemplates(ctx context.Context, obj *ra
+ 			if startingWorkload == "" {
+ 				startingWorkload = sliceName
+ 			}
+ 			template.Annotations[kueue.WorkloadAnnotation] = startingWorkload
  		}
 -		if err := w.stampAdmission(ctx, active, podSet, template); err != nil {
 +		if err := StampAdmission(ctx, w.client, active, podSet, template); err != nil {
  			return err
-@@ -99,3 +100,3 @@ func (w *RayClusterWebhook) restampElasticTemplates(ctx context.Context, obj *ra
+ 		}
+ 	}
+@@ -97,7 +98,7 @@ func (w *RayClusterWebhook) restampElasticTemplates(ctx context.Context, obj *ra
+ 
+ // podsScheduledTracking reports whether the job reconciler stamps the Workload annotation
  // on the templates, as getPodSetsInfoFromStatus does.
 -func podsScheduledTracking() bool {
 +func PodsScheduledTracking() bool {
  	return features.Enabled(features.WaitForPodsReadyUnscheduledTimeout) ||
-@@ -110,3 +111,3 @@ func podsScheduledTracking() bool {
+ 		features.Enabled(features.TopologyAwareScheduling) ||
+ 		features.Enabled(features.SchedulerLibraryIntegration)
+@@ -108,7 +109,7 @@ func podsScheduledTracking() bool {
+ // assignment, which keep its Pods from running outside their domains, and, unless the ungater
+ // owns the placement of the chain (workloadslicing.FlavorPlacementOnPods), the flavors' node
  // labels and tolerations. It keeps a value the template already sets.
 -func (w *RayClusterWebhook) stampAdmission(ctx context.Context, active *kueue.Workload, podSetName kueue.PodSetReference, template *corev1.PodTemplateSpec) error {
 +func StampAdmission(ctx context.Context, c client.Client, active *kueue.Workload, podSetName kueue.PodSetReference, template *corev1.PodTemplateSpec) error {
  	if active.Status.Admission == nil {
-@@ -119,3 +120,3 @@ func (w *RayClusterWebhook) stampAdmission(ctx context.Context, active *kueue.Wo
+ 		return nil
+ 	}
+@@ -117,7 +118,7 @@ func (w *RayClusterWebhook) stampAdmission(ctx context.Context, active *kueue.Wo
+ 	if psIdx == -1 || psaIdx == -1 {
+ 		return nil
  	}
 -	info, err := podset.FromAssignment(ctx, w.client, &active.Status.Admission.PodSetAssignments[psaIdx], &active.Spec.PodSets[psIdx])
 +	info, err := podset.FromAssignment(ctx, c, &active.Status.Admission.PodSetAssignments[psaIdx], &active.Spec.PodSets[psIdx])
  	if err != nil {
-@@ -152,3 +153,3 @@ func (w *RayClusterWebhook) stampAdmission(ctx context.Context, active *kueue.Wo
+ 		return err
+ 	}
+@@ -150,7 +151,7 @@ func (w *RayClusterWebhook) stampAdmission(ctx context.Context, active *kueue.Wo
+ 	return nil
+ }
  
 -func stampPodSet(ctx context.Context, template *corev1.PodTemplateSpec, podSet kueue.PodSetReference, active *kueue.Workload) {
 +func StampPodSet(ctx context.Context, template *corev1.PodTemplateSpec, podSet kueue.PodSetReference, active *kueue.Workload) {
  	if template.Labels == nil {
+ 		template.Labels = make(map[string]string, 3)
+ 	}
 diff --git a/pkg/controller/jobs/raycluster/partial_stop.go b/pkg/controller/jobs/raycluster/partial_stop.go
-index 896138453..7a17fb5c3 100644
+index 89613845..7a17fb5c 100644
 --- a/pkg/controller/jobs/raycluster/partial_stop.go
 +++ b/pkg/controller/jobs/raycluster/partial_stop.go
-@@ -68,34 +68,37 @@ func StopWorkersAbove(ctx context.Context, c client.Client, wl *kueue.Workload,
+@@ -66,54 +66,56 @@ func StopWorkersAbove(ctx context.Context, c client.Client, wl *kueue.Workload,
+ 		}
+ 		return DeleteWorkersAbove(ctx, c, wl, targets)
  	}
 -	leaving := sets.New[string]()
 -	for i := range cluster.Spec.WorkerGroupSpecs {
@@ -656,7 +751,7 @@ index 896138453..7a17fb5c3 100644
 +			}
 +		}
  		changed := false
-@@ -103,15 +106,14 @@ func StopWorkersAbove(ctx context.Context, c client.Client, wl *kueue.Workload,
+ 		for i := range cluster.Spec.WorkerGroupSpecs {
  			wgs := &cluster.Spec.WorkerGroupSpecs[i]
 -			var target *int32
 -			if count, found := groupTargets[kueue.NewPodSetReference(wgs.GroupName)]; found {
@@ -681,7 +776,11 @@ index 896138453..7a17fb5c3 100644
 +		for _, groupPods := range byGroup {
 +			unlisted = append(unlisted, groupPods...)
  		}
-@@ -127,3 +129,31 @@ func StopWorkersAbove(ctx context.Context, c client.Client, wl *kueue.Workload,
+ 		return changed, nil
+ 	}, clientutil.WithRetryOnConflict())
+@@ -125,7 +127,35 @@ func StopWorkersAbove(ctx context.Context, c client.Client, wl *kueue.Workload,
+ 			return true, err
+ 		}
  	}
 -	return len(pods) > 0, nil
 +	return stopped || len(unlisted) > 0, nil
@@ -714,7 +813,11 @@ index 896138453..7a17fb5c3 100644
 +	}
 +	return groupTargets
  }
-@@ -137,8 +167,41 @@ func DeleteWorkersAbove(ctx context.Context, c client.Client, wl *kueue.Workload
+ 
+ // DeleteWorkersAbove deletes the worker Pods above the reclaim targets directly, in
+@@ -135,12 +165,45 @@ func DeleteWorkersAbove(ctx context.Context, c client.Client, wl *kueue.Workload
+ 	return workloadslicing.DeletePodGroupsAboveCounts(ctx, c, wl, targets, workerReplicaName)
+ }
  
 -// lowerWorkerGroup brings the worker group down to the reclaim target of its Pods, when
 -// it has one, and otherwise by the replicas of pods, never below its minReplicas, and
@@ -760,7 +863,11 @@ index 896138453..7a17fb5c3 100644
 -func lowerWorkerGroup(wgs *rayv1.WorkerGroupSpec, pods []*corev1.Pod, target *int32, staying []*corev1.Pod) bool {
 +func lowerWorkerGroup(wgs *rayv1.WorkerGroupSpec, pods []*corev1.Pod, target int32, staying []*corev1.Pod) bool {
  	hosts := max(wgs.NumOfHosts, 1)
-@@ -153,7 +216,3 @@ func lowerWorkerGroup(wgs *rayv1.WorkerGroupSpec, pods []*corev1.Pod, target *in
+ 	leaving := sets.New(wgs.ScaleStrategy.WorkersToDelete...)
+ 	for _, p := range pods {
+@@ -151,11 +214,7 @@ func lowerWorkerGroup(wgs *rayv1.WorkerGroupSpec, pods []*corev1.Pod, target *in
+ 	if wgs.MaxReplicas != nil {
+ 		current = min(current, *wgs.MaxReplicas)
  	}
 -	lowered := current - (int32(len(pods))+hosts-1)/hosts
 -	if target != nil {
@@ -769,26 +876,41 @@ index 896138453..7a17fb5c3 100644
 -	replicas := max(lowered, minReplicas)
 +	replicas := max(min(current, (target+hosts-1)/hosts), minReplicas)
  	changed := false
+ 	if replicas < current {
+ 		wgs.Replicas = ptr.To(replicas)
 diff --git a/pkg/controller/jobs/rayjob/rayjob_webhook.go b/pkg/controller/jobs/rayjob/rayjob_webhook.go
-index 91fca9e04..3462cda6b 100644
+index f24b44eb..fc459483 100644
 --- a/pkg/controller/jobs/rayjob/rayjob_webhook.go
 +++ b/pkg/controller/jobs/rayjob/rayjob_webhook.go
-@@ -22,2 +22,4 @@ import (
+@@ -20,6 +20,8 @@ import (
+ 	"context"
+ 
  	rayv1 "github.com/ray-project/kuberay/ray-operator/apis/ray/v1"
 +	admissionv1 "k8s.io/api/admission/v1"
 +	corev1 "k8s.io/api/core/v1"
  	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-@@ -29,2 +31,3 @@ import (
+ 	"k8s.io/apimachinery/pkg/labels"
+ 	"k8s.io/apimachinery/pkg/util/validation/field"
+@@ -27,13 +29,16 @@ import (
+ 	"sigs.k8s.io/controller-runtime/pkg/client"
+ 	"sigs.k8s.io/controller-runtime/pkg/webhook/admission"
  
 +	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
  	qcache "sigs.k8s.io/kueue/pkg/cache/queue"
-@@ -35,3 +38,5 @@ import (
+ 	schdcache "sigs.k8s.io/kueue/pkg/cache/scheduler"
+ 	"sigs.k8s.io/kueue/pkg/controller/jobframework"
+ 	jobframeworktas "sigs.k8s.io/kueue/pkg/controller/jobframework/tas"
+ 	"sigs.k8s.io/kueue/pkg/controller/jobs/raycluster"
  	"sigs.k8s.io/kueue/pkg/features"
 +	utilpod "sigs.k8s.io/kueue/pkg/util/pod"
  	"sigs.k8s.io/kueue/pkg/util/webhook"
 +	"sigs.k8s.io/kueue/pkg/workloadslicing"
  )
-@@ -86,2 +91,8 @@ func (w *RayJobWebhook) Default(ctx context.Context, obj *rayv1.RayJob) error {
+ 
+ var (
+@@ -84,6 +89,12 @@ func (w *RayJobWebhook) Default(ctx context.Context, obj *rayv1.RayJob) error {
+ 	job := fromObject(obj)
+ 	log := ctrl.LoggerFrom(ctx).WithName("rayjob-webhook")
  	log.V(5).Info("Applying defaults")
 +	if req, err := admission.RequestFromContext(ctx); err == nil && req.Operation == admissionv1.Update {
 +		if features.Enabled(features.ElasticJobsViaWorkloadSlicesRayTemplateRestamp) {
@@ -797,7 +919,11 @@ index 91fca9e04..3462cda6b 100644
 +		return nil
 +	}
  	if err := w.integrationManager.ApplyDefaultLocalQueue(ctx, w.client, job.Object(), w.queues.DefaultLocalQueueExist, w.managedJobsNamespaceSelector); err != nil {
-@@ -98,2 +109,58 @@ func (w *RayJobWebhook) Default(ctx context.Context, obj *rayv1.RayJob) error {
+ 		return err
+ 	}
+@@ -96,6 +107,62 @@ func (w *RayJobWebhook) Default(ctx context.Context, obj *rayv1.RayJob) error {
+ 	if err := jobframework.ApplyDefaultForManagedBy(ctx, job, w.cache, w.client, w.managedJobsNamespaceSelector, log); err != nil {
+ 		return err
  	}
 +
 +	if isAnElasticJob(obj) && job.Spec.RayClusterSpec != nil {
@@ -856,27 +982,41 @@ index 91fca9e04..3462cda6b 100644
 +		}
 +	}
  	return nil
+ }
+ 
 diff --git a/pkg/features/kube_features.go b/pkg/features/kube_features.go
-index 3b6923eda..dfd50c40d 100644
+index 088d7c41..fa6ce280 100644
 --- a/pkg/features/kube_features.go
 +++ b/pkg/features/kube_features.go
-@@ -218,2 +218,3 @@ const (
+@@ -216,6 +216,7 @@ const (
+ 	//
+ 	// Enables elastic SparkApplications with dynamic allocation via workload slices.
  	ElasticJobsViaWorkloadSlicesForSparkApplication featuregate.Feature = "ElasticJobsViaWorkloadSlicesForSparkApplication"
 +	ElasticJobsViaWorkloadSlicesFlavorSplit         featuregate.Feature = "ElasticJobsViaWorkloadSlicesFlavorSplit"
  
-@@ -1157,2 +1158,3 @@ var defaultFeatureGateDependencies = map[featuregate.Feature][]featuregate.Featu
+ 	// owner: @pbundyra
+ 	// kep: https://github.com/kubernetes-sigs/kueue/tree/main/keps/2724-topology-aware-scheduling
+@@ -1182,6 +1183,7 @@ var defaultFeatureGateDependencies = map[featuregate.Feature][]featuregate.Featu
+ 	TASRecomputeAssignmentWithinSchedulingCycle:         {TopologyAwareScheduling},
+ 	ElasticJobsViaWorkloadSlicesWithTAS:                 {ElasticJobsViaWorkloadSlices, TopologyAwareScheduling},
  	ElasticJobsViaWorkloadSlicesFlavorChangeFromZero:    {ElasticJobsViaWorkloadSlices},
 +	ElasticJobsViaWorkloadSlicesFlavorSplit:             {ElasticJobsViaWorkloadSlicesFlavorChangeFromZero, ElasticJobsViaWorkloadSlicesFlavorPlacement},
  	MultiKueueRayInTreeAutoscaling:                      {MultiKueue, ElasticJobsViaWorkloadSlices, SkipChildJobSuspension},
-@@ -1276,2 +1278,5 @@ var defaultVersionedFeatureGates = map[featuregate.Feature]featuregate.Versioned
+ 	KueueDRAIntegrationExtendedResource:                 {KueueDRAIntegration},
+ 	KueueDRAIntegrationPartitionableDevices:             {KueueDRAIntegration},
+@@ -1301,6 +1303,9 @@ var defaultVersionedFeatureGates = map[featuregate.Feature]featuregate.Versioned
+ 	ElasticJobsViaWorkloadSlicesForSparkApplication: {
+ 		{Version: version.MustParse("0.21"), Default: false, PreRelease: featuregate.Alpha},
  	},
 +	ElasticJobsViaWorkloadSlicesFlavorSplit: {
 +		{Version: version.MustParse("0.20"), Default: false, PreRelease: featuregate.Alpha},
 +	},
  	TASFailedNodeReplacementFailFast: {
+ 		{Version: version.MustParse("0.13"), Default: false, PreRelease: featuregate.Alpha},
+ 		{Version: version.MustParse("0.14"), Default: true, PreRelease: featuregate.Beta},
 diff --git a/pkg/scheduler/flavorassigner/flavor_split.go b/pkg/scheduler/flavorassigner/flavor_split.go
 new file mode 100644
-index 000000000..bc28229bf
+index 00000000..bc28229b
 --- /dev/null
 +++ b/pkg/scheduler/flavorassigner/flavor_split.go
 @@ -0,0 +1,74 @@
@@ -955,31 +1095,40 @@ index 000000000..bc28229bf
 +	return fits && grows
 +}
 diff --git a/pkg/scheduler/flavorassigner/flavorassigner.go b/pkg/scheduler/flavorassigner/flavorassigner.go
-index a73527cb9..0d29dbda5 100644
+index d5ce7e0e..d6d72623 100644
 --- a/pkg/scheduler/flavorassigner/flavorassigner.go
 +++ b/pkg/scheduler/flavorassigner/flavorassigner.go
-@@ -68,2 +68,3 @@ const (
+@@ -66,10 +66,13 @@ const (
+ 	reasonSeverityExceedsMaxQuota
+ 	reasonSeverityUnrecordableResourceUsage
  	reasonSeverityNoMatchingFlavor
 +	reasonSeverityGrowthFitsOtherFlavor
  )
-@@ -72,2 +73,4 @@ func reasonSeverity(reason string) int {
+ 
+ func reasonSeverity(reason string) int {
  	switch reason {
 +	case GrowthFitsOtherFlavorReason:
 +		return reasonSeverityGrowthFitsOtherFlavor
  	case kueue.WorkloadQuotaReservedReasonNoMatchingFlavor:
-@@ -984,2 +987,6 @@ func (a *FlavorAssigner) findFlavorForPodSets(
- 						msg := fmt.Sprintf("could not assign %s flavor since the original workload is assigned: %s", fName, originalFlavor)
-+						if features.Enabled(features.ElasticJobsViaWorkloadSlicesFlavorSplit) && a.growthFits(ctx, fName, psIDs, requests, assignmentUsage) {
-+							msg += "; " + GrowthFitsOtherFlavorReason
-+							flavorNoFitReason = mostSevereReason(flavorNoFitReason, GrowthFitsOtherFlavorReason)
-+						}
- 						status.reasons = append(status.reasons, msg)
+ 		return reasonSeverityNoMatchingFlavor
+ 	case kueue.WorkloadQuotaReservedReasonExceedsMaxQuota:
+@@ -1064,6 +1067,10 @@ func (a *FlavorAssigner) evaluateFlavorResources(
+ 			if mismatch != "" {
+ 				// Flavor mismatch. Skip further checks for this resource.
+ 				result.mode = worstGranularMode()
++				if features.Enabled(features.ElasticJobsViaWorkloadSlicesFlavorSplit) && a.growthFits(ctx, fName, psIDs, requests, assignmentUsage) {
++					mismatch += "; " + GrowthFitsOtherFlavorReason
++					result.noFitReason = mostSevereReason(result.noFitReason, GrowthFitsOtherFlavorReason)
++				}
+ 				result.quotaReasons = append(result.quotaReasons, mismatch)
+ 				result.noFitReason = mostSevereReason(result.noFitReason, kueue.WorkloadQuotaReservedReasonNoMatchingFlavor)
+ 			}
 diff --git a/pkg/workloadslicing/flavor_split.go b/pkg/workloadslicing/flavor_split.go
 new file mode 100644
-index 000000000..bfff290a4
+index 00000000..8cd8cdea
 --- /dev/null
 +++ b/pkg/workloadslicing/flavor_split.go
-@@ -0,0 +1,362 @@
+@@ -0,0 +1,361 @@
 +/*
 +Copyright The Kubernetes Authors.
 +
@@ -1017,7 +1166,6 @@ index 000000000..bfff290a4
 +	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
 +	"sigs.k8s.io/kueue/pkg/scheduler/flavorassigner"
 +	"sigs.k8s.io/kueue/pkg/workload"
-+	workloadevict "sigs.k8s.io/kueue/pkg/workload/evict"
 +)
 +
 +// FlavorSplitOfAnnotation, on the template of a Workload PodSet, marks the PodSet as a split
@@ -1267,7 +1415,7 @@ index 000000000..bfff290a4
 +// other reason, such as a single-flavor ClusterQueue without room or a hold while partial
 +// preemption releases quota, is not split, because another flavor would not help it.
 +func splitTriedProbe(probe, replaced *kueue.Workload) bool {
-+	if workload.HasQuotaReservation(probe) || workloadevict.IsEvicted(probe) ||
++	if workload.HasQuotaReservation(probe) || workload.IsEvicted(probe) ||
 +		!FlavorPlacementOnPods(probe) || !FlavorPlacementOnPods(replaced) ||
 +		len(workload.PendingReclaimTargetCounts(replaced)) > 0 {
 +		return false
@@ -1343,10 +1491,12 @@ index 000000000..bfff290a4
 +	return changed
 +}
 diff --git a/pkg/workloadslicing/manager.go b/pkg/workloadslicing/manager.go
-index 7d7f024e9..d7f41f415 100644
+index 09ad9e17..3e225288 100644
 --- a/pkg/workloadslicing/manager.go
 +++ b/pkg/workloadslicing/manager.go
-@@ -23,6 +23,9 @@ import (
+@@ -21,13 +21,17 @@ import (
+ 	"fmt"
+ 	"slices"
  
 +	apierrors "k8s.io/apimachinery/pkg/api/errors"
  	"k8s.io/apimachinery/pkg/runtime/schema"
@@ -1356,52 +1506,57 @@ index 7d7f024e9..d7f41f415 100644
  	"k8s.io/utils/clock"
 +	ctrl "sigs.k8s.io/controller-runtime"
  	"sigs.k8s.io/controller-runtime/pkg/client"
-@@ -30,2 +33,3 @@ import (
+ 
  	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
 +	"sigs.k8s.io/kueue/pkg/features"
  	"sigs.k8s.io/kueue/pkg/metrics"
-@@ -60,3 +64,3 @@ func (r *Manager) EnsureWorkloadSlices(
+ 	"sigs.k8s.io/kueue/pkg/util/roletracker"
+ 	"sigs.k8s.io/kueue/pkg/workload"
+@@ -56,7 +60,7 @@ func (r *Manager) EnsureWorkloadSlices(
+ 	opts ...EnsureOption,
+ ) (*kueue.Workload, bool, error) {
  	options := newEnsureOptions(opts)
 -	jobPodSetsCounts := workload.ExtractPodSetCounts(jobPodSets)
 +	jobBaseCounts := workload.ExtractPodSetCounts(jobPodSets)
  
-@@ -93,2 +97,12 @@ func (r *Manager) EnsureWorkloadSlices(
- 		wlPodSetsCounts := workload.ExtractPodSetCountsFromWorkload(wl)
-+		jobPodSetsCounts, settled, err := jobCountsForSlice(ctx, r.Client, wl, jobBaseCounts)
-+		if err != nil {
-+			return nil, true, err
-+		}
-+
-+		if !settled {
-+			// The job's controller has not deleted the pods the job removed from a split
-+			// slice yet, so which entry shrinks is not known; keep the slice until it has.
-+			return wl, true, nil
-+		}
- 
-@@ -170,3 +184,3 @@ func (r *Manager) EnsureWorkloadSlices(
+ 	workloads, err := FindNotFinishedWorkloads(ctx, r.Client, jobObject, jobObjectGVK)
+ 	if err != nil {
+@@ -78,13 +82,22 @@ func (r *Manager) EnsureWorkloadSlices(
+ 		if wl, err = normalizeActiveSlices(ctx, r.Client, r.Clock, workloads); err != nil || wl == nil {
+ 			return nil, true, err
  		}
--		selectedWorkload, err = r.dropProbeAfterScaleDown(ctx, workloads, selectedWorkload, jobObject, jobPodSetsCounts)
-+		selectedWorkload, err = r.dropProbeAfterScaleDown(ctx, workloads, selectedWorkload, jobObject, jobBaseCounts)
+-		wl, err = r.dropProbeAfterScaleDown(ctx, workloads, wl, jobObject, jobPodSetsCounts)
++		wl, err = r.dropProbeAfterScaleDown(ctx, workloads, wl, jobObject, jobBaseCounts)
  		if err != nil {
-@@ -176,2 +190,11 @@ func (r *Manager) EnsureWorkloadSlices(
- 		selectedCounts := workload.ExtractPodSetCountsFromWorkload(selectedWorkload)
-+		jobPodSetsCounts, settled, err := jobCountsForSlice(ctx, r.Client, selectedWorkload, jobBaseCounts)
-+		if err != nil {
+ 			return nil, true, err
+ 		}
+ 	}
+ 
+ 	wlCounts := workload.ExtractPodSetCountsFromWorkload(wl)
++	jobPodSetsCounts, settled, err := jobCountsForSlice(ctx, r.Client, wl, jobBaseCounts)
++	if err != nil {
++		return nil, true, err
++	}
++	if !settled {
++		// The job's controller has not deleted the pods the job removed from a split
++		// slice yet, so which entry shrinks is not known; keep the slice until it has.
++		return wl, true, nil
++	}
+ 
+ 	if !jobPodSetsCounts.HasSamePodSetKeys(wlCounts) {
+ 		return nil, false, nil
+@@ -132,9 +145,61 @@ func (r *Manager) EnsureWorkloadSlices(
+ 		return nil, true, nil
+ 	}
+ 
++	if len(workloads) > 1 {
++		if err := r.splitRefusedProbe(ctx, jobObject, workloads, wl, options); err != nil {
 +			return nil, true, err
 +		}
++	}
 +
-+		if !settled {
-+			return selectedWorkload, true, nil
-+		}
-+
- 		if !jobPodSetsCounts.HasSamePodSetKeys(selectedCounts) {
-@@ -194,2 +217,5 @@ func (r *Manager) EnsureWorkloadSlices(
- 		if jobPodSetsCounts.EqualTo(selectedCounts) {
-+			if err := r.splitRefusedProbe(ctx, jobObject, workloads, selectedWorkload, options); err != nil {
-+				return nil, true, err
-+			}
- 			return selectedWorkload, true, nil
-@@ -236,2 +262,48 @@ func (r *Manager) EnsureWorkloadSlices(
+ 	return wl, true, nil
+ }
  
 +// splitRefusedProbe moves the growth of the pending replacement probe to split entries when
 +// the scheduler refused it, so the added pods may run on another flavor than the running pods
@@ -1449,12 +1604,16 @@ index 7d7f024e9..d7f41f415 100644
 +	})
 +}
 +
- // refreshFloors brings the reclaim floor and step annotations of every slice up to the
+ // evictedSliceOwningPods returns the first evicted slice that still holds quota, since it
+ // can own running Pods, skipping slices already replaced by an admitted slice.
+ func evictedSliceOwningPods(workloads []kueue.Workload) *kueue.Workload {
 diff --git a/pkg/workloadslicing/podset_steps.go b/pkg/workloadslicing/podset_steps.go
-index 75a0b7a6e..df4693df4 100644
+index 75a0b7a6..df4693df 100644
 --- a/pkg/workloadslicing/podset_steps.go
 +++ b/pkg/workloadslicing/podset_steps.go
-@@ -28,6 +28,7 @@ type EnsureOption func(*ensureOptions)
+@@ -26,10 +26,11 @@ import (
+ type EnsureOption func(*ensureOptions)
+ 
  type ensureOptions struct {
 -	steps         workload.PodSetsCounts
 -	refreshSteps  bool
@@ -1466,14 +1625,22 @@ index 75a0b7a6e..df4693df4 100644
 +	floors             workload.PodSetsCounts
 +	refreshFloors      bool
  }
-@@ -42,2 +43,6 @@ func WithPodSetCountSteps(steps workload.PodSetsCounts) EnsureOption {
+ 
+ // WithPodSetCountSteps makes EnsureWorkloadSlices write the job's count steps
+@@ -40,6 +41,10 @@ func WithPodSetCountSteps(steps workload.PodSetsCounts) EnsureOption {
+ 	}
+ }
  
 +func WithRequiredSplitSteps(steps workload.PodSetsCounts) EnsureOption {
 +	return func(o *ensureOptions) { o.requiredSplitSteps = steps }
 +}
 +
  func newEnsureOptions(opts []EnsureOption) ensureOptions {
-@@ -54,6 +59,7 @@ func (o *ensureOptions) apply(wl *kueue.Workload) bool {
+ 	var o ensureOptions
+ 	for _, opt := range opts {
+@@ -52,10 +57,11 @@ func newEnsureOptions(opts []EnsureOption) ensureOptions {
+ 
+ func (o *ensureOptions) apply(wl *kueue.Workload) bool {
  	changed := false
 +	floors, steps := ExpandToSplitEntries(wl.Spec.PodSets, o.floorsFor(wl), o.steps)
  	if o.refreshSteps {
@@ -1483,27 +1650,41 @@ index 75a0b7a6e..df4693df4 100644
 +		want := workload.FormatPodSetCounts(steps)
 +		if len(steps) == 0 {
  			want = ""
-@@ -73,3 +79,2 @@ func (o *ensureOptions) apply(wl *kueue.Workload) bool {
+ 		}
+ 		if current != want {
+@@ -71,7 +77,6 @@ func (o *ensureOptions) apply(wl *kueue.Workload) bool {
+ 		}
+ 	}
  	if o.refreshFloors {
 -		floors := o.floorsFor(wl)
  		current := wl.Annotations[constants.ReclaimMinCountsAnnotation]
+ 		want := workload.FormatPodSetCounts(floors)
+ 		if len(floors) == 0 {
 diff --git a/pkg/workloadslicing/regrow_after_reclaim.go b/pkg/workloadslicing/regrow_after_reclaim.go
-index d752ab480..96497ab25 100644
+index b3fa0d7a..479592fe 100644
 --- a/pkg/workloadslicing/regrow_after_reclaim.go
 +++ b/pkg/workloadslicing/regrow_after_reclaim.go
-@@ -88,3 +88,4 @@ func (r *Manager) dropProbeAfterScaleDown(ctx context.Context, workloads []kueue
+@@ -84,7 +84,8 @@ func (r *Manager) dropProbeAfterScaleDown(ctx context.Context, workloads []kueue
+ 	return replaced, nil
+ }
  
 -// growsPast reports whether the job asks for more pods in some PodSet than wl runs after reclaim.
 +// growsPast reports whether the job asks for more pods in some PodSet than wl runs after reclaim,
 +// in all the entries of the PodSet when wl has split entries.
  func growsPast(jobObject client.Object, jobCounts workload.PodSetsCounts, wl *kueue.Workload) bool {
-@@ -96,2 +97,3 @@ func growsPast(jobObject client.Object, jobCounts workload.PodSetsCounts, wl *ku
+ 	var running workload.PodSetsCounts
+ 	if partialScaleUpEnabled(jobObject) {
+@@ -92,6 +93,7 @@ func growsPast(jobObject client.Object, jobCounts workload.PodSetsCounts, wl *ku
+ 	} else {
+ 		running = workload.ExtractGrantedPodSetCounts(wl)
  	}
 +	running = FoldSplitCounts(wl.Spec.PodSets, running)
  	for name, count := range jobCounts {
+ 		if granted, found := running[name]; found && count > granted {
+ 			return true
 diff --git a/pkg/controller/elasticjobs/ungate_split_entries_test.go b/pkg/controller/elasticjobs/ungate_split_entries_test.go
 new file mode 100644
-index 000000000..bbacca847
+index 00000000..bbacca84
 --- /dev/null
 +++ b/pkg/controller/elasticjobs/ungate_split_entries_test.go
 @@ -0,0 +1,168 @@
@@ -1677,7 +1858,7 @@ index 000000000..bbacca847
 +}
 diff --git a/pkg/controller/jobframework/flavor_split_external_test.go b/pkg/controller/jobframework/flavor_split_external_test.go
 new file mode 100644
-index 000000000..f4e4f47c4
+index 00000000..f4e4f47c
 --- /dev/null
 +++ b/pkg/controller/jobframework/flavor_split_external_test.go
 @@ -0,0 +1,284 @@
@@ -1967,7 +2148,7 @@ index 000000000..f4e4f47c4
 +}
 diff --git a/pkg/controller/jobframework/flavor_split_test.go b/pkg/controller/jobframework/flavor_split_test.go
 new file mode 100644
-index 000000000..ca0704dc4
+index 00000000..ca0704dc
 --- /dev/null
 +++ b/pkg/controller/jobframework/flavor_split_test.go
 @@ -0,0 +1,68 @@
@@ -2040,18 +2221,28 @@ index 000000000..ca0704dc4
 +	}
 +}
 diff --git a/pkg/controller/jobs/raycluster/partial_stop_test.go b/pkg/controller/jobs/raycluster/partial_stop_test.go
-index 4bb851307..cfa548dfc 100644
+index 4bb85130..cfa548df 100644
 --- a/pkg/controller/jobs/raycluster/partial_stop_test.go
 +++ b/pkg/controller/jobs/raycluster/partial_stop_test.go
-@@ -20,2 +20,3 @@ package raycluster
+@@ -18,6 +18,7 @@ limitations under the License.
+ package raycluster
+ 
  import (
 +	"context"
  	"testing"
-@@ -27,2 +28,3 @@ import (
+ 	"time"
+ 
+@@ -25,6 +26,7 @@ import (
+ 	rayv1 "github.com/ray-project/kuberay/ray-operator/apis/ray/v1"
+ 	rayutils "github.com/ray-project/kuberay/ray-operator/controllers/ray/utils"
  	corev1 "k8s.io/api/core/v1"
 +	apierrors "k8s.io/apimachinery/pkg/api/errors"
  	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-@@ -303,3 +305,11 @@ func TestStopWorkersAbove(t *testing.T) {
+ 	"k8s.io/utils/ptr"
+ 	"sigs.k8s.io/controller-runtime/pkg/client"
+@@ -301,7 +303,15 @@ func TestStopWorkersAbove(t *testing.T) {
+ 		},
+ 		"the replicas stop at minReplicas": {
  			replicas: 3, minReplicas: 2, pods: 3, target: 0,
 -			wantReplicas: 2, wantWorkersToDelete: []string{"w-0", "w-1", "w-2"}, wantPods: 3, wantStopped: true,
 +			wantReplicas: 2, wantWorkersToDelete: []string{"w-2"}, wantPods: 3, wantStopped: true,
@@ -2064,7 +2255,11 @@ index 4bb851307..cfa548dfc 100644
 +			replicas: 2, minReplicas: 2, pods: 2, target: 0,
 +			wantReplicas: 2, wantPods: 2,
  		},
-@@ -494 +504,410 @@ func TestReconcileLowersReplicasOnceWhenTheQuotaIsAlreadyReleased(t *testing.T)
+ 		"a worker already listed for deletion is not stopped again": {
+ 			replicas: 3, listed: []string{"w-3"}, pods: 4, target: 2,
+@@ -492,3 +502,412 @@ func TestReconcileLowersReplicasOnceWhenTheQuotaIsAlreadyReleased(t *testing.T)
+ 		t.Errorf("Replicas after the second reconcile = %d, want 4", got)
+ 	}
  }
 +
 +// partialStopFixture is an admitted elastic RayCluster of four workers whose workload
@@ -2477,7 +2672,7 @@ index 4bb851307..cfa548dfc 100644
 +}
 diff --git a/pkg/controller/jobs/rayjob/patch_gates_test.go b/pkg/controller/jobs/rayjob/patch_gates_test.go
 new file mode 100644
-index 000000000..d99578faf
+index 00000000..d99578fa
 --- /dev/null
 +++ b/pkg/controller/jobs/rayjob/patch_gates_test.go
 @@ -0,0 +1,80 @@
@@ -2562,14 +2757,20 @@ index 000000000..d99578faf
 +	}
 +}
 diff --git a/pkg/controller/jobs/rayjob/rayjob_webhook_test.go b/pkg/controller/jobs/rayjob/rayjob_webhook_test.go
-index 714365bc6..ef53695e7 100644
+index b2ac18f6..17285602 100644
 --- a/pkg/controller/jobs/rayjob/rayjob_webhook_test.go
 +++ b/pkg/controller/jobs/rayjob/rayjob_webhook_test.go
-@@ -20,2 +20,3 @@ import (
+@@ -18,6 +18,7 @@ package rayjob
+ 
+ import (
  	"fmt"
 +	"slices"
  	"testing"
-@@ -989 +990,33 @@ func TestValidateUpdate(t *testing.T) {
+ 	"time"
+ 
+@@ -1016,3 +1017,35 @@ func TestValidateUpdate(t *testing.T) {
+ 		})
+ 	}
  }
 +
 +func TestDefaultElasticJob(t *testing.T) {
@@ -2604,10 +2805,12 @@ index 714365bc6..ef53695e7 100644
 +	}
 +}
 diff --git a/pkg/features/kube_features_test.go b/pkg/features/kube_features_test.go
-index fded7dbda..79f3d0a87 100644
+index fded7dbd..79f3d0a8 100644
 --- a/pkg/features/kube_features_test.go
 +++ b/pkg/features/kube_features_test.go
-@@ -329,2 +329,13 @@ func TestFeatureGateDependencies(t *testing.T) {
+@@ -327,6 +327,17 @@ func TestFeatureGateDependencies(t *testing.T) {
+ 			wantEnabled: map[featuregate.Feature]bool{TASPreemptionRetry: true},
+ 		},
  
 +		"ElasticJobsViaWorkloadSlicesFlavorSplit: rejects missing ElasticJobsViaWorkloadSlicesFlavorPlacement": {
 +			feature: ElasticJobsViaWorkloadSlicesFlavorSplit,
@@ -2621,9 +2824,11 @@ index fded7dbda..79f3d0a87 100644
 +		},
 +
  		// AdmissionFairSharingAnchorAtQuotaReservation only does anything while AdmissionFairSharing
+ 		// is enabled, so the registry has to reject the combination rather than silently
+ 		// ignoring the anchor. Now that the anchor defaults to enabled, the dependency
 diff --git a/pkg/scheduler/flavorassigner/flavor_split_test.go b/pkg/scheduler/flavorassigner/flavor_split_test.go
 new file mode 100644
-index 000000000..dd5ac5a98
+index 00000000..dd5ac5a9
 --- /dev/null
 +++ b/pkg/scheduler/flavorassigner/flavor_split_test.go
 @@ -0,0 +1,295 @@
@@ -2924,7 +3129,7 @@ index 000000000..dd5ac5a98
 +}
 diff --git a/pkg/scheduler/preemption/flavor_split_test.go b/pkg/scheduler/preemption/flavor_split_test.go
 new file mode 100644
-index 000000000..01a2bd98f
+index 00000000..01a2bd98
 --- /dev/null
 +++ b/pkg/scheduler/preemption/flavor_split_test.go
 @@ -0,0 +1,100 @@
@@ -3030,7 +3235,7 @@ index 000000000..01a2bd98f
 +}
 diff --git a/pkg/workloadslicing/flavor_split_test.go b/pkg/workloadslicing/flavor_split_test.go
 new file mode 100644
-index 000000000..a82b1c4a7
+index 00000000..a82b1c4a
 --- /dev/null
 +++ b/pkg/workloadslicing/flavor_split_test.go
 @@ -0,0 +1,570 @@

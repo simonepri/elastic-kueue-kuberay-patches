@@ -8,10 +8,12 @@ Admitted workloads scheduled onto dynamic cloud capacity experience prolonged sc
 Implement a Karpenter AdmissionCheck controller in Kueue that reconciles admitted Workloads against Karpenter NodePool and NodeClaim custom resources. Provision dedicated NodeClaim objects matching the workload's admitted flavor and pod count, holding workload admission checks in a pending state until NodeClaims become Launched (or Registered when configured), and inject anti-theft taints, tolerations, and node selectors to isolate provisioned capacity. The KarpenterAdmissionCheck gate controls the queue behavior as well as the controller.
 ---
 diff --git a/charts/kueue/templates/rbac/role.yaml b/charts/kueue/templates/rbac/role.yaml
-index fd0eea96e..d8774991f 100644
+index fd0eea96..d8774991 100644
 --- a/charts/kueue/templates/rbac/role.yaml
 +++ b/charts/kueue/templates/rbac/role.yaml
-@@ -30,2 +30,9 @@ rules:
+@@ -28,10 +28,18 @@ rules:
+     resources:
+       - limitranges
        - namespaces
 +    verbs:
 +      - get
@@ -21,11 +23,16 @@ index fd0eea96e..d8774991f 100644
 +      - ""
 +    resources:
        - nodes
-@@ -34,2 +41,3 @@ rules:
+     verbs:
+       - get
        - list
 +      - patch
        - watch
-@@ -147,2 +155,9 @@ rules:
+   - apiGroups:
+       - ""
+@@ -145,6 +153,13 @@ rules:
+     verbs:
+       - get
        - update
 +  - apiGroups:
 +      - apps
@@ -35,7 +42,11 @@ index fd0eea96e..d8774991f 100644
 +      - get
 +      - list
    - apiGroups:
-@@ -270,2 +285,18 @@ rules:
+       - apps
+     resources:
+@@ -268,6 +283,22 @@ rules:
+       - get
+       - patch
        - update
 +  - apiGroups:
 +      - karpenter.sh
@@ -54,15 +65,23 @@ index fd0eea96e..d8774991f 100644
 +    verbs:
 +      - get
    - apiGroups:
-diff --git a/cmd/kueue/main.go b/cmd/kueue/main.go
-index 8edaac7ff..e67574d73 100644
---- a/cmd/kueue/main.go
-+++ b/cmd/kueue/main.go
-@@ -56,2 +56,3 @@ import (
+       - kubeflow.org
+     resources:
+diff --git a/cmd/kueue/app/server.go b/cmd/kueue/app/server.go
+index 9d9f216e..96df5f64 100644
+--- a/cmd/kueue/app/server.go
++++ b/cmd/kueue/app/server.go
+@@ -58,6 +58,7 @@ import (
+ 	"sigs.k8s.io/kueue/pkg/config"
+ 	"sigs.k8s.io/kueue/pkg/constants"
  	"sigs.k8s.io/kueue/pkg/controller/admissionchecks/capacitybuffer"
 +	"sigs.k8s.io/kueue/pkg/controller/admissionchecks/karpenter"
  	"sigs.k8s.io/kueue/pkg/controller/admissionchecks/multikueue"
-@@ -595,2 +596,8 @@ func setupControllers(
+ 	"sigs.k8s.io/kueue/pkg/controller/admissionchecks/multikueue/externalframeworks"
+ 	"sigs.k8s.io/kueue/pkg/controller/admissionchecks/provisioning"
+@@ -495,6 +496,12 @@ func setupControllers(
+ 		}
+ 	}
  
 +	if features.Enabled(features.KarpenterAdmissionCheck) {
 +		if err := karpenter.SetupWithManager(mgr); err != nil {
@@ -71,11 +90,15 @@ index 8edaac7ff..e67574d73 100644
 +	}
 +
  	if features.Enabled(features.MultiKueue) {
+ 		adapters, err := integrationManager.GetMultiKueueAdapters(sets.New(cfg.Integrations.Frameworks...))
+ 		if err != nil {
 diff --git a/config/components/rbac/role.yaml b/config/components/rbac/role.yaml
-index e35f1079e..39fc8fc34 100644
+index e35f1079..39fc8fc3 100644
 --- a/config/components/rbac/role.yaml
 +++ b/config/components/rbac/role.yaml
-@@ -11,2 +11,9 @@ rules:
+@@ -9,10 +9,18 @@ rules:
+   resources:
+   - limitranges
    - namespaces
 +  verbs:
 +  - get
@@ -85,11 +108,16 @@ index e35f1079e..39fc8fc34 100644
 +  - ""
 +  resources:
    - nodes
-@@ -15,2 +22,3 @@ rules:
+   verbs:
+   - get
    - list
 +  - patch
    - watch
-@@ -128,2 +136,9 @@ rules:
+ - apiGroups:
+   - ""
+@@ -126,6 +134,13 @@ rules:
+   verbs:
+   - get
    - update
 +- apiGroups:
 +  - apps
@@ -99,7 +127,11 @@ index e35f1079e..39fc8fc34 100644
 +  - get
 +  - list
  - apiGroups:
-@@ -251,2 +266,18 @@ rules:
+   - apps
+   resources:
+@@ -249,6 +264,22 @@ rules:
+   - get
+   - patch
    - update
 +- apiGroups:
 +  - karpenter.sh
@@ -118,21 +150,31 @@ index e35f1079e..39fc8fc34 100644
 +  verbs:
 +  - get
  - apiGroups:
+   - kubeflow.org
+   resources:
 diff --git a/pkg/cache/queue/cluster_queue.go b/pkg/cache/queue/cluster_queue.go
-index 3f739c25b..08ea65492 100644
+index 3a535a7c..1b9dc7d8 100644
 --- a/pkg/cache/queue/cluster_queue.go
 +++ b/pkg/cache/queue/cluster_queue.go
-@@ -42,2 +42,3 @@ import (
+@@ -40,6 +40,7 @@ import (
+ 	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
+ 	"sigs.k8s.io/kueue/pkg/cache/hierarchy"
  	queueafs "sigs.k8s.io/kueue/pkg/cache/queue/afs"
 +	controllerconstants "sigs.k8s.io/kueue/pkg/controller/constants"
  	"sigs.k8s.io/kueue/pkg/features"
-@@ -406,2 +407,3 @@ func (c *ClusterQueue) PushOrUpdate(wInfo *workload.Info) {
+ 	"sigs.k8s.io/kueue/pkg/metrics"
+ 	"sigs.k8s.io/kueue/pkg/resources"
+@@ -404,6 +405,7 @@ func (c *ClusterQueue) PushOrUpdate(wInfo *workload.Info) {
+ 		// unless Eviction/Requeued status changed which can affect queue order.
+ 		if !specChangedSinceEval &&
  			equality.Semantic.DeepEqual(oldInfo.Obj.Spec, wInfo.Obj.Spec) &&
 +			(!features.Enabled(features.KarpenterAdmissionCheck) || oldInfo.Obj.Annotations[controllerconstants.WorkloadAllowedResourceFlavorAnnotation] == wInfo.Obj.Annotations[controllerconstants.WorkloadAllowedResourceFlavorAnnotation]) &&
  			equality.Semantic.DeepEqual(oldInfo.Obj.Status.ReclaimablePods, wInfo.Obj.Status.ReclaimablePods) &&
+ 			equality.Semantic.DeepEqual(oldInfo.Obj.Status.RequeueState, wInfo.Obj.Status.RequeueState) &&
+ 			equality.Semantic.DeepEqual(apimeta.FindStatusCondition(oldInfo.Obj.Status.Conditions, kueue.WorkloadEvicted),
 diff --git a/pkg/constants/karpenter.go b/pkg/constants/karpenter.go
 new file mode 100644
-index 000000000..f678d98be
+index 00000000..f678d98b
 --- /dev/null
 +++ b/pkg/constants/karpenter.go
 @@ -0,0 +1,25 @@
@@ -163,10 +205,10 @@ index 000000000..f678d98be
 +)
 diff --git a/pkg/controller/admissionchecks/karpenter/controller.go b/pkg/controller/admissionchecks/karpenter/controller.go
 new file mode 100644
-index 000000000..a205d4b3b
+index 00000000..c9736868
 --- /dev/null
 +++ b/pkg/controller/admissionchecks/karpenter/controller.go
-@@ -0,0 +1,1446 @@
+@@ -0,0 +1,1445 @@
 +// Package karpenter implements an AdmissionCheck that provisions Karpenter NodeClaims sized for the admitted pods
 +// in the flavor's NodePool, waits for Karpenter to launch them, and steers the Workload to another flavor when it cannot.
 +package karpenter
@@ -214,7 +256,6 @@ index 000000000..a205d4b3b
 +	utilqueue "sigs.k8s.io/kueue/pkg/util/queue"
 +	"sigs.k8s.io/kueue/pkg/util/resourcegroups"
 +	"sigs.k8s.io/kueue/pkg/workload"
-+	workloadfinish "sigs.k8s.io/kueue/pkg/workload/finish"
 +	workloadpatching "sigs.k8s.io/kueue/pkg/workload/patching"
 +	"sigs.k8s.io/kueue/pkg/workloadslicing"
 +)
@@ -617,7 +658,7 @@ index 000000000..a205d4b3b
 +			prev, err := workloadslicing.FindLatestAdmittedWorkloadForSlice(ctx, c.Client, wl.Namespace, sliceName, workloadslicing.WithFinishedWorkloads())
 +			if err == nil && prev != nil && prev.Name != wl.Name {
 +				if !workloadslicing.IsReplaced(prev.Status) {
-+					if !workloadfinish.IsFinished(prev) {
++					if !workload.IsFinished(prev) {
 +						// Only adopt once predecessor is finished with WorkloadSliceReplaced.
 +						return ctrl.Result{RequeueAfter: 100 * time.Millisecond}, nil
 +					}
@@ -1615,7 +1656,7 @@ index 000000000..a205d4b3b
 +}
 diff --git a/pkg/controller/admissionchecks/karpenter/overhead.go b/pkg/controller/admissionchecks/karpenter/overhead.go
 new file mode 100644
-index 000000000..da8008aeb
+index 00000000..da8008ae
 --- /dev/null
 +++ b/pkg/controller/admissionchecks/karpenter/overhead.go
 @@ -0,0 +1,340 @@
@@ -1961,7 +2002,7 @@ index 000000000..da8008aeb
 +}
 diff --git a/pkg/controller/admissionchecks/karpenter/placement.go b/pkg/controller/admissionchecks/karpenter/placement.go
 new file mode 100644
-index 000000000..268bf7f50
+index 00000000..268bf7f5
 --- /dev/null
 +++ b/pkg/controller/admissionchecks/karpenter/placement.go
 @@ -0,0 +1,97 @@
@@ -2064,7 +2105,7 @@ index 000000000..268bf7f50
 +}
 diff --git a/pkg/controller/admissionchecks/karpenter/provisioned.go b/pkg/controller/admissionchecks/karpenter/provisioned.go
 new file mode 100644
-index 000000000..1568bf689
+index 00000000..1568bf68
 --- /dev/null
 +++ b/pkg/controller/admissionchecks/karpenter/provisioned.go
 @@ -0,0 +1,101 @@
@@ -2170,29 +2211,44 @@ index 000000000..1568bf689
 +	return ordered, ""
 +}
 diff --git a/pkg/features/kube_features.go b/pkg/features/kube_features.go
-index 80ac7f9f7..61d891c94 100644
+index cf4bbf2b..377acdff 100644
 --- a/pkg/features/kube_features.go
 +++ b/pkg/features/kube_features.go
-@@ -1106,2 +1106,3 @@ const (
- 	PodGroupValidateTotalCountAnnotation featuregate.Feature = "PodGroupValidateTotalCountAnnotation"
+@@ -1130,6 +1130,8 @@ const (
+ 	// names it. Disable this gate to leave such objects to the reconcile retry,
+ 	// which can take up to about 17 minutes.
+ 	JobsWatchWorkloadPriorityClasses featuregate.Feature = "JobsWatchWorkloadPriorityClasses"
++
 +	KarpenterAdmissionCheck              featuregate.Feature = "KarpenterAdmissionCheck"
  )
-@@ -1560,2 +1561,6 @@ var defaultVersionedFeatureGates = map[featuregate.Feature]featuregate.Versioned
+ 
+ func init() {
+@@ -1584,6 +1586,10 @@ var defaultVersionedFeatureGates = map[featuregate.Feature]featuregate.Versioned
+ 		{Version: version.MustParse("0.20"), Default: true, PreRelease: featuregate.Beta},
+ 	},
  
 +	KarpenterAdmissionCheck: {
 +		{Version: version.MustParse("0.20"), Default: false, PreRelease: featuregate.Alpha},
 +	},
 +
  	RecomputeAssignmentUponPreemptionTargetsOverlap: {
+ 		{Version: version.MustParse("0.20"), Default: true, PreRelease: featuregate.Beta},
+ 	},
 diff --git a/pkg/cache/queue/cluster_queue_test.go b/pkg/cache/queue/cluster_queue_test.go
-index 0b193b263..0f1097682 100644
+index 76ac7039..1778e184 100644
 --- a/pkg/cache/queue/cluster_queue_test.go
 +++ b/pkg/cache/queue/cluster_queue_test.go
-@@ -39,2 +39,3 @@ import (
+@@ -37,6 +37,7 @@ import (
+ 	config "sigs.k8s.io/kueue/apis/config/v1beta2"
+ 	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
  	queueafs "sigs.k8s.io/kueue/pkg/cache/queue/afs"
 +	controllerconstants "sigs.k8s.io/kueue/pkg/controller/constants"
  	"sigs.k8s.io/kueue/pkg/features"
-@@ -339,2 +340,37 @@ func TestPushOrUpdateGenerationChanged(t *testing.T) {
+ 	"sigs.k8s.io/kueue/pkg/metrics"
+ 	"sigs.k8s.io/kueue/pkg/resources"
+@@ -337,6 +338,41 @@ func TestPushOrUpdateGenerationChanged(t *testing.T) {
+ 	}
+ }
  
 +func TestPushOrUpdateAllowedFlavorsChanged(t *testing.T) {
 +	for _, tc := range []struct {
@@ -2230,9 +2286,11 @@ index 0b193b263..0f1097682 100644
 +}
 +
  func Test_Delete(t *testing.T) {
+ 	ctx, log := utiltesting.ContextWithLog(t)
+ 	cq := newClusterQueueImpl(ctx, nil, defaultOrdering, testingclock.NewFakeClock(time.Now()))
 diff --git a/pkg/controller/admissionchecks/karpenter/controller_test.go b/pkg/controller/admissionchecks/karpenter/controller_test.go
 new file mode 100644
-index 000000000..3b0389648
+index 00000000..3b038964
 --- /dev/null
 +++ b/pkg/controller/admissionchecks/karpenter/controller_test.go
 @@ -0,0 +1,1513 @@
@@ -3751,7 +3809,7 @@ index 000000000..3b0389648
 +}
 diff --git a/pkg/controller/admissionchecks/karpenter/overhead_test.go b/pkg/controller/admissionchecks/karpenter/overhead_test.go
 new file mode 100644
-index 000000000..1add32bce
+index 00000000..1add32bc
 --- /dev/null
 +++ b/pkg/controller/admissionchecks/karpenter/overhead_test.go
 @@ -0,0 +1,286 @@
@@ -4043,7 +4101,7 @@ index 000000000..1add32bce
 +}
 diff --git a/pkg/controller/admissionchecks/karpenter/placement_test.go b/pkg/controller/admissionchecks/karpenter/placement_test.go
 new file mode 100644
-index 000000000..29f8d43d1
+index 00000000..29f8d43d
 --- /dev/null
 +++ b/pkg/controller/admissionchecks/karpenter/placement_test.go
 @@ -0,0 +1,254 @@
@@ -4303,7 +4361,7 @@ index 000000000..29f8d43d1
 +}
 diff --git a/pkg/controller/admissionchecks/karpenter/provisioned_test.go b/pkg/controller/admissionchecks/karpenter/provisioned_test.go
 new file mode 100644
-index 000000000..3fb10edd8
+index 00000000..3fb10edd
 --- /dev/null
 +++ b/pkg/controller/admissionchecks/karpenter/provisioned_test.go
 @@ -0,0 +1,134 @@
@@ -4443,7 +4501,7 @@ index 000000000..3fb10edd8
 +}
 diff --git a/pkg/controller/jobs/raycluster/webhook_render_test.go b/pkg/controller/jobs/raycluster/webhook_render_test.go
 new file mode 100644
-index 000000000..d9ada3002
+index 00000000..d9ada300
 --- /dev/null
 +++ b/pkg/controller/jobs/raycluster/webhook_render_test.go
 @@ -0,0 +1,95 @@
@@ -4544,7 +4602,7 @@ index 000000000..d9ada3002
 +}
 diff --git a/test/fixtures/ray-restamp/kustomization.yaml b/test/fixtures/ray-restamp/kustomization.yaml
 new file mode 100644
-index 000000000..a943e5057
+index 00000000..a943e505
 --- /dev/null
 +++ b/test/fixtures/ray-restamp/kustomization.yaml
 @@ -0,0 +1,7 @@

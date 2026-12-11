@@ -9,10 +9,10 @@ Port upstream draft PR https://github.com/kubernetes-sigs/kueue/pull/17520 (issu
 ---
 diff --git a/pkg/controller/core/requeue_state_reset.go b/pkg/controller/core/requeue_state_reset.go
 new file mode 100644
-index 0000000..0b039fd
+index 00000000..6db15ca8
 --- /dev/null
 +++ b/pkg/controller/core/requeue_state_reset.go
-@@ -0,0 +1,97 @@
+@@ -0,0 +1,96 @@
 +/*
 +Copyright The Kubernetes Authors.
 +
@@ -45,7 +45,6 @@ index 0000000..0b039fd
 +	"sigs.k8s.io/kueue/pkg/features"
 +	clientutil "sigs.k8s.io/kueue/pkg/util/client"
 +	"sigs.k8s.io/kueue/pkg/workload"
-+	workloadevict "sigs.k8s.io/kueue/pkg/workload/evict"
 +)
 +
 +// reconcileRequeueStateReset clears the requeueState of an admitted Workload
@@ -62,7 +61,7 @@ index 0000000..0b039fd
 +	}
 +	// An evicted Workload stays admitted while it drains, and its PodsReady condition
 +	// can still be True with an old timestamp, so the drain time must not count as readiness.
-+	if workloadevict.IsEvicted(wl) {
++	if workload.IsEvicted(wl) {
 +		return 0, nil
 +	}
 +	podsReadyCond := apimeta.FindStatusCondition(wl.Status.Conditions, kueue.WorkloadPodsReady)
@@ -111,10 +110,10 @@ index 0000000..0b039fd
 +	return earliest
 +}
 diff --git a/pkg/controller/core/workload_controller.go b/pkg/controller/core/workload_controller.go
-index 8134067..2a80c1e 100644
+index e8bfc198..c86d205c 100644
 --- a/pkg/controller/core/workload_controller.go
 +++ b/pkg/controller/core/workload_controller.go
-@@ -1028,17 +1028,16 @@ func (r *WorkloadReconciler) reconcileQuotaReserved(
+@@ -1196,17 +1196,16 @@ func (r *WorkloadReconciler) reconcileQuotaReserved(
  	if err != nil {
  		return ctrl.Result{}, client.IgnoreNotFound(err)
  	}
@@ -138,10 +137,10 @@ index 8134067..2a80c1e 100644
  
  // isDisabledRequeuedByClusterQueueStopped returns true if the workload is unset requeued by cluster queue stopped.
 diff --git a/pkg/features/kube_features.go b/pkg/features/kube_features.go
-index 27984f8..0cbb8b7 100644
+index 6503f225..70078243 100644
 --- a/pkg/features/kube_features.go
 +++ b/pkg/features/kube_features.go
-@@ -1080,6 +1080,15 @@ const (
+@@ -1098,6 +1098,15 @@ const (
  	// transitions while a Workload is evicted.
  	WaitForPodsReadyIgnorePreviousAdmission featuregate.Feature = "WaitForPodsReadyIgnorePreviousAdmission"
  
@@ -157,7 +156,7 @@ index 27984f8..0cbb8b7 100644
  	// owner: @anguszzzz
  	// issue: https://github.com/kubernetes-sigs/kueue/issues/19007
  	//
-@@ -1717,6 +1726,10 @@ var defaultVersionedFeatureGates = map[featuregate.Feature]featuregate.Versioned
+@@ -1774,6 +1783,10 @@ var defaultVersionedFeatureGates = map[featuregate.Feature]featuregate.Versioned
  		{Version: version.MustParse("0.21"), Default: false, PreRelease: featuregate.Alpha},
  	},
  
@@ -170,7 +169,7 @@ index 27984f8..0cbb8b7 100644
  	},
 diff --git a/pkg/controller/core/workload_controller_requeue_state_reset_test.go b/pkg/controller/core/workload_controller_requeue_state_reset_test.go
 new file mode 100644
-index 0000000..d4b1151
+index 00000000..d4b1151a
 --- /dev/null
 +++ b/pkg/controller/core/workload_controller_requeue_state_reset_test.go
 @@ -0,0 +1,304 @@
@@ -479,10 +478,10 @@ index 0000000..d4b1151
 +	runReconcileTestCases(t, cases, fakeClock)
 +}
 diff --git a/test/integration/singlecluster/scheduler/podsready/scheduler_test.go b/test/integration/singlecluster/scheduler/podsready/scheduler_test.go
-index 5019bf9..7c7d88c 100644
+index 891de3a5..79789e5a 100644
 --- a/test/integration/singlecluster/scheduler/podsready/scheduler_test.go
 +++ b/test/integration/singlecluster/scheduler/podsready/scheduler_test.go
-@@ -420,6 +420,73 @@ var _ = ginkgo.Describe("SchedulerWithWaitForPodsReady", func() {
+@@ -419,6 +419,73 @@ var _ = ginkgo.Describe("SchedulerWithWaitForPodsReady", func() {
  		})
  	})
  

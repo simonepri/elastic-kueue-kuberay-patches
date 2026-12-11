@@ -1,0 +1,988 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Simone Primarosa <simone.primarosa@gmail.com>
+Date: Thu, 10 Dec 2026 12:00:00 +0000
+Subject: [PATCH] fix: restore jobset child templates before readmission
+
+JobSet v0.13.1 merges a resumed JobSet's scheduling fields into existing child Jobs. Restoring the JobSet template alone leaves fields from the previous admission in those Jobs, so a different flavor can inherit stale selectors or tolerations. https://github.com/kubernetes-sigs/jobset/issues/1347 discusses the related alternative of deleting child Jobs on suspension.
+
+Behind the default-off RestoreJobSetChildTemplates Alpha gate, restore the suspended JobSet template and its children, then recheck child templates directly from the API server immediately before re-admission. Keep the JobSet suspended until stale selectors and tolerations are restored, log blocking child Jobs and warn once after five minutes. This depends on the pending-stop machinery from patch 0025. A JobSet reconciliation stalled across the entire eviction and re-admission can still create a child from its old snapshot after this final scan.
+---
+diff --git a/pkg/controller/jobframework/pending_start.go b/pkg/controller/jobframework/pending_start.go
+new file mode 100644
+index 0000000..7a6b874
+--- /dev/null
++++ b/pkg/controller/jobframework/pending_start.go
+@@ -0,0 +1,107 @@
++/*
++Copyright The Kubernetes Authors.
++
++Licensed under the Apache License, Version 2.0 (the "License");
++you may not use this file except in compliance with the License.
++You may obtain a copy of the License at
++
++    http://www.apache.org/licenses/LICENSE-2.0
++
++Unless required by applicable law or agreed to in writing, software
++distributed under the License is distributed on an "AS IS" BASIS,
++WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++See the License for the specific language governing permissions and
++limitations under the License.
++*/
++
++package jobframework
++
++import (
++	"context"
++	"encoding/json"
++	"fmt"
++	"time"
++
++	corev1 "k8s.io/api/core/v1"
++	apimeta "k8s.io/apimachinery/pkg/api/meta"
++	ctrl "sigs.k8s.io/controller-runtime"
++	"sigs.k8s.io/controller-runtime/pkg/client"
++
++	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
++	"sigs.k8s.io/kueue/pkg/podset"
++	clientutil "sigs.k8s.io/kueue/pkg/util/client"
++)
++
++const startRestoreWaitAnnotation = "kueue.x-k8s.io/child-restore-wait"
++
++type startRestoreWait struct {
++	Admission string    `json:"admission"`
++	Since     time.Time `json:"since"`
++	Warned    bool      `json:"warned"`
++}
++
++// JobWithStartPreparation can defer admission until its existing children are ready.
++type JobWithStartPreparation interface {
++	PrepareStart(context.Context, client.Client, client.Reader, []podset.PodSetInfo) (bool, error)
++}
++
++func (r *JobReconciler) prepareJobStart(ctx context.Context, job GenericJob, wl *kueue.Workload) (ctrl.Result, bool, error) {
++	preparer, ok := job.(JobWithStartPreparation)
++	if !ok {
++		return ctrl.Result{}, false, nil
++	}
++	ready, err := preparer.PrepareStart(ctx, r.client, r.apiReader, GetPodSetsInfoFromWorkload(wl))
++	if err != nil {
++		return ctrl.Result{}, true, fmt.Errorf("preparing job start: %w", err)
++	}
++	if !ready {
++		if err := r.recordStartRestoreWait(ctx, job, wl); err != nil {
++			return ctrl.Result{}, true, err
++		}
++		return ctrl.Result{RequeueAfter: 5 * time.Second}, true, nil
++	}
++	return ctrl.Result{}, false, nil
++}
++
++// ClearStartRestoreWait clears the warning state when a job starts.
++func ClearStartRestoreWait(obj client.Object) {
++	delete(obj.GetAnnotations(), startRestoreWaitAnnotation)
++}
++
++func (r *JobReconciler) recordStartRestoreWait(ctx context.Context, job GenericJob, wl *kueue.Workload) error {
++	condition := apimeta.FindStatusCondition(wl.Status.Conditions, kueue.WorkloadAdmitted)
++	admission := string(wl.UID)
++	if condition != nil {
++		admission += "/" + condition.LastTransitionTime.UTC().Format(time.RFC3339Nano)
++	}
++	var wait startRestoreWait
++	err := json.Unmarshal([]byte(job.Object().GetAnnotations()[startRestoreWaitAnnotation]), &wait)
++	warn := false
++	if err != nil || wait.Admission != admission || wait.Since.IsZero() {
++		wait = startRestoreWait{Admission: admission, Since: r.clock.Now()}
++	} else if !wait.Warned && r.clock.Since(wait.Since) >= 5*time.Minute {
++		wait.Warned = true
++		warn = true
++	} else {
++		return nil
++	}
++	value, err := json.Marshal(wait)
++	if err != nil {
++		return fmt.Errorf("encode child restore wait: %w", err)
++	}
++	if err := clientutil.Patch(ctx, r.client, job.Object(), func() (bool, error) {
++		annotations := job.Object().GetAnnotations()
++		if annotations == nil {
++			annotations = make(map[string]string)
++		}
++		annotations[startRestoreWaitAnnotation] = string(value)
++		job.Object().SetAnnotations(annotations)
++		return true, nil
++	}); err != nil {
++		return fmt.Errorf("record child restore wait: %w", err)
++	}
++	if warn {
++		r.record.Eventf(job.Object(), nil, corev1.EventTypeWarning, "ChildRestoreDelayed", "ChildRestoreDelayed", "Waiting more than five minutes to restore child Job placement before starting")
++	}
++	return nil
++}
+diff --git a/pkg/controller/jobframework/reconciler.go b/pkg/controller/jobframework/reconciler.go
+index 1d8c607..296bf29 100644
+--- a/pkg/controller/jobframework/reconciler.go
++++ b/pkg/controller/jobframework/reconciler.go
+@@ -105,6 +105,7 @@ type JobReconciler struct {
+ 	queues                       *qcache.Manager
+ 	cache                        *schdcache.Cache
+ 	client                       client.Client
++	apiReader                    client.Reader
+ 	record                       events.EventRecorder
+ 	manageJobsWithoutQueueName   bool
+ 	managedJobsNamespaceSelector labels.Selector
+@@ -389,6 +390,7 @@ func NewReconciler(
+ 		queues:                       options.Queues,
+ 		cache:                        options.Cache,
+ 		client:                       client,
++		apiReader:                    client,
+ 		record:                       record,
+ 		manageJobsWithoutQueueName:   options.ManageJobsWithoutQueueName,
+ 		managedJobsNamespaceSelector: options.ManagedJobsNamespaceSelector,
+@@ -848,6 +850,9 @@ func (r *JobReconciler) reconcileSuspendedJob(ctx context.Context, job GenericJo
+ 	// start the job if the workload has been admitted, and the job is still suspended
+ 	if workload.IsAdmitted(wl) {
+ 		log.V(4).Info("Job admitted, unsuspending")
++		if result, done, err := r.prepareJobStart(ctx, job, wl); done || err != nil {
++			return result, err
++		}
+ 		if err := r.startJob(ctx, job, job.Object(), wl); err != nil {
+ 			if podset.IsPermanent(err) {
+ 				log.Error(err, "Job cannot start because of a permanent error")
+@@ -3007,6 +3012,7 @@ func (r *genericReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
+ }
+ 
+ func (r *genericReconciler) SetupWithManager(mgr ctrl.Manager) error {
++	r.jr.apiReader = mgr.GetAPIReader()
+ 	controllerName := strings.ToLower(r.newJob().GVK().Kind)
+ 	b := ctrl.NewControllerManagedBy(mgr).
+ 		For(r.newJob().Object()).Owns(&kueue.Workload{}).
+diff --git a/pkg/controller/jobs/jobset/deferred_restore.go b/pkg/controller/jobs/jobset/deferred_restore.go
+new file mode 100644
+index 0000000..41182b8
+--- /dev/null
++++ b/pkg/controller/jobs/jobset/deferred_restore.go
+@@ -0,0 +1,278 @@
++/*
++Copyright The Kubernetes Authors.
++
++Licensed under the Apache License, Version 2.0 (the "License");
++you may not use this file except in compliance with the License.
++You may obtain a copy of the License at
++
++    http://www.apache.org/licenses/LICENSE-2.0
++
++Unless required by applicable law or agreed to in writing, software
++distributed under the License is distributed on an "AS IS" BASIS,
++WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++See the License for the specific language governing permissions and
++limitations under the License.
++*/
++
++package jobset
++
++import (
++	"context"
++	"encoding/json"
++	"fmt"
++	"maps"
++	"slices"
++
++	batchv1 "k8s.io/api/batch/v1"
++	corev1 "k8s.io/api/core/v1"
++	apiequality "k8s.io/apimachinery/pkg/api/equality"
++	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
++	"k8s.io/utils/ptr"
++	ctrl "sigs.k8s.io/controller-runtime"
++	"sigs.k8s.io/controller-runtime/pkg/builder"
++	"sigs.k8s.io/controller-runtime/pkg/client"
++	jobsetapi "sigs.k8s.io/jobset/api/jobset/v1alpha2"
++
++	"sigs.k8s.io/kueue/pkg/controller/jobframework"
++	"sigs.k8s.io/kueue/pkg/features"
++	"sigs.k8s.io/kueue/pkg/podset"
++	clientutil "sigs.k8s.io/kueue/pkg/util/client"
++)
++
++const stoppingAnnotation = "kueue.x-k8s.io/jobset-stopping"
++const admittedPlacementAnnotation = "kueue.x-k8s.io/jobset-admitted-placement"
++
++var _ jobframework.JobWithCustomStop = (*JobSet)(nil)
++var _ jobframework.JobWithPendingStop = (*JobSet)(nil)
++var _ jobframework.JobWithStartPreparation = (*JobSet)(nil)
++
++type childPlacement struct {
++	podset.PodSetInfo
++}
++
++func watchChildJobs(b *builder.Builder, _ client.Client) *builder.Builder {
++	if features.Enabled(features.RestoreJobSetChildTemplates) {
++		return b.Owns(&batchv1.Job{})
++	}
++	return b
++}
++
++func (j *JobSet) IsStopPending() bool {
++	return features.Enabled(features.RestoreJobSetChildTemplates) && j.Annotations[stoppingAnnotation] == "true"
++}
++
++func (j *JobSet) PrepareStart(ctx context.Context, c client.Client, reader client.Reader, info []podset.PodSetInfo) (bool, error) {
++	if !features.Enabled(features.RestoreJobSetChildTemplates) || j.Annotations[admittedPlacementAnnotation] == "" {
++		return true, nil
++	}
++	placement, err := j.admittedPlacement()
++	if err != nil {
++		return false, err
++	}
++	// A JobSet reconciliation stalled across the entire eviction and readmission
++	// can still create a child from the old template after this final scan.
++	return j.restoreChildTemplates(ctx, c, reader, info, placement)
++}
++
++func (j *JobSet) admittedPlacement() (map[string]childPlacement, error) {
++	placement := make(map[string]childPlacement)
++	if err := json.Unmarshal([]byte(j.Annotations[admittedPlacementAnnotation]), &placement); err != nil {
++		return nil, fmt.Errorf("decode admitted placement: %w", err)
++	}
++	return placement, nil
++}
++
++func (j *JobSet) Stop(ctx context.Context, c client.Client, info []podset.PodSetInfo, _ jobframework.StopReason, _ string) (bool, error) {
++	if j.IsStopPending() && len(info) == 0 {
++		return false, nil
++	}
++	if !features.Enabled(features.RestoreJobSetChildTemplates) || len(info) == 0 {
++		if j.IsSuspended() && !j.IsStopPending() {
++			return false, nil
++		}
++		stoppedNow := !ptr.Deref(j.Spec.Suspend, false)
++		if err := clientutil.Patch(ctx, c, j.Object(), func() (bool, error) {
++			j.Suspend()
++			if info != nil {
++				j.RestorePodSetsInfo(ctx, info)
++			}
++			delete(j.Annotations, stoppingAnnotation)
++			delete(j.Annotations, admittedPlacementAnnotation)
++			return true, nil
++		}); err != nil {
++			return false, err
++		}
++		return stoppedNow, nil
++	}
++
++	if j.IsSuspended() && !j.IsStopPending() && j.Annotations[admittedPlacementAnnotation] != "" {
++		return false, nil
++	}
++	stoppedNow := !ptr.Deref(j.Spec.Suspend, false)
++	if stoppedNow || !j.IsStopPending() {
++		if len(info) != len(j.Spec.ReplicatedJobs) {
++			return false, podset.BadPodSetsInfoLenError(len(j.Spec.ReplicatedJobs), len(info))
++		}
++		placement := make(map[string]childPlacement, len(info))
++		for i := range j.Spec.ReplicatedJobs {
++			replica := &j.Spec.ReplicatedJobs[i]
++			template := &replica.Template.Spec.Template
++			placement[replica.Name] = childPlacement{PodSetInfo: podset.PodSetInfo{
++				Labels: changedMap(template.Labels, info[i].Labels), Annotations: changedMap(template.Annotations, info[i].Annotations),
++				NodeSelector: changedMap(template.Spec.NodeSelector, info[i].NodeSelector),
++				Tolerations: slices.DeleteFunc(slices.Clone(template.Spec.Tolerations), func(t corev1.Toleration) bool {
++					return slices.ContainsFunc(info[i].Tolerations, func(original corev1.Toleration) bool { return apiequality.Semantic.DeepEqual(original, t) })
++				}),
++				SchedulingGates: slices.DeleteFunc(slices.Clone(template.Spec.SchedulingGates), func(g corev1.PodSchedulingGate) bool {
++					return slices.Contains(info[i].SchedulingGates, g)
++				}),
++			}}
++		}
++		encoded, err := json.Marshal(placement)
++		if err != nil {
++			return false, fmt.Errorf("encode admitted placement: %w", err)
++		}
++		if err := clientutil.Patch(ctx, c, j.Object(), func() (bool, error) {
++			j.Suspend()
++			metav1.SetMetaDataAnnotation(&j.ObjectMeta, stoppingAnnotation, "true")
++			metav1.SetMetaDataAnnotation(&j.ObjectMeta, admittedPlacementAnnotation, string(encoded))
++			j.RestorePodSetsInfo(ctx, info)
++			return true, nil
++		}); err != nil {
++			return false, fmt.Errorf("suspend JobSet: %w", err)
++		}
++	}
++
++	placement, err := j.admittedPlacement()
++	if err != nil {
++		return stoppedNow, err
++	}
++	ready, err := j.restoreChildTemplates(ctx, c, c, info, placement)
++	if err != nil || !ready {
++		return stoppedNow, err
++	}
++	if err := clientutil.Patch(ctx, c, j.Object(), func() (bool, error) {
++		delete(j.Annotations, stoppingAnnotation)
++		return true, nil
++	}); err != nil {
++		return false, fmt.Errorf("restore JobSet template: %w", err)
++	}
++	return stoppedNow, nil
++}
++
++func (j *JobSet) restoreChildTemplates(ctx context.Context, c client.Client, reader client.Reader, info []podset.PodSetInfo, placement map[string]childPlacement) (bool, error) {
++	jobs := &batchv1.JobList{}
++	if err := reader.List(ctx, jobs, client.InNamespace(j.Namespace), client.MatchingLabels{jobsetapi.JobSetNameKey: j.Name}); err != nil {
++		return false, fmt.Errorf("list child Jobs: %w", err)
++	}
++	pending := false
++	for i := range jobs.Items {
++		child := &jobs.Items[i]
++		if !metav1.IsControlledBy(child, j.Object()) || !child.DeletionTimestamp.IsZero() || finishedChild(child) {
++			continue
++		}
++		name := child.Labels[jobsetapi.ReplicatedJobNameKey]
++		index := slices.IndexFunc(j.Spec.ReplicatedJobs, func(replica jobsetapi.ReplicatedJob) bool { return replica.Name == name })
++		infoIndex := slices.IndexFunc(info, func(ps podset.PodSetInfo) bool { return string(ps.Name) == name })
++		if index < 0 || infoIndex < 0 {
++			return false, fmt.Errorf("missing PodSet information for child Job %s", child.Name)
++		}
++		admitted, found := placement[name]
++		if !found {
++			return false, fmt.Errorf("missing admitted placement for child Job %s", child.Name)
++		}
++		restored := child.Spec.Template.DeepCopy()
++		restoreChildPlacement(restored, admitted, info[infoIndex])
++		if apiequality.Semantic.DeepEqual(restored, &child.Spec.Template) {
++			continue
++		}
++		if !childTemplateMutable(child) {
++			reason := "waiting for the Job controller to acknowledge suspension"
++			if !ptr.Deref(child.Spec.Suspend, false) {
++				reason = "child Job is not suspended"
++			} else if child.Status.Active != 0 {
++				reason = "child Job still has active pods"
++			}
++			ctrl.LoggerFrom(ctx).V(2).Info("Waiting to restore child Job placement", "child", client.ObjectKeyFromObject(child), "reason", reason)
++			pending = true
++			continue
++		}
++		if child.Status.StartTime != nil {
++			if err := clientutil.PatchStatus(ctx, c, child, func() (bool, error) {
++				child.Status.StartTime = nil
++				return true, nil
++			}); err != nil {
++				return false, fmt.Errorf("reset child Job start time: %w", err)
++			}
++		}
++		if err := clientutil.Patch(ctx, c, child, func() (bool, error) {
++			child.Spec.Template = *restored
++			return true, nil
++		}); err != nil {
++			return false, fmt.Errorf("restore child Job template: %w", err)
++		}
++	}
++	return !pending, nil
++}
++
++func finishedChild(job *batchv1.Job) bool {
++	return slices.ContainsFunc(job.Status.Conditions, func(c batchv1.JobCondition) bool {
++		return c.Status == corev1.ConditionTrue && (c.Type == batchv1.JobComplete || c.Type == batchv1.JobFailed)
++	})
++}
++
++func childTemplateMutable(job *batchv1.Job) bool {
++	if !ptr.Deref(job.Spec.Suspend, false) || job.Status.Active != 0 {
++		return false
++	}
++	if ptr.Deref(job.Spec.ManagedBy, batchv1.JobControllerName) != batchv1.JobControllerName {
++		return true
++	}
++	if job.Status.StartTime == nil {
++		return true
++	}
++	// Kubernetes 1.36.0 and 1.36.1 require this condition for a previously
++	// started Job even after its start time is cleared.
++	return slices.ContainsFunc(job.Status.Conditions, func(c batchv1.JobCondition) bool {
++		return c.Type == batchv1.JobSuspended && c.Status == corev1.ConditionTrue
++	})
++}
++
++func restoreChildPlacement(child *corev1.PodTemplateSpec, admitted childPlacement, original podset.PodSetInfo) {
++	child.Labels = restoreMap(child.Labels, admitted.Labels, original.Labels)
++	child.Annotations = restoreMap(child.Annotations, admitted.Annotations, original.Annotations)
++	child.Spec.NodeSelector = restoreMap(child.Spec.NodeSelector, admitted.NodeSelector, original.NodeSelector)
++	child.Spec.Tolerations = slices.DeleteFunc(child.Spec.Tolerations, func(t corev1.Toleration) bool {
++		return slices.ContainsFunc(admitted.Tolerations, func(a corev1.Toleration) bool { return apiequality.Semantic.DeepEqual(a, t) }) &&
++			!slices.ContainsFunc(original.Tolerations, func(a corev1.Toleration) bool { return apiequality.Semantic.DeepEqual(a, t) })
++	})
++	child.Spec.SchedulingGates = slices.DeleteFunc(child.Spec.SchedulingGates, func(g corev1.PodSchedulingGate) bool {
++		return slices.Contains(admitted.SchedulingGates, g) && !slices.Contains(original.SchedulingGates, g)
++	})
++}
++
++func restoreMap(current, admitted, original map[string]string) map[string]string {
++	result := maps.Clone(current)
++	for key, value := range admitted {
++		currentValue, found := current[key]
++		if !found || currentValue != value {
++			continue
++		}
++		if originalValue, found := original[key]; found {
++			result[key] = originalValue
++		} else {
++			delete(result, key)
++		}
++	}
++	return result
++}
++
++func changedMap(admitted, original map[string]string) map[string]string {
++	changed := maps.Clone(admitted)
++	for key, value := range changed {
++		if originalValue, found := original[key]; found && originalValue == value {
++			delete(changed, key)
++		}
++	}
++	return changed
++}
+diff --git a/pkg/controller/jobs/jobset/jobset_controller.go b/pkg/controller/jobs/jobset/jobset_controller.go
+index 9f1b833..87c7d34 100644
+--- a/pkg/controller/jobs/jobset/jobset_controller.go
++++ b/pkg/controller/jobs/jobset/jobset_controller.go
+@@ -71,7 +71,7 @@ func NewJob() jobframework.GenericJob {
+ 	return &JobSet{}
+ }
+ 
+-var NewReconciler = jobframework.NewGenericReconcilerFactory(NewJob)
++var NewReconciler = jobframework.NewGenericReconcilerFactory(NewJob, watchChildJobs)
+ 
+ type JobSet jobsetapi.JobSet
+ 
+@@ -88,7 +88,7 @@ func (j *JobSet) Object() client.Object {
+ }
+ 
+ func (j *JobSet) IsSuspended() bool {
+-	return ptr.Deref(j.Spec.Suspend, false)
++	return ptr.Deref(j.Spec.Suspend, false) && !j.IsStopPending()
+ }
+ 
+ func (j *JobSet) IsActive() bool {
+@@ -152,6 +152,10 @@ func (j *JobSet) RunWithPodSetsInfo(ctx context.Context, _ client.Client, podSet
+ 		}
+ 		jobframeworktas.DefaultPodIndexOffsetForPodSetGroup(&template.ObjectMeta)
+ 	}
++	if features.Enabled(features.RestoreJobSetChildTemplates) {
++		delete(j.Annotations, admittedPlacementAnnotation)
++		jobframework.ClearStartRestoreWait(j.Object())
++	}
+ 	return nil
+ }
+ 
+diff --git a/pkg/features/kube_features.go b/pkg/features/kube_features.go
+index eec6105..280b1e4 100644
+--- a/pkg/features/kube_features.go
++++ b/pkg/features/kube_features.go
+@@ -1059,6 +1059,9 @@ const (
+ 	PartialPreemption featuregate.Feature = "PartialPreemption"
+ 	PartialWorkerPreemption featuregate.Feature = "PartialWorkerPreemption"
+ 
++	// RestoreJobSetChildTemplates clears prior admission placement from stopped child Jobs.
++	RestoreJobSetChildTemplates featuregate.Feature = "RestoreJobSetChildTemplates"
++
+ 	// DeferJobTemplateRestore waits for stopped Jobs before restoring their templates.
+ 	DeferJobTemplateRestore featuregate.Feature = "DeferJobTemplateRestore"
+ 
+@@ -1195,6 +1198,10 @@ var defaultFeatureGateDependencies = map[featuregate.Feature][]featuregate.Featu
+ // Entries are separated from each other with blank lines to avoid sweeping gofmt changes
+ // when adding or removing one entry.
+ var defaultVersionedFeatureGates = map[featuregate.Feature]featuregate.VersionedSpecs{
++	RestoreJobSetChildTemplates: {
++		{Version: version.MustParse("0.21"), Default: false, PreRelease: featuregate.Alpha},
++	},
++
+ 	DeferJobTemplateRestore: {
+ 		{Version: version.MustParse("0.21"), Default: false, PreRelease: featuregate.Alpha},
+ 	},
+diff --git a/pkg/controller/jobs/jobset/deferred_restore_test.go b/pkg/controller/jobs/jobset/deferred_restore_test.go
+new file mode 100644
+index 0000000..133bbf9
+--- /dev/null
++++ b/pkg/controller/jobs/jobset/deferred_restore_test.go
+@@ -0,0 +1,480 @@
++/*
++Copyright The Kubernetes Authors.
++
++Licensed under the Apache License, Version 2.0 (the "License");
++you may not use this file except in compliance with the License.
++You may obtain a copy of the License at
++
++    http://www.apache.org/licenses/LICENSE-2.0
++
++Unless required by applicable law or agreed to in writing, software
++distributed under the License is distributed on an "AS IS" BASIS,
++WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++See the License for the specific language governing permissions and
++limitations under the License.
++*/
++
++package jobset
++
++import (
++	"context"
++	"testing"
++	"time"
++
++	batchv1 "k8s.io/api/batch/v1"
++	corev1 "k8s.io/api/core/v1"
++	apiequality "k8s.io/apimachinery/pkg/api/equality"
++	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
++	"k8s.io/apimachinery/pkg/labels"
++	"k8s.io/apimachinery/pkg/types"
++	testingclock "k8s.io/utils/clock/testing"
++	"k8s.io/utils/ptr"
++	ctrl "sigs.k8s.io/controller-runtime"
++	"sigs.k8s.io/controller-runtime/pkg/client"
++	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
++	jobsetapi "sigs.k8s.io/jobset/api/jobset/v1alpha2"
++
++	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
++	"sigs.k8s.io/kueue/pkg/controller/jobframework"
++	"sigs.k8s.io/kueue/pkg/features"
++	"sigs.k8s.io/kueue/pkg/podset"
++	utiltesting "sigs.k8s.io/kueue/pkg/util/testing"
++	utiltestingapi "sigs.k8s.io/kueue/pkg/util/testing/v1beta2"
++	testingjobset "sigs.k8s.io/kueue/pkg/util/testingjobs/jobset"
++)
++
++func TestStopRestoresChildPlacementOnlyWhenEnabled(t *testing.T) {
++	for _, enabled := range []bool{false, true} {
++		t.Run(map[bool]string{false: "disabled", true: "enabled"}[enabled], func(t *testing.T) {
++			features.SetFeatureGateDuringTest(t, features.RestoreJobSetChildTemplates, enabled)
++			ctx := context.Background()
++			parent := testingjobset.MakeJobSet("group", "ns").ReplicatedJobs(testingjobset.ReplicatedJobRequirements{Name: "worker", Replicas: 1, Parallelism: 1, Completions: 1, NodeSelector: map[string]string{"example.com/a": "old", "example.com/user": "keep"}}).Obj()
++			parent.UID = types.UID("parent-uid")
++			parent.Spec.Suspend = ptr.To(false)
++			parent.Status.Conditions = []metav1.Condition{{Type: string(jobsetapi.JobSetSuspended), Status: metav1.ConditionTrue}}
++			started := metav1.Now()
++			parent.Spec.ReplicatedJobs[0].Template.Spec.Template.Spec.Tolerations = []corev1.Toleration{{Key: "example.com/old", Operator: corev1.TolerationOpExists}, {Key: "example.com/user", Operator: corev1.TolerationOpExists}}
++			child := &batchv1.Job{
++				ObjectMeta: metav1.ObjectMeta{Name: "child", Namespace: "ns", Labels: map[string]string{jobsetapi.JobSetNameKey: parent.Name, jobsetapi.ReplicatedJobNameKey: "worker"}, OwnerReferences: []metav1.OwnerReference{*metav1.NewControllerRef(parent, jobsetapi.GroupVersion.WithKind("JobSet"))}},
++				Spec:       batchv1.JobSpec{Suspend: ptr.To(false), Template: *parent.Spec.ReplicatedJobs[0].Template.Spec.Template.DeepCopy()},
++				Status:     batchv1.JobStatus{Active: 1, StartTime: &started},
++			}
++			child.Spec.Template.Spec.NodeSelector["example.com/child"] = "keep"
++			info := []podset.PodSetInfo{{Name: kueue.PodSetReference("worker"), NodeSelector: map[string]string{"example.com/user": "keep"}, Tolerations: []corev1.Toleration{{Key: "example.com/user", Operator: corev1.TolerationOpExists}}}}
++			c := utiltesting.NewClientBuilder(jobsetapi.AddToScheme).WithObjects(parent, child).WithStatusSubresource(&batchv1.Job{}).Build()
++			stopped, err := (*JobSet)(parent).Stop(ctx, c, info, jobframework.StopReasonWorkloadEvicted, "")
++			if err != nil || !stopped {
++				t.Fatalf("initial stop: stopped=%t err=%v", stopped, err)
++			}
++			if err := c.Get(ctx, client.ObjectKeyFromObject(parent), parent); err != nil {
++				t.Fatal(err)
++			}
++			if err := c.Get(ctx, client.ObjectKeyFromObject(child), child); err != nil {
++				t.Fatal(err)
++			}
++			if child.Spec.Template.Spec.NodeSelector["example.com/a"] != "old" {
++				t.Fatalf("active child was mutated: %+v", child.Spec.Template.Spec.NodeSelector)
++			}
++			if !enabled {
++				if parent.Annotations[stoppingAnnotation] != "" || parent.Spec.ReplicatedJobs[0].Template.Spec.Template.Spec.NodeSelector["example.com/a"] != "" {
++					t.Fatalf("gate-off stop changed upstream behavior: %+v", parent)
++				}
++				return
++			}
++			if parent.Annotations[stoppingAnnotation] != "true" {
++				t.Fatal("stop did not remain pending")
++			}
++			if _, found := parent.Spec.ReplicatedJobs[0].Template.Spec.Template.Spec.NodeSelector["example.com/a"]; found {
++				t.Fatal("JobSet template retained previous flavor while stop was pending")
++			}
++			late := child.DeepCopy()
++			late.Name = "late"
++			late.ResourceVersion = ""
++			late.UID = ""
++			late.Spec.Suspend = ptr.To(true)
++			late.Spec.Template = *parent.Spec.ReplicatedJobs[0].Template.Spec.Template.DeepCopy()
++			late.Status = batchv1.JobStatus{}
++			if err := c.Create(ctx, late); err != nil {
++				t.Fatal(err)
++			}
++			child.Spec.Suspend = ptr.To(true)
++			if err := c.Update(ctx, child); err != nil {
++				t.Fatal(err)
++			}
++			child.Status.Active = 0
++			if err := c.Status().Update(ctx, child); err != nil {
++				t.Fatal(err)
++			}
++			_, err = (*JobSet)(parent).Stop(ctx, c, info, jobframework.StopReasonWorkloadEvicted, "")
++			if err != nil || parent.Annotations[stoppingAnnotation] != "true" {
++				t.Fatalf("stop before suspended condition: %v", err)
++			}
++			child.Status.Conditions = []batchv1.JobCondition{{Type: batchv1.JobSuspended, Status: corev1.ConditionTrue}}
++			if err := c.Status().Update(ctx, child); err != nil {
++				t.Fatal(err)
++			}
++			stopped, err = (*JobSet)(parent).Stop(ctx, c, info, jobframework.StopReasonWorkloadEvicted, "")
++			if err != nil || stopped {
++				t.Fatalf("finish stop: stopped=%t err=%v", stopped, err)
++			}
++			if err := c.Get(ctx, client.ObjectKeyFromObject(child), child); err != nil {
++				t.Fatal(err)
++			}
++			if err := c.Get(ctx, client.ObjectKeyFromObject(parent), parent); err != nil {
++				t.Fatal(err)
++			}
++			if child.Spec.Template.Spec.NodeSelector["example.com/a"] != "" || child.Spec.Template.Spec.NodeSelector["example.com/user"] != "keep" || child.Spec.Template.Spec.NodeSelector["example.com/child"] != "keep" {
++				t.Fatalf("incorrect child selectors: %+v", child.Spec.Template.Spec.NodeSelector)
++			}
++			if len(child.Spec.Template.Spec.Tolerations) != 1 || child.Spec.Template.Spec.Tolerations[0].Key != "example.com/user" {
++				t.Fatalf("incorrect child tolerations: %+v", child.Spec.Template.Spec.Tolerations)
++			}
++			if parent.Annotations[stoppingAnnotation] != "" || parent.Spec.ReplicatedJobs[0].Template.Spec.Template.Spec.NodeSelector["example.com/a"] != "" {
++				t.Fatalf("parent restore incomplete: %+v", parent)
++			}
++			if err := c.Get(ctx, client.ObjectKeyFromObject(late), late); err != nil {
++				t.Fatal(err)
++			}
++			if _, found := late.Spec.Template.Spec.NodeSelector["example.com/a"]; found {
++				t.Fatal("child created after stop retained previous flavor")
++			}
++		})
++	}
++}
++
++func TestStopWaitsForEveryOwnedChild(t *testing.T) {
++	features.SetFeatureGateDuringTest(t, features.RestoreJobSetChildTemplates, true)
++	ctx := context.Background()
++	parent := testingjobset.MakeJobSet("group", "ns").ReplicatedJobs(testingjobset.ReplicatedJobRequirements{Name: "worker", Replicas: 2, Parallelism: 1, Completions: 1, NodeSelector: map[string]string{"example.com/a": "old"}}).Obj()
++	parent.UID = types.UID("parent-uid")
++	parent.Spec.Suspend = ptr.To(false)
++	parent.Status.Conditions = []metav1.Condition{{Type: string(jobsetapi.JobSetSuspended), Status: metav1.ConditionTrue}}
++	child := func(name string, suspended bool, active int32) *batchv1.Job {
++		return &batchv1.Job{
++			ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: "ns", Labels: map[string]string{jobsetapi.JobSetNameKey: parent.Name, jobsetapi.ReplicatedJobNameKey: "worker"}, OwnerReferences: []metav1.OwnerReference{*metav1.NewControllerRef(parent, jobsetapi.GroupVersion.WithKind("JobSet"))}},
++			Spec:       batchv1.JobSpec{Suspend: ptr.To(suspended), Template: *parent.Spec.ReplicatedJobs[0].Template.Spec.Template.DeepCopy()},
++			Status:     batchv1.JobStatus{Active: active, Conditions: []batchv1.JobCondition{{Type: batchv1.JobSuspended, Status: corev1.ConditionTrue}}},
++		}
++	}
++	ready := child("ready", true, 0)
++	active := child("active", false, 1)
++	foreign := child("foreign", false, 1)
++	foreign.OwnerReferences[0].UID = "another-owner"
++	c := utiltesting.NewClientBuilder(jobsetapi.AddToScheme).WithObjects(parent, ready, active, foreign).WithStatusSubresource(&batchv1.Job{}).Build()
++	info := []podset.PodSetInfo{{Name: kueue.PodSetReference("worker")}}
++	_, err := (*JobSet)(parent).Stop(ctx, c, info, jobframework.StopReasonWorkloadEvicted, "")
++	if err != nil {
++		t.Fatal(err)
++	}
++	if err := c.Get(ctx, client.ObjectKeyFromObject(parent), parent); err != nil {
++		t.Fatal(err)
++	}
++	if err := c.Get(ctx, client.ObjectKeyFromObject(ready), ready); err != nil {
++		t.Fatal(err)
++	}
++	if parent.Annotations[stoppingAnnotation] != "true" || len(ready.Spec.Template.Spec.NodeSelector) != 0 {
++		t.Fatalf("did not retain pending stop after cleaning ready child")
++	}
++	active.Spec.Suspend = ptr.To(true)
++	if err := c.Update(ctx, active); err != nil {
++		t.Fatal(err)
++	}
++	active.Status.Active = 0
++	if err := c.Status().Update(ctx, active); err != nil {
++		t.Fatal(err)
++	}
++	_, err = (*JobSet)(parent).Stop(ctx, c, info, jobframework.StopReasonWorkloadEvicted, "")
++	if err != nil {
++		t.Fatal(err)
++	}
++	if err := c.Get(ctx, client.ObjectKeyFromObject(parent), parent); err != nil {
++		t.Fatal(err)
++	}
++	if err := c.Get(ctx, client.ObjectKeyFromObject(active), active); err != nil {
++		t.Fatal(err)
++	}
++	if err := c.Get(ctx, client.ObjectKeyFromObject(foreign), foreign); err != nil {
++		t.Fatal(err)
++	}
++	if parent.Annotations[stoppingAnnotation] != "" || len(active.Spec.Template.Spec.NodeSelector) != 0 {
++		t.Fatal("owned child did not finish restoration")
++	}
++	if foreign.Spec.Template.Spec.NodeSelector["example.com/a"] != "old" {
++		t.Fatal("unowned child was changed")
++	}
++}
++
++func TestPendingStopPreventsReadmissionBeforeChildRestore(t *testing.T) {
++	features.SetFeatureGateDuringTest(t, features.RestoreJobSetChildTemplates, true)
++	features.SetFeatureGateDuringTest(t, features.TopologyAwareScheduling, false)
++	ctx := context.Background()
++	parent := testingjobset.MakeJobSet("group", "ns").ReplicatedJobs(testingjobset.ReplicatedJobRequirements{Name: "worker", Replicas: 1, Parallelism: 1, Completions: 1}).Queue("queue").Obj()
++	parent.UID = types.UID("parent-uid")
++	parent.Status.Conditions = []metav1.Condition{{Type: string(jobsetapi.JobSetSuspended), Status: metav1.ConditionTrue}}
++	original := parent.DeepCopy()
++	podSets, err := (*JobSet)(original).PodSets(ctx, nil)
++	if err != nil {
++		t.Fatal(err)
++	}
++	parent.Annotations = map[string]string{stoppingAnnotation: "true", admittedPlacementAnnotation: `{"worker":{"NodeSelector":{"example.com/a":"old"}}}`}
++	parent.Spec.ReplicatedJobs[0].Template.Spec.Template.Spec.NodeSelector = map[string]string{"example.com/a": "old"}
++	child := &batchv1.Job{
++		ObjectMeta: metav1.ObjectMeta{Name: "child", Namespace: "ns", Labels: map[string]string{jobsetapi.JobSetNameKey: parent.Name, jobsetapi.ReplicatedJobNameKey: "worker"}, OwnerReferences: []metav1.OwnerReference{*metav1.NewControllerRef(parent, jobsetapi.GroupVersion.WithKind("JobSet"))}},
++		Spec:       batchv1.JobSpec{Suspend: ptr.To(true), Template: *parent.Spec.ReplicatedJobs[0].Template.Spec.Template.DeepCopy()},
++		Status:     batchv1.JobStatus{Active: 1},
++	}
++	parent.Spec.ReplicatedJobs[0].Template.Spec.Template.Spec.NodeSelector = nil
++	wl := utiltestingapi.MakeWorkload("workload", "ns").Queue("queue").PodSets(podSets...).ReserveQuotaAt(utiltestingapi.MakeAdmission("cq").PodSets(utiltestingapi.MakePodSetAssignment("worker").Count(1).Flavor(corev1.ResourceCPU, "new").Obj()).Obj(), time.Now()).AdmittedAt(true, time.Now()).Obj()
++	wl.OwnerReferences = []metav1.OwnerReference{*metav1.NewControllerRef(parent, jobsetapi.GroupVersion.WithKind("JobSet"))}
++	flavor := utiltestingapi.MakeResourceFlavor("new").NodeLabel("example.com/b", "new").Obj()
++	builder := utiltesting.NewClientBuilder(jobsetapi.AddToScheme).WithInterceptorFuncs(interceptor.Funcs{SubResourceApply: utiltesting.TreatSSAAsStrategicMergeForApplyConfiguration})
++	indexer := utiltesting.AsIndexer(builder)
++	if err := SetupIndexes(ctx, indexer); err != nil {
++		t.Fatal(err)
++	}
++	c := builder.WithObjects(parent, child, wl, flavor, utiltesting.MakeNamespaceWrapper("ns").Obj()).WithStatusSubresource(&batchv1.Job{}, &kueue.Workload{}).Build()
++	r, err := NewReconciler(ctx, c, indexer, &utiltesting.EventRecorder{}, jobframework.WithManageJobsWithoutQueueName(true), jobframework.WithManagedJobsNamespaceSelector(labels.Everything()))
++	if err != nil {
++		t.Fatal(err)
++	}
++	req := ctrl.Request{NamespacedName: client.ObjectKeyFromObject(parent)}
++	if _, err := r.Reconcile(ctx, req); err != nil {
++		t.Fatal(err)
++	}
++	if err := c.Get(ctx, req.NamespacedName, parent); err != nil {
++		t.Fatal(err)
++	}
++	if !ptr.Deref(parent.Spec.Suspend, false) || parent.Annotations[stoppingAnnotation] != "true" {
++		t.Fatal("JobSet resumed before child pods stopped")
++	}
++	child.Status.Active = 0
++	child.Status.Conditions = []batchv1.JobCondition{{Type: batchv1.JobSuspended, Status: corev1.ConditionTrue}}
++	if err := c.Status().Update(ctx, child); err != nil {
++		t.Fatal(err)
++	}
++	if _, err := r.Reconcile(ctx, req); err != nil {
++		t.Fatal(err)
++	}
++	if err := c.Get(ctx, req.NamespacedName, parent); err != nil {
++		t.Fatal(err)
++	}
++	if err := c.Get(ctx, client.ObjectKeyFromObject(child), child); err != nil {
++		t.Fatal(err)
++	}
++	if ptr.Deref(parent.Spec.Suspend, true) || parent.Annotations[stoppingAnnotation] != "" {
++		t.Fatal("JobSet did not resume after child restore")
++	}
++	if child.Spec.Template.Spec.NodeSelector["example.com/a"] != "" {
++		t.Fatal("child retained previous flavor")
++	}
++	if parent.Spec.ReplicatedJobs[0].Template.Spec.Template.Spec.NodeSelector["example.com/b"] != "new" {
++		t.Fatal("JobSet did not receive new flavor")
++	}
++}
++
++func TestStopDoesNotDependOnJobSetSuspendedCondition(t *testing.T) {
++	for _, condition := range []bool{false, true} {
++		t.Run(map[bool]string{false: "absent", true: "stale"}[condition], func(t *testing.T) {
++			features.SetFeatureGateDuringTest(t, features.RestoreJobSetChildTemplates, true)
++			ctx := context.Background()
++			parent := testingjobset.MakeJobSet("group", "ns").ReplicatedJobs(testingjobset.ReplicatedJobRequirements{Name: "worker", Replicas: 1, Parallelism: 1, Completions: 1, NodeSelector: map[string]string{"example.com/a": "old"}}).Obj()
++			parent.UID = types.UID("parent-uid")
++			parent.Spec.Suspend = ptr.To(false)
++			if condition {
++				parent.Status.Conditions = []metav1.Condition{{Type: string(jobsetapi.JobSetSuspended), Status: metav1.ConditionTrue}}
++			}
++			child := &batchv1.Job{
++				ObjectMeta: metav1.ObjectMeta{Name: "child", Namespace: "ns", Labels: map[string]string{jobsetapi.JobSetNameKey: parent.Name, jobsetapi.ReplicatedJobNameKey: "worker"}, OwnerReferences: []metav1.OwnerReference{*metav1.NewControllerRef(parent, jobsetapi.GroupVersion.WithKind("JobSet"))}},
++				Spec:       batchv1.JobSpec{Suspend: ptr.To(true), Template: *parent.Spec.ReplicatedJobs[0].Template.Spec.Template.DeepCopy()},
++			}
++			c := utiltesting.NewClientBuilder(jobsetapi.AddToScheme).WithObjects(parent, child).WithStatusSubresource(&batchv1.Job{}).Build()
++			info := []podset.PodSetInfo{{Name: kueue.PodSetReference("worker")}}
++			_, err := (*JobSet)(parent).Stop(ctx, c, info, jobframework.StopReasonWorkloadEvicted, "")
++			if err != nil || (*JobSet)(parent).IsStopPending() {
++				t.Fatalf("stop did not complete for a mutable child: %v", err)
++			}
++			if err := c.Get(ctx, client.ObjectKeyFromObject(child), child); err != nil {
++				t.Fatal(err)
++			}
++			if _, found := child.Spec.Template.Spec.NodeSelector["example.com/a"]; found {
++				t.Fatal("child retained the previous flavor")
++			}
++		})
++	}
++}
++
++func TestReadmissionCleansChildCreatedAfterStop(t *testing.T) {
++	for _, enabled := range []bool{false, true} {
++		t.Run(map[bool]string{false: "disabled", true: "enabled"}[enabled], func(t *testing.T) {
++			features.SetFeatureGateDuringTest(t, features.RestoreJobSetChildTemplates, enabled)
++			features.SetFeatureGateDuringTest(t, features.TopologyAwareScheduling, false)
++			ctx := context.Background()
++			parent := testingjobset.MakeJobSet("group", "ns").ReplicatedJobs(testingjobset.ReplicatedJobRequirements{Name: "worker", Replicas: 1, Parallelism: 1, Completions: 1}).Queue("queue").Obj()
++			parent.UID = types.UID("parent-uid")
++			parent.Spec.Suspend = ptr.To(false)
++			template := &parent.Spec.ReplicatedJobs[0].Template.Spec.Template
++			template.Spec.Affinity = &corev1.Affinity{NodeAffinity: &corev1.NodeAffinity{RequiredDuringSchedulingIgnoredDuringExecution: &corev1.NodeSelector{NodeSelectorTerms: []corev1.NodeSelectorTerm{{MatchExpressions: []corev1.NodeSelectorRequirement{{Key: "example.com/user", Operator: corev1.NodeSelectorOpExists}}}}}}}
++			podSets, err := (*JobSet)(parent).PodSets(ctx, nil)
++			if err != nil {
++				t.Fatal(err)
++			}
++			template.Spec.NodeSelector = map[string]string{"example.com/a": "old"}
++			template.Spec.Tolerations = []corev1.Toleration{{Key: "example.com/old", Operator: corev1.TolerationOpExists}}
++			stale := template.DeepCopy()
++			wl := utiltestingapi.MakeWorkload("workload", "ns").Queue("queue").PodSets(podSets...).ReserveQuotaAt(utiltestingapi.MakeAdmission("cq").PodSets(utiltestingapi.MakePodSetAssignment("worker").Count(1).Flavor(corev1.ResourceCPU, "new").Obj()).Obj(), time.Now()).AdmittedAt(true, time.Now()).Obj()
++			wl.OwnerReferences = []metav1.OwnerReference{*metav1.NewControllerRef(parent, jobsetapi.GroupVersion.WithKind("JobSet"))}
++			flavor := utiltestingapi.MakeResourceFlavor("new").NodeLabel("example.com/b", "new").Obj()
++			builder := utiltesting.NewClientBuilder(jobsetapi.AddToScheme).WithInterceptorFuncs(interceptor.Funcs{SubResourceApply: utiltesting.TreatSSAAsStrategicMergeForApplyConfiguration})
++			indexer := utiltesting.AsIndexer(builder)
++			if err := SetupIndexes(ctx, indexer); err != nil {
++				t.Fatal(err)
++			}
++			c := builder.WithObjects(parent, wl, flavor, utiltesting.MakeNamespaceWrapper("ns").Obj()).WithStatusSubresource(&batchv1.Job{}, &kueue.Workload{}).Build()
++			info := jobframework.GetPodSetsInfoFromWorkload(wl)
++			if _, err := (*JobSet)(parent).Stop(ctx, c, info, jobframework.StopReasonWorkloadEvicted, ""); err != nil {
++				t.Fatal(err)
++			}
++			child := &batchv1.Job{
++				ObjectMeta: metav1.ObjectMeta{Name: "late", Namespace: "ns", Labels: map[string]string{jobsetapi.JobSetNameKey: parent.Name, jobsetapi.ReplicatedJobNameKey: "worker"}, OwnerReferences: []metav1.OwnerReference{*metav1.NewControllerRef(parent, jobsetapi.GroupVersion.WithKind("JobSet"))}},
++				Spec:       batchv1.JobSpec{Suspend: ptr.To(false), Template: *stale},
++				Status:     batchv1.JobStatus{Active: 1},
++			}
++			if err := c.Create(ctx, child); err != nil {
++				t.Fatal(err)
++			}
++			clock := testingclock.NewFakeClock(time.Now())
++			recorder := &utiltesting.EventRecorder{}
++			r, err := NewReconciler(ctx, c, indexer, recorder, jobframework.WithClock(clock), jobframework.WithManageJobsWithoutQueueName(true), jobframework.WithManagedJobsNamespaceSelector(labels.Everything()))
++			if err != nil {
++				t.Fatal(err)
++			}
++			req := ctrl.Request{NamespacedName: client.ObjectKeyFromObject(parent)}
++			result, err := r.Reconcile(ctx, req)
++			if err != nil {
++				t.Fatal(err)
++			}
++			if err := c.Get(ctx, req.NamespacedName, parent); err != nil {
++				t.Fatal(err)
++			}
++			if !enabled {
++				if ptr.Deref(parent.Spec.Suspend, true) {
++					t.Fatal("gate-off behavior did not resume the JobSet")
++				}
++				return
++			}
++			if !ptr.Deref(parent.Spec.Suspend, false) || result.RequeueAfter == 0 {
++				t.Fatal("JobSet resumed before the stale child stopped")
++			}
++			clock.Step(5 * time.Minute)
++			for range 2 {
++				if _, err := r.Reconcile(ctx, req); err != nil {
++					t.Fatal(err)
++				}
++			}
++			warnings := 0
++			for _, event := range recorder.RecordedEvents {
++				if event.EventType == corev1.EventTypeWarning && event.Reason == "ChildRestoreDelayed" {
++					warnings++
++				}
++			}
++			if warnings != 1 {
++				t.Fatalf("got %d delayed restore warnings, want one", warnings)
++			}
++			child.Spec.Suspend = ptr.To(true)
++			if err := c.Update(ctx, child); err != nil {
++				t.Fatal(err)
++			}
++			child.Status.Active = 0
++			if err := c.Status().Update(ctx, child); err != nil {
++				t.Fatal(err)
++			}
++			if _, err := r.Reconcile(ctx, req); err != nil {
++				t.Fatal(err)
++			}
++			if err := c.Get(ctx, req.NamespacedName, parent); err != nil {
++				t.Fatal(err)
++			}
++			if err := c.Get(ctx, client.ObjectKeyFromObject(child), child); err != nil {
++				t.Fatal(err)
++			}
++			if ptr.Deref(parent.Spec.Suspend, true) || parent.Spec.ReplicatedJobs[0].Template.Spec.Template.Spec.NodeSelector["example.com/b"] != "new" {
++				t.Fatal("JobSet did not resume with the new flavor")
++			}
++			if len(child.Spec.Template.Spec.NodeSelector) != 0 || len(child.Spec.Template.Spec.Tolerations) != 0 || !apiequality.Semantic.DeepEqual(child.Spec.Template.Spec.Affinity, stale.Spec.Affinity) {
++				t.Fatalf("child retained previous placement: %+v", child.Spec.Template.Spec)
++			}
++			if _, found := parent.Annotations[admittedPlacementAnnotation]; found {
++				t.Fatal("placement snapshot was retained after start")
++			}
++		})
++	}
++}
++
++func TestReadmissionListsChildrenFromAPIServer(t *testing.T) {
++	features.SetFeatureGateDuringTest(t, features.RestoreJobSetChildTemplates, true)
++	ctx := context.Background()
++	parent := testingjobset.MakeJobSet("group", "ns").ReplicatedJobs(testingjobset.ReplicatedJobRequirements{Name: "worker", Replicas: 1, Parallelism: 1, Completions: 1}).Obj()
++	parent.UID = types.UID("parent-uid")
++	parent.Annotations = map[string]string{admittedPlacementAnnotation: `{"worker":{"NodeSelector":{"example.com/a":"old"}}}`}
++	child := &batchv1.Job{
++		ObjectMeta: metav1.ObjectMeta{Name: "late", Namespace: "ns", Labels: map[string]string{jobsetapi.JobSetNameKey: parent.Name, jobsetapi.ReplicatedJobNameKey: "worker"}, OwnerReferences: []metav1.OwnerReference{*metav1.NewControllerRef(parent, jobsetapi.GroupVersion.WithKind("JobSet"))}},
++		Spec:       batchv1.JobSpec{Suspend: ptr.To(false), Template: corev1.PodTemplateSpec{Spec: corev1.PodSpec{NodeSelector: map[string]string{"example.com/a": "old"}}}},
++		Status:     batchv1.JobStatus{Active: 1},
++	}
++	cachedClient := utiltesting.NewClientBuilder(jobsetapi.AddToScheme).WithObjects(parent).Build()
++	apiReader := utiltesting.NewClientBuilder(jobsetapi.AddToScheme).WithObjects(parent, child).Build()
++	ready, err := (*JobSet)(parent).PrepareStart(ctx, cachedClient, apiReader, []podset.PodSetInfo{{Name: kueue.PodSetReference("worker")}})
++	if err != nil || ready {
++		t.Fatalf("start missed an active child present at the API server: ready=%t err=%v", ready, err)
++	}
++}
++
++func TestPendingStopKeepsPlacementWithoutPodSetInfo(t *testing.T) {
++	features.SetFeatureGateDuringTest(t, features.RestoreJobSetChildTemplates, true)
++	ctx := context.Background()
++	parent := testingjobset.MakeJobSet("group", "ns").ReplicatedJobs(testingjobset.ReplicatedJobRequirements{Name: "worker", Replicas: 1, Parallelism: 1, Completions: 1}).Obj()
++	parent.Spec.Suspend = ptr.To(true)
++	parent.Annotations = map[string]string{stoppingAnnotation: "true", admittedPlacementAnnotation: `{"worker":{"NodeSelector":{"example.com/a":"old"}}}`}
++	c := utiltesting.NewClientBuilder(jobsetapi.AddToScheme).WithObjects(parent).Build()
++	if _, err := (*JobSet)(parent).Stop(ctx, c, nil, jobframework.StopReasonNoMatchingWorkload, ""); err != nil {
++		t.Fatal(err)
++	}
++	if err := c.Get(ctx, client.ObjectKeyFromObject(parent), parent); err != nil {
++		t.Fatal(err)
++	}
++	if parent.Annotations[stoppingAnnotation] != "true" || parent.Annotations[admittedPlacementAnnotation] == "" {
++		t.Fatal("pending stop lost the placement needed for restoration")
++	}
++}
++
++func TestStopPreservesJobSetNodeAffinity(t *testing.T) {
++	features.SetFeatureGateDuringTest(t, features.RestoreJobSetChildTemplates, true)
++	ctx := context.Background()
++	parent := testingjobset.MakeJobSet("group", "ns").ReplicatedJobs(testingjobset.ReplicatedJobRequirements{Name: "worker", Replicas: 1, Parallelism: 1, Completions: 1}).Obj()
++	parent.Spec.Suspend = ptr.To(false)
++	affinity := &corev1.Affinity{NodeAffinity: &corev1.NodeAffinity{RequiredDuringSchedulingIgnoredDuringExecution: &corev1.NodeSelector{NodeSelectorTerms: []corev1.NodeSelectorTerm{{MatchExpressions: []corev1.NodeSelectorRequirement{{Key: "example.com/user", Operator: corev1.NodeSelectorOpExists}}}}}}}
++	parent.Spec.ReplicatedJobs[0].Template.Spec.Template.Spec.Affinity = affinity.DeepCopy()
++	c := utiltesting.NewClientBuilder(jobsetapi.AddToScheme).WithObjects(parent).Build()
++	if _, err := (*JobSet)(parent).Stop(ctx, c, []podset.PodSetInfo{{Name: "worker"}}, jobframework.StopReasonWorkloadEvicted, ""); err != nil {
++		t.Fatal(err)
++	}
++	if err := c.Get(ctx, client.ObjectKeyFromObject(parent), parent); err != nil {
++		t.Fatal(err)
++	}
++	if !apiequality.Semantic.DeepEqual(parent.Spec.ReplicatedJobs[0].Template.Spec.Template.Spec.Affinity, affinity) {
++		t.Fatal("stop changed JobSet node affinity")
++	}
++}
++
++func TestGateOffLeavesRestoreWaitAnnotationUntouched(t *testing.T) {
++	features.SetFeatureGateDuringTest(t, features.RestoreJobSetChildTemplates, false)
++	ctx := context.Background()
++	parent := testingjobset.MakeJobSet("group", "ns").ReplicatedJobs(testingjobset.ReplicatedJobRequirements{Name: "worker", Replicas: 1, Parallelism: 1, Completions: 1}).Obj()
++	parent.Annotations = map[string]string{"kueue.x-k8s.io/child-restore-wait": "previous"}
++	if err := (*JobSet)(parent).RunWithPodSetsInfo(ctx, nil, []podset.PodSetInfo{{Name: "worker"}}); err != nil {
++		t.Fatal(err)
++	}
++	if parent.Annotations["kueue.x-k8s.io/child-restore-wait"] != "previous" {
++		t.Fatal("gate-off start changed the restore wait annotation")
++	}
++}

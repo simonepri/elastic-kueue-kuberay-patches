@@ -1,0 +1,40 @@
+apiVersion: kueue.x-k8s.io/v1beta2
+kind: ResourceFlavor
+metadata:
+  name: jobset-restore-a
+spec:
+  nodeLabels:
+    example.com/a: "true"
+---
+apiVersion: kueue.x-k8s.io/v1beta2
+kind: ResourceFlavor
+metadata:
+  name: jobset-restore-b
+spec:
+  nodeLabels:
+    example.com/b: "true"
+---
+apiVersion: kueue.x-k8s.io/v1beta2
+kind: ClusterQueue
+metadata:
+  name: jobset-restore
+spec:
+  namespaceSelector: {}
+  resourceGroups:
+    - coveredResources: ["cpu"]
+      flavors:
+        - name: jobset-restore-a
+          resources:
+            - name: cpu
+              nominalQuota: "1"
+        - name: jobset-restore-b
+          resources:
+            - name: cpu
+              nominalQuota: "0"
+---
+apiVersion: kueue.x-k8s.io/v1beta2
+kind: LocalQueue
+metadata:
+  name: jobset-restore
+spec:
+  clusterQueue: jobset-restore

@@ -664,7 +664,7 @@ index b882d8dd..a46c07f9 100644
  		for _, jobPodSet := range jobPodSets {
  			if wl.Spec.PodSets[i].Name == jobPodSet.Name {
 diff --git a/pkg/workloadslicing/manager.go b/pkg/workloadslicing/manager.go
-index 3e225288..9402eff6 100644
+index c75ef436..7b1d96f7 100644
 --- a/pkg/workloadslicing/manager.go
 +++ b/pkg/workloadslicing/manager.go
 @@ -145,10 +145,8 @@ func (r *Manager) EnsureWorkloadSlices(
@@ -777,7 +777,7 @@ index 00000000..24ea21d3
 +	}
 +}
 diff --git a/pkg/scheduler/flavorassigner/flavor_split_test.go b/pkg/scheduler/flavorassigner/flavor_split_test.go
-index dd5ac5a9..8b0091a9 100644
+index dd5ac5a9..7b4dce25 100644
 --- a/pkg/scheduler/flavorassigner/flavor_split_test.go
 +++ b/pkg/scheduler/flavorassigner/flavor_split_test.go
 @@ -23,11 +23,11 @@ import (
@@ -811,8 +811,8 @@ index dd5ac5a9..8b0091a9 100644
 -		"the gate off leaves the message as upstream":                          {secondGPUs: "4"},
 -		"partial scale-up growth fits second flavor even with pod index label": {gate: true, secondGPUs: "2", minCount: ptr.To[int32](1), podIndexLabel: true, wantMarker: true},
 -		"the partial growth does not fit the second flavor with zero quota":    {gate: true, secondGPUs: "0", minCount: ptr.To[int32](1), podIndexLabel: true},
-+		"the growth fits the second flavor":         {gate: true, secondGPUs: "4", wantMarker: true},
-+		"the growth does not fit the second flavor": {gate: true, secondGPUs: "2"},
++		"the growth fits the second flavor":           {gate: true, secondGPUs: "4", wantMarker: true},
++		"the growth does not fit the second flavor":   {gate: true, secondGPUs: "2"},
 +		"the gate off leaves the message as upstream": {secondGPUs: "4"},
  	}
  	for name, tc := range cases {

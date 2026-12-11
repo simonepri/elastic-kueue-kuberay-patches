@@ -125,6 +125,11 @@ python3 tests/checks/check-delayed-topology-bounds.py
 bash tests/checks/check-ray-release-order.sh
 """
 
+[tasks."test:gofmt-patched"]
+description = "Check gofmt on Go files added or modified by Kueue patches"
+depends = ["patch:kueue"]
+run = "bash tests/checks/check-gofmt-patched.sh"
+
 [tasks."test:interlink"]
 description = "Run patched interLink unit tests"
 dir = "third_party/interlink"

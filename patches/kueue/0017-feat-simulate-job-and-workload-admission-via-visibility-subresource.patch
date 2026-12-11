@@ -1382,10 +1382,10 @@ index 00000000..b51e8824
 +}
 diff --git a/pkg/cache/scheduler/simulate.go b/pkg/cache/scheduler/simulate.go
 new file mode 100644
-index 00000000..80e764c8
+index 00000000..056f72a1
 --- /dev/null
 +++ b/pkg/cache/scheduler/simulate.go
-@@ -0,0 +1,48 @@
+@@ -0,0 +1,53 @@
 +/*
 +Copyright The Kubernetes Authors.
 +
@@ -1433,6 +1433,11 @@ index 00000000..80e764c8
 +		}
 +	}
 +	return "", false
++}
++
++// RemoveUsage removes usage from the ClusterQueue and updates overlapping TAS flavors.
++func (s *Snapshot) RemoveUsage(cq *ClusterQueueSnapshot, usage workload.Usage) {
++	s.removeUsage(cq, usage)
 +}
 diff --git a/pkg/controller/jobframework/simulate.go b/pkg/controller/jobframework/simulate.go
 new file mode 100644
@@ -1726,7 +1731,7 @@ index 00000000..ed9fc116
 +	return nil
 +}
 diff --git a/pkg/features/kube_features.go b/pkg/features/kube_features.go
-index fa6ce280..783b22c1 100644
+index e11e41cf..3ac9a241 100644
 --- a/pkg/features/kube_features.go
 +++ b/pkg/features/kube_features.go
 @@ -217,6 +217,7 @@ const (
@@ -1777,10 +1782,10 @@ index 63f9f3a2..c18c851a 100644
  		s.requeueHeadsAfterSnapshotError(ctx, heads)
 diff --git a/pkg/scheduler/simulate.go b/pkg/scheduler/simulate.go
 new file mode 100644
-index 00000000..7eb705a7
+index 00000000..2e063881
 --- /dev/null
 +++ b/pkg/scheduler/simulate.go
-@@ -0,0 +1,352 @@
+@@ -0,0 +1,370 @@
 +/*
 +Copyright The Kubernetes Authors.
 +
@@ -2075,54 +2080,72 @@ index 00000000..7eb705a7
 +// head of a scheduling cycle, and stops where processEntry would act on them.
 +func (s *Scheduler) simulate(ctx context.Context, log logr.Logger, h qcache.Head, snapshot *schdcache.Snapshot) (*Simulation, error) {
 +	e, nominated := s.nominateWorkload(ctx, log, h, snapshot)
-+	result := &Simulation{Info: &e.Info, Mode: flavorassigner.NoFit, Message: e.inadmissibleMsg}
-+	defer func() {
-+		if result.Mode == flavorassigner.NoFit {
-+			result.Reason = workload.UnadmittedWorkloadReasonWithFallback(result.Reason, "Pending")
++	result := &Simulation{Info: &e.Info, Mode: flavorassigner.NoFit}
++	finish := func() (*Simulation, error) {
++		result.Assignment = e.assignment
++		if e.FlavorScanState == nil {
++			result.Assignment.FlavorScanState = workload.FlavorScanState{}
 +		}
-+	}()
++		result.Message = e.inadmissibleMsg
++		if result.Mode == flavorassigner.NoFit {
++			result.Reason = workload.UnadmittedWorkloadReasonWithFallback(e.quotaReservedReason, "Pending")
++		}
++		return result, nil
++	}
 +	if !nominated {
 +		// The scheduler requeues the Workload without a status update after an
 +		// internal error, so the error is the answer.
 +		if e.skipStatusUpdate {
 +			return nil, fmt.Errorf("checking that the workload is admissible: %s", e.inadmissibleMsg)
 +		}
-+		result.Reason = e.quotaReservedReason
-+		return result, nil
++		return finish()
++	}
++	cq := e.clusterQueueSnapshot
++	if s.skipForAdmittedVariant(log, &e, snapshot, cq) {
++		return finish()
 +	}
 +	// No other entry of the cycle has booked usage or preemption targets, so this
 +	// only recomputes a TAS assignment that the fit check rejects.
-+	fits, err := s.updateAssignmentIfNeeded(ctx, log, &e, snapshot, e.clusterQueueSnapshot, make(preemption.PreemptedWorkloads))
++	preemptedWorkloads := make(preemption.PreemptedWorkloads)
++	fits, err := s.updateAssignmentIfNeeded(ctx, log, &e, snapshot, cq, preemptedWorkloads)
 +	if err != nil {
 +		return nil, fmt.Errorf("recomputing the assignment: %w", err)
 +	}
-+	result.Assignment = e.assignment
-+	result.Message = e.inadmissibleMsg
 +	mode := e.assignment.RepresentativeMode()
-+	switch {
-+	case mode == flavorassigner.NoFit:
-+		result.Reason = e.assignment.NoFitReason
-+	case mode == flavorassigner.Preempt && len(e.preemptionTargets) == 0:
-+		result.Reason = kueue.WorkloadQuotaReservedReasonWaitingForQuota
-+		result.Message += "; no workload can be preempted to make room"
-+	case mode == flavorassigner.Preempt && (features.Enabled(features.ConcurrentAdmission) || features.Enabled(features.MultiKueueOrchestratedPreemption)) &&
-+		workload.HasClosedPreemptionGate(e.Obj):
-+		result.Reason = kueue.PreemptionGated
-+		result.Message = "Workload requires preemption, but it's gated"
-+		// As markPreemptionGated, which makes the next attempt start over.
-+		result.Assignment.FlavorScanState = workload.FlavorScanState{}
-+	case !fits:
-+		result.Reason = kueue.WorkloadQuotaReservedReasonWaitingForQuota
-+		result.Message = "Workload no longer fits after processing another workload"
-+		if !features.Enabled(features.FlavorFungibilityPreserveScanProgress) {
-+			// As markSkipped.
-+			result.Assignment.FlavorScanState = workload.FlavorScanState{}
-+		}
-+	default:
-+		result.Mode = mode
-+		result.Targets = e.preemptionTargets
++	if mode == flavorassigner.NoFit {
++		e.quotaReservedReason = e.assignment.NoFitReason
++		return finish()
 +	}
-+	return result, nil
++	if mode == flavorassigner.Preempt {
++		reserved := len(e.preemptionTargets) == 0 && (!preemption.CanAlwaysReclaim(cq) || (features.Enabled(features.PrioritizePreemptorWorkloads) && e.IsPreemptor))
++		var reservedUsage workload.Usage
++		if reserved {
++			reservedUsage = resourcesToReserve(log, &e, cq)
++		}
++		if s.blockPreempt(log, &e, snapshot, cq) {
++			if reserved {
++				// blockPreempt reserves capacity in snapshot for later entries of the
++				// same cycle; restore snapshot so a retry attempt in Simulate sees the
++				// same cluster state as a fresh cycle.
++				snapshot.RemoveUsage(cq, reservedUsage)
++			}
++			if len(e.preemptionTargets) == 0 {
++				e.inadmissibleMsg += "; no workload can be preempted to make room"
++			}
++			return finish()
++		}
++	}
++	if mode == flavorassigner.DeferredFit {
++		setDeferredFitMessage(&e)
++		e.quotaReservedReason = kueue.WorkloadQuotaReservedReasonWaitingForPreemptedWorkloads
++		return finish()
++	}
++	if skipOverlappingOrNoLongerFits(&e, fits, mode, cq.Name, preemptedWorkloads, make(map[kueue.ClusterQueueReference]int)) {
++		return finish()
++	}
++	result.Mode = mode
++	result.Targets = e.preemptionTargets
++	return finish()
 +}
 +
 +// snapshot takes the snapshot of the cache that a scheduling cycle works on.
@@ -3304,7 +3327,7 @@ index 00000000..1d989dc3
 +}
 diff --git a/pkg/scheduler/simulate_consistency_test.go b/pkg/scheduler/simulate_consistency_test.go
 new file mode 100644
-index 00000000..6585597e
+index 00000000..4d10f5e1
 --- /dev/null
 +++ b/pkg/scheduler/simulate_consistency_test.go
 @@ -0,0 +1,264 @@
@@ -3345,7 +3368,6 @@ index 00000000..6585597e
 +	qcache "sigs.k8s.io/kueue/pkg/cache/queue"
 +	schdcache "sigs.k8s.io/kueue/pkg/cache/scheduler"
 +	"sigs.k8s.io/kueue/pkg/constants"
-+	"sigs.k8s.io/kueue/pkg/workload"
 +	"sigs.k8s.io/kueue/pkg/controller/core/indexer"
 +	tasindexer "sigs.k8s.io/kueue/pkg/controller/tas/indexer"
 +	"sigs.k8s.io/kueue/pkg/features"
@@ -3354,6 +3376,7 @@ index 00000000..6585597e
 +	utiltesting "sigs.k8s.io/kueue/pkg/util/testing"
 +	utiltestingapi "sigs.k8s.io/kueue/pkg/util/testing/v1beta2"
 +	testingnode "sigs.k8s.io/kueue/pkg/util/testingjobs/node"
++	"sigs.k8s.io/kueue/pkg/workload"
 +)
 +
 +// outcome is what a simulation predicts, or what the scheduler then does with
@@ -3574,7 +3597,7 @@ index 00000000..6585597e
 +}
 diff --git a/pkg/scheduler/simulate_test.go b/pkg/scheduler/simulate_test.go
 new file mode 100644
-index 00000000..e3d2e39a
+index 00000000..03edebde
 --- /dev/null
 +++ b/pkg/scheduler/simulate_test.go
 @@ -0,0 +1,252 @@
@@ -3615,7 +3638,6 @@ index 00000000..e3d2e39a
 +	qcache "sigs.k8s.io/kueue/pkg/cache/queue"
 +	schdcache "sigs.k8s.io/kueue/pkg/cache/scheduler"
 +	"sigs.k8s.io/kueue/pkg/constants"
-+	"sigs.k8s.io/kueue/pkg/workload"
 +	"sigs.k8s.io/kueue/pkg/controller/core/indexer"
 +	tasindexer "sigs.k8s.io/kueue/pkg/controller/tas/indexer"
 +	"sigs.k8s.io/kueue/pkg/features"
@@ -3625,6 +3647,7 @@ index 00000000..e3d2e39a
 +	utiltesting "sigs.k8s.io/kueue/pkg/util/testing"
 +	utiltestingapi "sigs.k8s.io/kueue/pkg/util/testing/v1beta2"
 +	testingnode "sigs.k8s.io/kueue/pkg/util/testingjobs/node"
++	"sigs.k8s.io/kueue/pkg/workload"
 +)
 +
 +// TestSimulateWhileScheduling runs simulations while the scheduler works on the

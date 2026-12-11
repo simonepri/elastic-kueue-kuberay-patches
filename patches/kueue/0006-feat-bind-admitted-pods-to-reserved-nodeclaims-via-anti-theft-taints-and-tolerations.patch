@@ -8,10 +8,10 @@ When Kueue admits multi-slice elastic workloads on dynamic capacity, long-lived 
 Strip per-attempt Karpenter node selectors and anti-theft tolerations from elastic job pod templates via deferKarpenterPlacementToPods so subsequent slices do not inherit stale placement. In ElasticJobUngater, inject admission check tolerations onto gated elastic pods before releasing their scheduling gates when KarpenterAdmissionCheck is enabled.
 ---
 diff --git a/pkg/controller/elasticjobs/elastic_job_ungater.go b/pkg/controller/elasticjobs/elastic_job_ungater.go
-index b51bdd768..3b48c3ba2 100644
+index 76318943..b2612c68 100644
 --- a/pkg/controller/elasticjobs/elastic_job_ungater.go
 +++ b/pkg/controller/elasticjobs/elastic_job_ungater.go
-@@ -208,6 +208,7 @@ func (r *elasticJobUngater) Reconcile(ctx context.Context, req reconcile.Request
+@@ -206,6 +206,7 @@ func (r *elasticJobUngater) Reconcile(ctx context.Context, req reconcile.Request
  type podAdmissionUpdate struct {
  	annotations  map[string]string
  	nodeSelector map[string]string
@@ -19,7 +19,7 @@ index b51bdd768..3b48c3ba2 100644
  }
  
  func admissionUpdateForPodSet(wl *kueue.Workload, podSetName kueue.PodSetReference) (podAdmissionUpdate, error) {
-@@ -241,6 +242,12 @@ func admissionUpdateForPodSet(wl *kueue.Workload, podSetName kueue.PodSetReferen
+@@ -239,6 +240,12 @@ func admissionUpdateForPodSet(wl *kueue.Workload, podSetName kueue.PodSetReferen
  				}
  				update.nodeSelector[key] = value
  			}
@@ -32,7 +32,7 @@ index b51bdd768..3b48c3ba2 100644
  		}
  	}
  	return update, nil
-@@ -276,15 +283,32 @@ func refreshPodAdmission(pod *corev1.Pod, update podAdmissionUpdate) (bool, erro
+@@ -274,15 +281,32 @@ func refreshPodAdmission(pod *corev1.Pod, update podAdmissionUpdate) (bool, erro
  		utilmaps.Copy(&pod.Annotations, update.annotations)
  		utilmaps.Copy(&pod.Spec.NodeSelector, update.nodeSelector)
  	}
@@ -67,7 +67,7 @@ index b51bdd768..3b48c3ba2 100644
  	}
 diff --git a/pkg/controller/jobframework/karpenter_placement.go b/pkg/controller/jobframework/karpenter_placement.go
 new file mode 100644
-index 000000000..32e058554
+index 00000000..42845344
 --- /dev/null
 +++ b/pkg/controller/jobframework/karpenter_placement.go
 @@ -0,0 +1,68 @@
@@ -120,30 +120,30 @@ index 000000000..32e058554
 +					continue
 +				}
 +				for _, update := range check.PodSetUpdates {
-+				if update.Name != ps.Name || update.NodeSelector[constants.KarpenterAttemptLabel] == "" {
-+					continue
-+				}
-+				if _, supplied := ps.Template.Spec.NodeSelector[constants.KarpenterAttemptLabel]; !supplied {
-+					delete(info[i].NodeSelector, constants.KarpenterAttemptLabel)
-+				}
-+				info[i].Tolerations = slices.DeleteFunc(info[i].Tolerations, func(t corev1.Toleration) bool {
-+					if t.Key != constants.KarpenterAntiTheftTaintKey {
-+						return false
++					if update.Name != ps.Name || update.NodeSelector[constants.KarpenterAttemptLabel] == "" {
++						continue
 +					}
-+					supplied := slices.ContainsFunc(ps.Template.Spec.Tolerations, func(user corev1.Toleration) bool { return t.MatchToleration(&user) })
-+					injected := slices.ContainsFunc(update.Tolerations, func(added corev1.Toleration) bool { return t.MatchToleration(&added) })
-+					return injected && !supplied
-+				})
-+			}
++					if _, supplied := ps.Template.Spec.NodeSelector[constants.KarpenterAttemptLabel]; !supplied {
++						delete(info[i].NodeSelector, constants.KarpenterAttemptLabel)
++					}
++					info[i].Tolerations = slices.DeleteFunc(info[i].Tolerations, func(t corev1.Toleration) bool {
++						if t.Key != constants.KarpenterAntiTheftTaintKey {
++							return false
++						}
++						supplied := slices.ContainsFunc(ps.Template.Spec.Tolerations, func(user corev1.Toleration) bool { return t.MatchToleration(&user) })
++						injected := slices.ContainsFunc(update.Tolerations, func(added corev1.Toleration) bool { return t.MatchToleration(&added) })
++						return injected && !supplied
++					})
++				}
 +			}
 +		}
 +	}
 +}
 diff --git a/pkg/controller/jobframework/reconciler.go b/pkg/controller/jobframework/reconciler.go
-index e96e43f2a..e841602d1 100644
+index d65e7239..cca73d8d 100644
 --- a/pkg/controller/jobframework/reconciler.go
 +++ b/pkg/controller/jobframework/reconciler.go
-@@ -1940,6 +1940,7 @@ func expectedRunningPodSets(ctx context.Context, c client.Client, wl *kueue.Work
+@@ -2015,6 +2015,7 @@ func expectedRunningPodSets(ctx context.Context, c client.Client, wl *kueue.Work
  	infoMap := slices.ToRefMap(info, func(psi *podset.PodSetInfo) kueue.PodSetReference { return psi.Name })
  	runningPodSets := wl.Spec.DeepCopy().PodSets
  	canBePartiallyAdmitted := workload.CanBePartiallyAdmitted(wl)
@@ -151,7 +151,7 @@ index e96e43f2a..e841602d1 100644
  	for i := range runningPodSets {
  		ps := &runningPodSets[i]
  		psi, found := infoMap[ps.Name]
-@@ -2057,6 +2058,7 @@ func (r *JobReconciler) startJob(ctx context.Context, job GenericJob, object cli
+@@ -2132,6 +2133,7 @@ func (r *JobReconciler) startJob(ctx context.Context, job GenericJob, object cli
  	if err != nil {
  		return err
  	}
@@ -160,7 +160,7 @@ index e96e43f2a..e841602d1 100644
  		if err := deferAdmissionCheckNodeSelectorsToPods(ctx, r.client, wl, info); err != nil {
  			return err
 diff --git a/pkg/controller/elasticjobs/elastic_job_ungater_test.go b/pkg/controller/elasticjobs/elastic_job_ungater_test.go
-index 4318a0e17..1447ff85f 100644
+index ca126605..e22d997c 100644
 --- a/pkg/controller/elasticjobs/elastic_job_ungater_test.go
 +++ b/pkg/controller/elasticjobs/elastic_job_ungater_test.go
 @@ -102,8 +102,13 @@ func makeElasticPodForPodSet(name string, podSet kueue.PodSetReference) *testing
@@ -177,12 +177,11 @@ index 4318a0e17..1447ff85f 100644
  	now := time.Now().Truncate(time.Second)
  	errPatchPod0 := errors.New("pod-0 patch error")
  	errPatchPod2 := errors.New("pod-2 patch error")
-@@ -978,6 +983,56 @@ func TestReconcile(t *testing.T) {
- 					NodeSelector("cloud.example.com/provisioning-request", "current-booking").
+@@ -979,6 +984,56 @@ func TestReconcile(t *testing.T) {
  					Obj(),
  			},
-+		},
-+				"gated pods gain the tolerations that an admission check publishes": {
+ 		},
++		"gated pods gain the tolerations that an admission check publishes": {
 +			workloads: []kueue.Workload{
 +				*utiltestingapi.MakeWorkload("wl", "ns").
 +					Finalizers(kueue.ResourceInUseFinalizerName).
@@ -231,12 +230,13 @@ index 4318a0e17..1447ff85f 100644
 +					return *pod
 +				}(),
 +			},
- 		},
++		},
  		"ungates when active slice has no provisioning admission check": {
  			// Leftover consume annotations must not permanently gate pods when
+ 			// the active slice has no ProvisioningRequest PodSetUpdates.
 diff --git a/pkg/controller/jobframework/karpenter_placement_test.go b/pkg/controller/jobframework/karpenter_placement_test.go
 new file mode 100644
-index 000000000..f3d971887
+index 00000000..f3d97188
 --- /dev/null
 +++ b/pkg/controller/jobframework/karpenter_placement_test.go
 @@ -0,0 +1,74 @@
@@ -316,7 +316,7 @@ index 000000000..f3d971887
 +}
 diff --git a/test/integration/singlecluster/controller/jobs/raycluster/raycluster_controller_check_tolerations_test.go b/test/integration/singlecluster/controller/jobs/raycluster/raycluster_controller_check_tolerations_test.go
 new file mode 100644
-index 000000000..9d21bf6df
+index 00000000..9d21bf6d
 --- /dev/null
 +++ b/test/integration/singlecluster/controller/jobs/raycluster/raycluster_controller_check_tolerations_test.go
 @@ -0,0 +1,114 @@

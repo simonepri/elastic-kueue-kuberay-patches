@@ -8,42 +8,62 @@ Kueue's Topology-Aware Scheduling (TAS) assigns topology domains to workloads du
 Introduce a delayed topology assignment mechanism that defers TAS domain binding for Karpenter-backed workloads until provisioned nodes register and publish their topology labels. Re-evaluate topology fit against actual registered node labels before ungating workload pods, avoiding scheduling deadlocks.
 ---
 diff --git a/pkg/cache/scheduler/admissioncheck.go b/pkg/cache/scheduler/admissioncheck.go
-index c8d840c12..703ea4f37 100644
+index c8d840c1..edc5d382 100644
 --- a/pkg/cache/scheduler/admissioncheck.go
 +++ b/pkg/cache/scheduler/admissioncheck.go
-@@ -20,3 +20,4 @@ type AdmissionCheck struct {
- 	Active     bool
+@@ -17,6 +17,7 @@ limitations under the License.
+ package scheduler
+ 
+ type AdmissionCheck struct {
+-	Active     bool
 -	Controller string
++	Active             bool
 +	Controller         string
 +	KarpenterNodeClass bool
  }
 diff --git a/pkg/cache/scheduler/cache.go b/pkg/cache/scheduler/cache.go
-index dc32412a4..b50e576e7 100644
+index b20c3757..fb2ca383 100644
 --- a/pkg/cache/scheduler/cache.go
 +++ b/pkg/cache/scheduler/cache.go
-@@ -43,2 +43,3 @@ import (
+@@ -41,6 +41,7 @@ import (
+ 	schddra "sigs.k8s.io/kueue/pkg/cache/scheduler/dra"
+ 	"sigs.k8s.io/kueue/pkg/cache/scheduler/podtracker"
  	"sigs.k8s.io/kueue/pkg/cache/scheduler/simulator"
 +	"sigs.k8s.io/kueue/pkg/constants"
  	utilindexer "sigs.k8s.io/kueue/pkg/controller/core/indexer"
-@@ -419,3 +420,4 @@ func (c *Cache) AddOrUpdateAdmissionCheck(log logr.Logger, ac *kueue.AdmissionCh
- 		Active:     apimeta.IsStatusConditionTrue(ac.Status.Conditions, kueue.AdmissionCheckActive),
+ 	"sigs.k8s.io/kueue/pkg/dra"
+ 	"sigs.k8s.io/kueue/pkg/features"
+@@ -415,8 +416,9 @@ func (c *Cache) AddOrUpdateAdmissionCheck(log logr.Logger, ac *kueue.AdmissionCh
+ 	defer c.Unlock()
+ 
+ 	newAC := AdmissionCheck{
+-		Active:     apimeta.IsStatusConditionTrue(ac.Status.Conditions, kueue.AdmissionCheckActive),
 -		Controller: ac.Spec.ControllerName,
++		Active:             apimeta.IsStatusConditionTrue(ac.Status.Conditions, kueue.AdmissionCheckActive),
 +		Controller:         ac.Spec.ControllerName,
 +		KarpenterNodeClass: ac.Annotations[constants.KarpenterNodeClassAnnotation] != "",
  	}
+ 	c.admissionChecks[kueue.AdmissionCheckReference(ac.Name)] = newAC
+ 
 diff --git a/pkg/cache/scheduler/clusterqueue_snapshot.go b/pkg/cache/scheduler/clusterqueue_snapshot.go
-index b7b8482eb..7e931df72 100644
+index b7b8482e..bc8a7516 100644
 --- a/pkg/cache/scheduler/clusterqueue_snapshot.go
 +++ b/pkg/cache/scheduler/clusterqueue_snapshot.go
-@@ -92,3 +92,4 @@ type ClusterQueueSnapshot struct {
+@@ -90,8 +90,9 @@ type ClusterQueueSnapshot struct {
+ 	TASFlavors map[kueue.ResourceFlavorReference]*TASFlavorSnapshot
+ 	tasOnly    bool
  
 -	flavorsForProvReqACs sets.Set[kueue.ResourceFlavorReference]
+-	hasMultiKueueAC      bool
 +	flavorsForKarpenterACs sets.Set[kueue.ResourceFlavorReference]
 +	flavorsForProvReqACs   sets.Set[kueue.ResourceFlavorReference]
- 	hasMultiKueueAC      bool
++	hasMultiKueueAC        bool
+ }
+ 
+ // RGByResource returns the ResourceGroup which contains capacity
 diff --git a/pkg/cache/scheduler/karpenter.go b/pkg/cache/scheduler/karpenter.go
 new file mode 100644
-index 000000000..cc370ff48
+index 00000000..cc370ff4
 --- /dev/null
 +++ b/pkg/cache/scheduler/karpenter.go
 @@ -0,0 +1,51 @@
@@ -99,18 +119,24 @@ index 000000000..cc370ff48
 +	return c.flavorsForKarpenterACs.Has(rf)
 +}
 diff --git a/pkg/cache/scheduler/snapshot.go b/pkg/cache/scheduler/snapshot.go
-index d30cfdcd6..79f84ec61 100644
+index dd95cf2b..b026d8bd 100644
 --- a/pkg/cache/scheduler/snapshot.go
 +++ b/pkg/cache/scheduler/snapshot.go
-@@ -550,2 +550,3 @@ func (c *Cache) snapshotClusterQueue(
+@@ -586,6 +586,7 @@ func (c *Cache) snapshotClusterQueue(
+ 		TASFlavors:                    make(map[kueue.ResourceFlavorReference]*TASFlavorSnapshot),
+ 		tasOnly:                       cq.isTASOnly(),
  		flavorsForProvReqACs:          cq.flavorsWithProvReqAdmissionCheck(),
 +		flavorsForKarpenterACs:        c.flavorsWithKarpenterAdmissionCheck(cq),
  		hasMultiKueueAC:               cq.hasMultiKueueAdmissionCheck(),
+ 		draBackedResources:            c.draBackedResources,
+ 	}
 diff --git a/pkg/controller/admissionchecks/karpenter/controller.go b/pkg/controller/admissionchecks/karpenter/controller.go
-index a205d4b3b..adabb1e9b 100644
+index c76ef06a..29d6d259 100644
 --- a/pkg/controller/admissionchecks/karpenter/controller.go
 +++ b/pkg/controller/admissionchecks/karpenter/controller.go
-@@ -307,3 +307,10 @@ func (c *Controller) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
+@@ -304,7 +304,14 @@ func (c *Controller) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
+ 		if check.State == kueue.CheckStatePending {
+ 			result, err = c.reconcileCheck(ctx, wl, check.Name, cfg)
  		} else {
 -			result, err = c.releaseDisruptionHolds(ctx, wl)
 +			var remaining time.Duration
@@ -122,7 +148,11 @@ index a205d4b3b..adabb1e9b 100644
 +				}
 +			}
  		}
-@@ -437,2 +444,10 @@ func (c *Controller) reconcileCheck(ctx context.Context, wl *kueue.Workload, che
+ 		if expiry > 0 && (result.RequeueAfter == 0 || expiry < result.RequeueAfter) {
+ 			result.RequeueAfter = expiry
+@@ -434,6 +441,14 @@ func (c *Controller) reconcileCheck(ctx context.Context, wl *kueue.Workload, che
+ 	if len(guarded) == 0 {
+ 		return ctrl.Result{}, c.setCheck(ctx, wl, checkName, kueue.CheckStateReady, "No pods require NodeClaims")
  	}
 +	// A delayed TAS request needs real nodes. Keep the launch timeout running
 +	// through registration even when ordinary non-TAS jobs wait only for launch.
@@ -133,7 +163,11 @@ index a205d4b3b..adabb1e9b 100644
 +		}
 +	}
  
-@@ -639,2 +654,46 @@ func (c *Controller) reconcileCheck(ctx context.Context, wl *kueue.Workload, che
+ 	workloadID := workloadClaimLabel(wl.Namespace, wl.Name, wl.UID)
+ 	claims, err := c.listNodeClaims(ctx, wl.Namespace, workloadID)
+@@ -636,6 +651,50 @@ func (c *Controller) reconcileCheck(ctx context.Context, wl *kueue.Workload, che
+ 	return ctrl.Result{RequeueAfter: min(pollInterval, cfg.launchTimeout-elapsed)}, nil
+ }
  
 +// expireUnplacedTopology keeps the launch deadline running after registration for a delayed topology request
 +// on a guarded flavor, until the scheduler's second pass assigns the topology. Packing estimates capacity from
@@ -180,7 +214,11 @@ index a205d4b3b..adabb1e9b 100644
 +}
 +
  // fail releases the attempt's NodeClaims, excludes the flavors the check guards, and sets the check to Retry
-@@ -1208,2 +1267,31 @@ func (c *Controller) releaseDisruptionHolds(ctx context.Context, wl *kueue.Workl
+ // so that Kueue evicts the Workload and assigns it a flavor that is still allowed.
+ func (c *Controller) fail(ctx context.Context, wl *kueue.Workload, checkName kueue.AdmissionCheckReference, cfg config, claims map[string]*unstructured.Unstructured, reason string) error {
+@@ -1205,6 +1264,35 @@ func (c *Controller) releaseDisruptionHolds(ctx context.Context, wl *kueue.Workl
+ 	if err != nil {
+ 		return ctrl.Result{}, err
  	}
 +	// TAS uses real allocatable capacity, which can pack the gang differently
 +	// from the claim request estimates. Keep all holds until the assigned gang
@@ -212,16 +250,24 @@ index a205d4b3b..adabb1e9b 100644
 +		}
 +	}
  	held := 0
-@@ -1223,3 +1311,3 @@ func (c *Controller) releaseDisruptionHolds(ctx context.Context, wl *kueue.Workl
+ 	for i := range claims {
+ 		claim := &claims[i]
+@@ -1220,7 +1308,7 @@ func (c *Controller) releaseDisruptionHolds(ctx context.Context, wl *kueue.Workl
+ 		if err != nil {
+ 			want = 1
  		}
 -		if bound < want {
 +		if !delayed && bound < want {
  			held++
+ 			continue
+ 		}
 diff --git a/pkg/scheduler/flavorassigner/tas_flavorassigner.go b/pkg/scheduler/flavorassigner/tas_flavorassigner.go
-index e249dc1a9..4c413a8b7 100644
+index e249dc1a..4c413a8b 100644
 --- a/pkg/scheduler/flavorassigner/tas_flavorassigner.go
 +++ b/pkg/scheduler/flavorassigner/tas_flavorassigner.go
-@@ -104,5 +104,6 @@ func podSetTopologyRequest(psAssignment *PodSetAssignment,
+@@ -102,9 +102,10 @@ func podSetTopologyRequest(psAssignment *PodSetAssignment,
+ 	if err != nil {
+ 		return nil, err
  	}
 -	if cq.HasMultiKueueAdmissionCheck() || (!workload.HasQuotaReservation(wl.Obj) && cq.HasProvRequestAdmissionCheck(*tasFlvr)) {
 +	if cq.HasMultiKueueAdmissionCheck() || (!workload.HasQuotaReservation(wl.Obj) && (cq.HasProvRequestAdmissionCheck(*tasFlvr) || cq.HasKarpenterAdmissionCheck(*tasFlvr))) {
@@ -230,9 +276,11 @@ index e249dc1a9..4c413a8b7 100644
 +		// For provisioning checks, delay TAS on the first scheduling pass only.
 +		// The second pass consumes the Ready check's PodSetUpdates to place pods on the new nodes.
  		psAssignment.DelayedTopologyRequest = new(kueue.DelayedTopologyRequestStatePending)
+ 		return nil, nil
+ 	}
 diff --git a/pkg/cache/scheduler/karpenter_test.go b/pkg/cache/scheduler/karpenter_test.go
 new file mode 100644
-index 000000000..cbcc5cbbd
+index 00000000..cbcc5cbb
 --- /dev/null
 +++ b/pkg/cache/scheduler/karpenter_test.go
 @@ -0,0 +1,93 @@
@@ -331,7 +379,7 @@ index 000000000..cbcc5cbbd
 +}
 diff --git a/pkg/controller/admissionchecks/karpenter/topology_test.go b/pkg/controller/admissionchecks/karpenter/topology_test.go
 new file mode 100644
-index 000000000..40017717d
+index 00000000..40017717
 --- /dev/null
 +++ b/pkg/controller/admissionchecks/karpenter/topology_test.go
 @@ -0,0 +1,267 @@
@@ -604,7 +652,7 @@ index 000000000..40017717d
 +}
 diff --git a/test/integration/singlecluster/tas/karpenter-crds.yaml b/test/integration/singlecluster/tas/karpenter-crds.yaml
 new file mode 100644
-index 000000000..a463f09d6
+index 00000000..a463f09d
 --- /dev/null
 +++ b/test/integration/singlecluster/tas/karpenter-crds.yaml
 @@ -0,0 +1,58 @@
@@ -667,16 +715,20 @@ index 000000000..a463f09d6
 +              type: object
 +              x-kubernetes-preserve-unknown-fields: true
 diff --git a/test/integration/singlecluster/tas/suite_test.go b/test/integration/singlecluster/tas/suite_test.go
-index 8ada1b078..d2cbdb27f 100644
+index 8ada1b07..d2cbdb27 100644
 --- a/test/integration/singlecluster/tas/suite_test.go
 +++ b/test/integration/singlecluster/tas/suite_test.go
-@@ -72,2 +72,3 @@ var _ = ginkgo.BeforeSuite(func() {
+@@ -70,6 +70,7 @@ var _ = ginkgo.BeforeSuite(func() {
+ 		WebhookPath: behavioral.WebhookPath,
+ 		DepCRDPaths: []string{
  			behavioral.AutoscalerCrds,
 +			"karpenter-crds.yaml",
  		},
+ 	}
+ 	cfg = fwk.Init()
 diff --git a/test/integration/singlecluster/tas/tas_karpenter_test.go b/test/integration/singlecluster/tas/tas_karpenter_test.go
 new file mode 100644
-index 000000000..62d2e7fb8
+index 00000000..62d2e7fb
 --- /dev/null
 +++ b/test/integration/singlecluster/tas/tas_karpenter_test.go
 @@ -0,0 +1,311 @@

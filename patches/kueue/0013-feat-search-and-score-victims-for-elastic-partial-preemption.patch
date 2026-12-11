@@ -911,6 +911,192 @@ index d4aede08..b9b8a4af 100644
  }
  
  // admit sets the admitting clusterQueue and flavors into the workload of
+diff --git a/pkg/scheduler/preemption/candidate_order_differential_test.go b/pkg/scheduler/preemption/candidate_order_differential_test.go
+new file mode 100644
+index 00000000..b9ec9dab
+--- /dev/null
++++ b/pkg/scheduler/preemption/candidate_order_differential_test.go
+@@ -0,0 +1,180 @@
++/*
++Copyright The Kubernetes Authors.
++
++Licensed under the Apache License, Version 2.0 (the "License");
++you may not use this file except in compliance with the License.
++You may obtain a copy of the License at
++
++    http://www.apache.org/licenses/LICENSE-2.0
++
++Unless required by applicable law or agreed to in writing, software
++distributed under the License is distributed on an "AS IS" BASIS,
++WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++See the License for the specific language governing permissions and
++limitations under the License.
++*/
++
++// A deterministic differential test comparing classical preemption candidate
++// ordering with the candidate-order cache on and off while in-flight
++// partial-preemption workloads exist.
++
++package preemption
++
++import (
++	"context"
++	"fmt"
++	"math/rand/v2"
++	"slices"
++	"testing"
++	"time"
++
++	"github.com/go-logr/logr"
++	corev1 "k8s.io/api/core/v1"
++	"k8s.io/apimachinery/pkg/api/resource"
++	"k8s.io/apimachinery/pkg/util/sets"
++	clocktesting "k8s.io/utils/clock/testing"
++	"sigs.k8s.io/controller-runtime/pkg/client"
++
++	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
++	schdcache "sigs.k8s.io/kueue/pkg/cache/scheduler"
++	"sigs.k8s.io/kueue/pkg/features"
++	"sigs.k8s.io/kueue/pkg/resources"
++	"sigs.k8s.io/kueue/pkg/scheduler/flavorassigner"
++	"sigs.k8s.io/kueue/pkg/scheduler/preemption/classical"
++	"sigs.k8s.io/kueue/pkg/scheduler/preemption/policy"
++	utiltesting "sigs.k8s.io/kueue/pkg/util/testing"
++	utiltestingapi "sigs.k8s.io/kueue/pkg/util/testing/v1beta2"
++	"sigs.k8s.io/kueue/pkg/workload"
++)
++
++func buildCandidateOrderCache(t *testing.T, ctx context.Context, log logr.Logger, cl client.Client, sc ppScenario, now time.Time) (*schdcache.Cache, *workload.Info, flavorassigner.Assignment) {
++	t.Helper()
++	cache := schdcache.New(cl)
++	cache.AddOrUpdateResourceFlavor(log, utiltestingapi.MakeResourceFlavor("default").Obj())
++	withinCQ := sc.withinCQ
++	if withinCQ == "" {
++		withinCQ = kueue.PreemptionPolicyNever
++	}
++	for _, cq := range []*kueue.ClusterQueue{
++		utiltestingapi.MakeClusterQueue("incoming").Cohort("shared").
++			ResourceGroup(*utiltestingapi.MakeFlavorQuotas("default").Resource(corev1.ResourceCPU, fmt.Sprint(sc.incoming)).Obj()).
++			Preemption(kueue.ClusterQueuePreemption{ReclaimWithinCohort: kueue.PreemptionPolicyAny, WithinClusterQueue: withinCQ}).Obj(),
++		utiltestingapi.MakeClusterQueue("borrower").Cohort("shared").
++			ResourceGroup(*utiltestingapi.MakeFlavorQuotas("default").Resource(corev1.ResourceCPU, fmt.Sprint(sc.borrower)).Obj()).Obj(),
++		utiltestingapi.MakeClusterQueue("lender").Cohort("shared").
++			ResourceGroup(*utiltestingapi.MakeFlavorQuotas("default").Resource(corev1.ResourceCPU, fmt.Sprint(sc.lender)).Obj()).Obj(),
++	} {
++		if err := cache.AddClusterQueue(ctx, cq); err != nil {
++			t.Fatal(err)
++		}
++	}
++	for i, w := range sc.workloads {
++		cache.AddOrUpdateWorkload(ctx, log, w.obj(now, time.Duration(len(sc.workloads)-i)*time.Minute))
++	}
++	info := workload.NewInfo(log, utiltestingapi.MakeWorkload("preemptor", "default").Priority(sc.priority).
++		PodSets(*utiltestingapi.MakePodSet("main", 1).Request(corev1.ResourceCPU, fmt.Sprint(sc.needCPU)).Obj()).Obj())
++	info.ClusterQueue = "incoming"
++	assignment := flavorassigner.Assignment{PodSets: []flavorassigner.PodSetAssignment{{
++		Name:     "main",
++		Count:    1,
++		Requests: corev1.ResourceList{corev1.ResourceCPU: *resource.NewQuantity(sc.needCPU, resource.DecimalSI)},
++		Flavors:  flavorassigner.ResourceAssignment{corev1.ResourceCPU: {Name: "default", Mode: flavorassigner.Preempt}},
++	}}}
++	return cache, info, assignment
++}
++
++func drainCandidateOrder(t *testing.T, ctx context.Context, log logr.Logger, cache *schdcache.Cache, incoming *workload.Info, assign flavorassigner.Assignment, clk *clocktesting.FakeClock, remove, borrow bool) []string {
++	t.Helper()
++	snap, err := cache.Snapshot(ctx)
++	if err != nil {
++		t.Fatal(err)
++	}
++	cq := snap.ClusterQueue("incoming")
++	frs := sets.New(resources.FlavorResource{Flavor: "default", Resource: corev1.ResourceCPU})
++	usage := assign.TotalRequestsFor(log, incoming)
++	hctx := &classical.HierarchicalPreemptionCtx{
++		Log:               log,
++		Wl:                incoming.Obj,
++		Cq:                cq,
++		FrsNeedPreemption: frs,
++		Requests:          usage,
++		WorkloadOrdering:  workload.Ordering{},
++	}
++	it := classical.NewCandidateIterator(ctx, hctx, false, frs, snap, clk, policy.ClassicalCandidatesOrdering)
++	it.Reset()
++	var out []string
++	for wl, reason := it.Next(borrow); wl != nil; wl, reason = it.Next(borrow) {
++		out = append(out, wl.Obj.Name+"/"+reason)
++		if remove {
++			snap.RemoveWorkload(wl)
++		}
++	}
++	return out
++}
++
++func TestCandidateOrderCacheMatchesNoCacheWithInFlightPartialPreemption(t *testing.T) {
++	features.SetFeatureGateDuringTest(t, features.PartialWorkerPreemption, true)
++	ctx, log := utiltesting.ContextWithLog(t)
++	now := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
++	clk := clocktesting.NewFakeClock(now)
++	cl := utiltesting.NewClientBuilder().Build()
++	r := rand.New(rand.NewPCG(7, 99))
++	const scenarios = 1500
++	type prepared struct {
++		sc       ppScenario
++		cache    *schdcache.Cache
++		incoming *workload.Info
++		assign   flavorassigner.Assignment
++	}
++	items := make([]prepared, scenarios)
++	inflightSeen := 0
++	for i := range scenarios {
++		sc := randomScenario(r)
++		cache, incoming, assign := buildCandidateOrderCache(t, ctx, log, cl, sc, now)
++		items[i] = prepared{sc: sc, cache: cache, incoming: incoming, assign: assign}
++		for _, w := range sc.workloads {
++			if w.pending != "" && !w.evicted && w.requestedAt == 0 {
++				inflightSeen++
++				break
++			}
++		}
++	}
++
++	type combo struct{ remove, borrow bool }
++	combos := []combo{{false, false}, {false, true}, {true, false}, {true, true}}
++	drainAll := func(t *testing.T, useCache bool) [][4][]string {
++		features.SetFeatureGateDuringTest(t, features.ClassicalPreemptionCandidateOrderCache, useCache)
++		out := make([][4][]string, scenarios)
++		for i, item := range items {
++			for j, c := range combos {
++				out[i][j] = drainCandidateOrder(t, ctx, log, item.cache, item.incoming, item.assign, clk, c.remove, c.borrow)
++			}
++		}
++		return out
++	}
++
++	var withoutCache, withCache [][4][]string
++	t.Run("without-cache", func(t *testing.T) {
++		withoutCache = drainAll(t, false)
++	})
++	t.Run("with-cache", func(t *testing.T) {
++		withCache = drainAll(t, true)
++	})
++
++	nonTrivial := 0
++	for i := range scenarios {
++		for j, c := range combos {
++			if !slices.Equal(withoutCache[i][j], withCache[i][j]) {
++				t.Fatalf("scenario %d remove=%t borrow=%t: nocache=%v cache=%v sc=%+v",
++					i, c.remove, c.borrow, withoutCache[i][j], withCache[i][j], items[i].sc)
++			}
++			if len(withoutCache[i][j]) > 2 {
++				nonTrivial++
++			}
++		}
++	}
++	if nonTrivial == 0 || inflightSeen == 0 {
++		t.Fatalf("insufficient coverage: nonTrivial=%d scenariosWithInFlight=%d", nonTrivial, inflightSeen)
++	}
++	t.Logf("scenarios=%d nonTrivial=%d scenariosWithInFlight=%d", scenarios, nonTrivial, inflightSeen)
++}
 diff --git a/pkg/scheduler/preemption/partial_preemption_property_test.go b/pkg/scheduler/preemption/partial_preemption_property_test.go
 new file mode 100644
 index 00000000..78a7fddc

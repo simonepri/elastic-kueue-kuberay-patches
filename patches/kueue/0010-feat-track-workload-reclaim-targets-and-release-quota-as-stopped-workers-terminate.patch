@@ -1087,7 +1087,7 @@ index cbbd8e86..5e70c976 100644
  	wl := utiltestingapi.MakeWorkload("wl", "ns").Annotation(kueue.WorkloadSliceNameAnnotation, "origin").Obj()
 diff --git a/test/integration/singlecluster/controller/jobs/raycluster/raycluster_controller_reclaim_targets_test.go b/test/integration/singlecluster/controller/jobs/raycluster/raycluster_controller_reclaim_targets_test.go
 new file mode 100644
-index 00000000..023b462f
+index 00000000..a980735d
 --- /dev/null
 +++ b/test/integration/singlecluster/controller/jobs/raycluster/raycluster_controller_reclaim_targets_test.go
 @@ -0,0 +1,380 @@
@@ -1225,7 +1225,7 @@ index 00000000..023b462f
 +		features.SetFeatureGatesDuringTest(ginkgo.GinkgoTB(), map[featuregate.Feature]bool{
 +			features.ElasticJobsViaWorkloadSlices:                          true,
 +			features.ElasticJobsViaWorkloadSlicesWithPartialReplicaScaleUp: true,
-+			features.PartialWorkerPreemption:                                     true,
++			features.PartialWorkerPreemption:                               true,
 +		})
 +		fwk.StartManager(ctx, cfg, managerAndSchedulerSetup())
 +	})

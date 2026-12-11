@@ -502,7 +502,7 @@ index b9b8a4af..9d95bc5d 100644
  		return podSets
  	}
 diff --git a/pkg/workloadslicing/manager.go b/pkg/workloadslicing/manager.go
-index 45cb86d2..09ad9e17 100644
+index f80e5f6b..4844611a 100644
 --- a/pkg/workloadslicing/manager.go
 +++ b/pkg/workloadslicing/manager.go
 @@ -78,51 +78,9 @@ func (r *Manager) EnsureWorkloadSlices(
@@ -629,7 +629,7 @@ index 45cb86d2..09ad9e17 100644
 +			}
  			if options.apply(wl) {
  				if err := r.Client.Update(ctx, wl); err != nil {
- 					return nil, fmt.Errorf("failed to update workload slice steps: %w", err)
+ 					return nil, fmt.Errorf("failed to update workload pod set counts: %w", err)
 diff --git a/pkg/workloadslicing/partial_preemption.go b/pkg/workloadslicing/partial_preemption.go
 index d0bc867c..c755e432 100644
 --- a/pkg/workloadslicing/partial_preemption.go
@@ -785,7 +785,7 @@ index 00000000..b3fa0d7a
 +}
 diff --git a/pkg/controller/jobframework/regrow_after_reclaim_external_test.go b/pkg/controller/jobframework/regrow_after_reclaim_external_test.go
 new file mode 100644
-index 00000000..e8f26e0e
+index 00000000..592f18e7
 --- /dev/null
 +++ b/pkg/controller/jobframework/regrow_after_reclaim_external_test.go
 @@ -0,0 +1,145 @@
@@ -908,7 +908,7 @@ index 00000000..e8f26e0e
 +			features.SetFeatureGatesDuringTest(t, map[featuregate.Feature]bool{
 +				features.ElasticJobsViaWorkloadSlices:                          true,
 +				features.ElasticJobsViaWorkloadSlicesWithPartialReplicaScaleUp: true,
-+				features.PartialWorkerPreemption:                                     tc.gate,
++				features.PartialWorkerPreemption:                               tc.gate,
 +			})
 +			ctx, _ := utiltesting.ContextWithLog(t)
 +			mockctrl := gomock.NewController(t)
@@ -1507,7 +1507,7 @@ index 5e70c976..7966deaf 100644
  				objects = append(objects, probe)
 diff --git a/pkg/workloadslicing/regrow_after_reclaim_test.go b/pkg/workloadslicing/regrow_after_reclaim_test.go
 new file mode 100644
-index 00000000..3567c780
+index 00000000..a18cc4ed
 --- /dev/null
 +++ b/pkg/workloadslicing/regrow_after_reclaim_test.go
 @@ -0,0 +1,318 @@
@@ -1635,7 +1635,7 @@ index 00000000..3567c780
 +		t.Run(name, func(t *testing.T) {
 +			features.SetFeatureGatesDuringTest(t, map[featuregate.Feature]bool{
 +				features.ElasticJobsViaWorkloadSlicesWithPartialReplicaScaleUp: true,
-+				features.PartialWorkerPreemption:                                     tc.gate,
++				features.PartialWorkerPreemption:                               tc.gate,
 +			})
 +			ctx, _ := utiltesting.ContextWithLog(t)
 +			clnt := testWorkloadClientBuilder().WithObjects(tc.slice).Build()
@@ -1744,7 +1744,7 @@ index 00000000..3567c780
 +		t.Run(name, func(t *testing.T) {
 +			features.SetFeatureGatesDuringTest(t, map[featuregate.Feature]bool{
 +				features.ElasticJobsViaWorkloadSlicesWithPartialReplicaScaleUp: true,
-+				features.PartialWorkerPreemption:                                     tc.gate,
++				features.PartialWorkerPreemption:                               tc.gate,
 +			})
 +			ctx, _ := utiltesting.ContextWithLog(t)
 +			activeSlice := slice
@@ -1830,18 +1830,9 @@ index 00000000..3567c780
 +	}
 +}
 diff --git a/test/integration/singlecluster/controller/jobs/raycluster/raycluster_controller_reclaim_targets_test.go b/test/integration/singlecluster/controller/jobs/raycluster/raycluster_controller_reclaim_targets_test.go
-index 023b462f..5fce2bde 100644
+index a980735d..5fce2bde 100644
 --- a/test/integration/singlecluster/controller/jobs/raycluster/raycluster_controller_reclaim_targets_test.go
 +++ b/test/integration/singlecluster/controller/jobs/raycluster/raycluster_controller_reclaim_targets_test.go
-@@ -132,7 +132,7 @@ var _ = ginkgo.Describe("RayCluster with partial preemption", ginkgo.Label("job:
- 		features.SetFeatureGatesDuringTest(ginkgo.GinkgoTB(), map[featuregate.Feature]bool{
- 			features.ElasticJobsViaWorkloadSlices:                          true,
- 			features.ElasticJobsViaWorkloadSlicesWithPartialReplicaScaleUp: true,
--			features.PartialWorkerPreemption:                                     true,
-+			features.PartialWorkerPreemption:                               true,
- 		})
- 		fwk.StartManager(ctx, cfg, managerAndSchedulerSetup())
- 	})
 @@ -346,18 +346,40 @@ var _ = ginkgo.Describe("RayCluster with partial preemption", ginkgo.Label("job:
  		expectPodsUsage(7)
  		probe := behavioral.ExpectNewWorkloadSlice(ctx, k8sClient, wl)
@@ -1912,10 +1903,10 @@ index 023b462f..5fce2bde 100644
  	})
 diff --git a/test/integration/singlecluster/controller/jobs/raycluster/raycluster_controller_regrow_after_reclaim_test.go b/test/integration/singlecluster/controller/jobs/raycluster/raycluster_controller_regrow_after_reclaim_test.go
 new file mode 100644
-index 00000000..21d28d24
+index 00000000..77445bfe
 --- /dev/null
 +++ b/test/integration/singlecluster/controller/jobs/raycluster/raycluster_controller_regrow_after_reclaim_test.go
-@@ -0,0 +1,586 @@
+@@ -0,0 +1,585 @@
 +/*
 +Copyright The Kubernetes Authors.
 +
@@ -1946,8 +1937,8 @@ index 00000000..21d28d24
 +	"github.com/onsi/gomega"
 +	rayv1 "github.com/ray-project/kuberay/ray-operator/apis/ray/v1"
 +	corev1 "k8s.io/api/core/v1"
-+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 +	apimeta "k8s.io/apimachinery/pkg/api/meta"
++	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 +	"k8s.io/component-base/featuregate"
 +	"k8s.io/utils/clock"
 +	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -1984,7 +1975,7 @@ index 00000000..21d28d24
 +		features.SetFeatureGatesDuringTest(ginkgo.GinkgoTB(), map[featuregate.Feature]bool{
 +			features.ElasticJobsViaWorkloadSlices:                          true,
 +			features.ElasticJobsViaWorkloadSlicesWithPartialReplicaScaleUp: true,
-+			features.PartialWorkerPreemption:                                     partialPreemption,
++			features.PartialWorkerPreemption:                               partialPreemption,
 +		})
 +		fwk.StartManager(ctx, cfg, managerAndSchedulerSetup())
 +	})
@@ -2430,7 +2421,6 @@ index 00000000..21d28d24
 +		behavioral.ExpectWorkloadsToBeAdmitted(ctx, k8sClient, next)
 +		behavioral.ExpectWorkloadsToBePending(ctx, k8sClient, probe)
 +	})
-+
 +
 +	ginkgo.It("Should not reuse an earlier probe's name once a reclaim lowers the admitted level", func() {
 +		createQueues("7")

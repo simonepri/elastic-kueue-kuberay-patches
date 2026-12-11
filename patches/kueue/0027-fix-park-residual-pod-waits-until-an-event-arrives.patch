@@ -5,7 +5,7 @@ Subject: [PATCH] fix: park residual pod waits until an event arrives
 
 A workload whose flavor assignment evaluates to DeferredFit because it is waiting for bound Pods of released TAS reservations to terminate or be deleted is requeued immediately as a sticky ClusterQueue head on every scheduling cycle. Because no event gates the next evaluation and WaitUntilWithBackoff caps backoff at 10ms, the scheduler busy-loops at roughly 100 cycles per second for the entire duration of the wait (and also repeatedly re-evaluates lower-priority cohort siblings skipped by the held capacity), generating high CPU usage and thousands of WaitingForPreemptedWorkloads events (kubernetes-sigs/kueue#20299).
 
-Behind the default-off Alpha feature gate ParkResidualWaitUntilEvent (which requires TASResidualPodAccounting and only matters together with FlavorFungibilityRescanOnNoFit, encoded in the feature gate dependency registry), keep residual-wait workloads in the active heap as sticky heads so every cycle that runs still books their capacity, but park them (along with lower-priority siblings skipped during no-op cycles) so QueueManager.Heads blocks until an event can change the outcome. Rebuilding non-empty active heaps with pending AdmissionFairSharing penalties before peeking keeps parking active under AFS while still surfacing any promoted head, and AFS usage or weight updates wake parked waiters whenever the heap top changes. Always advance the parking sequence on WakeParked, requeuer runs, and workload or LocalQueue deletions (deleting the parked entry eagerly) so wakes arriving before a waiter first parks are never lost; coalesce PodUsageReconciler.notifyFreedNode wakes with a 75ms trailing debounce; add a lock-taking BroadcastWithLock for external callers; and bound missed wakes with a 2-second safety-net recheck timer.
+Behind the default-off Alpha feature gate ParkResidualWaitUntilEvent (which requires TASResidualPodAccounting and only matters together with FlavorFungibilityRescanOnNoFit, encoded in the feature gate dependency registry), keep residual-wait workloads in the active heap as sticky heads so every cycle that runs still books their capacity, but park them (along with lower-priority siblings skipped during no-op cycles) so QueueManager.Heads blocks until an event can change the outcome. Rebuilding non-empty active heaps with pending AdmissionFairSharing penalties before peeking keeps parking active under AFS while still surfacing any promoted head, and AFS usage or weight updates wake parked waiters whenever the heap top changes. Always advance the parking sequence on WakeParked, requeuer runs, and workload or LocalQueue deletions (deleting the parked entry eagerly) so wakes arriving before a waiter first parks are never lost; throttle PodUsageReconciler.notifyFreedNode wakes with a 75ms throttle window; add a lock-taking BroadcastWithLock for external callers; and bound missed wakes with a 2-second safety-net recheck timer.
 ---
 diff --git a/pkg/cache/queue/cluster_queue.go b/pkg/cache/queue/cluster_queue.go
 index 8019aed..29fefb6 100644
@@ -394,14 +394,14 @@ index 1bd065c..329161b 100644
  	return true
  }
 diff --git a/pkg/controller/tas/pod_usage_controller.go b/pkg/controller/tas/pod_usage_controller.go
-index cce8bf0..1663043 100644
+index cce8bf0..1362769 100644
 --- a/pkg/controller/tas/pod_usage_controller.go
 +++ b/pkg/controller/tas/pod_usage_controller.go
 @@ -105,6 +105,7 @@ type PodUsageReconciler struct {
  
  	requeueBatchInterval time.Duration
  	pending              pendingRequeue
-+	parkWake             parkWakeCoalescer
++	parkWake             parkWakeThrottle
  }
  
  var _ reconcile.Reconciler = (*PodUsageReconciler)(nil)
@@ -423,10 +423,10 @@ index cce8bf0..1663043 100644
  	for {
 diff --git a/pkg/controller/tas/residual_wait_parking.go b/pkg/controller/tas/residual_wait_parking.go
 new file mode 100644
-index 0000000..5fc4a9b
+index 0000000..f925510
 --- /dev/null
 +++ b/pkg/controller/tas/residual_wait_parking.go
-@@ -0,0 +1,77 @@
+@@ -0,0 +1,78 @@
 +/*
 +Copyright The Kubernetes Authors.
 +
@@ -443,7 +443,7 @@ index 0000000..5fc4a9b
 +limitations under the License.
 +*/
 +
-+// Coalesced wake-up of parked residual-wait workloads when bound Pods free
++// Throttled wake-up of parked residual-wait workloads when bound Pods free
 +// capacity on a node.
 +
 +package tas
@@ -455,47 +455,48 @@ index 0000000..5fc4a9b
 +	"sigs.k8s.io/kueue/pkg/features"
 +)
 +
-+const defaultParkWakeDebounce = 75 * time.Millisecond
++const defaultParkWakeThrottle = 75 * time.Millisecond
 +
-+// parkWakeCoalescer coalesces freed-Pod notifications into a single trailing
-+// WakeParked call per debounce window so non-TAS Pod churn cannot trigger an
-+// unbounded scheduler wake rate while residual-wait wakes still fire promptly.
-+type parkWakeCoalescer struct {
++// parkWakeThrottle throttles freed-Pod notifications into at most one
++// WakeParked call per throttle window: the first notification arms a single
++// timer and later notifications are ignored until it fires, bounding the
++// scheduler wake rate under non-TAS Pod churn without starving wakes.
++type parkWakeThrottle struct {
 +	mu    sync.Mutex
 +	armed bool
 +	timer *time.Timer
 +	delay time.Duration
 +}
 +
-+func (c *parkWakeCoalescer) trigger(wake func()) {
-+	c.mu.Lock()
-+	if c.armed {
-+		c.mu.Unlock()
++func (t *parkWakeThrottle) trigger(wake func()) {
++	t.mu.Lock()
++	if t.armed {
++		t.mu.Unlock()
 +		return
 +	}
-+	delay := c.delay
++	delay := t.delay
 +	if delay <= 0 {
-+		delay = defaultParkWakeDebounce
++		delay = defaultParkWakeThrottle
 +	}
-+	c.armed = true
-+	c.timer = time.AfterFunc(delay, func() {
-+		c.mu.Lock()
-+		c.armed = false
-+		c.timer = nil
-+		c.mu.Unlock()
++	t.armed = true
++	t.timer = time.AfterFunc(delay, func() {
++		t.mu.Lock()
++		t.armed = false
++		t.timer = nil
++		t.mu.Unlock()
 +		wake()
 +	})
-+	c.mu.Unlock()
++	t.mu.Unlock()
 +}
 +
-+func (c *parkWakeCoalescer) stop() {
-+	c.mu.Lock()
-+	defer c.mu.Unlock()
-+	if c.timer != nil {
-+		c.timer.Stop()
-+		c.timer = nil
++func (t *parkWakeThrottle) stop() {
++	t.mu.Lock()
++	defer t.mu.Unlock()
++	if t.timer != nil {
++		t.timer.Stop()
++		t.timer = nil
 +	}
-+	c.armed = false
++	t.armed = false
 +}
 +
 +func (r *PodUsageReconciler) notifyParkWake() {
@@ -663,10 +664,10 @@ index e0967a7..f202351 100644
  
 diff --git a/pkg/cache/queue/residual_wait_parking_test.go b/pkg/cache/queue/residual_wait_parking_test.go
 new file mode 100644
-index 0000000..48ab83a
+index 0000000..8cb622d
 --- /dev/null
 +++ b/pkg/cache/queue/residual_wait_parking_test.go
-@@ -0,0 +1,685 @@
+@@ -0,0 +1,944 @@
 +/*
 +Copyright The Kubernetes Authors.
 +
@@ -1351,9 +1352,268 @@ index 0000000..48ab83a
 +			t.Fatalf("Heads returned (%t, %v), want wl-b after pending penalty promoted it", returned, got)
 +		}
 +	})
++
++	t.Run("UpdateLocalQueue weight change wakes parked Heads only when heap top changes", func(t *testing.T) {
++		now := time.Now()
++		ctx, log := utiltesting.ContextWithLog(t)
++		ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
++		t.Cleanup(cancel)
++
++		wlA := utiltestingapi.MakeWorkload("wl-a", "ns").Queue("lq-a").Creation(now).Obj()
++		wlB := utiltestingapi.MakeWorkload("wl-b", "ns").Queue("lq-b").Creation(now.Add(time.Second)).Obj()
++		cl := utiltesting.NewClientBuilder().WithObjects(wlA, wlB).Build()
++		m := NewManagerForUnitTests(cl, nil,
++			WithAdmissionFairSharing(afsConfig),
++			WithPreemptionExpectations(preemptexpectations.New()),
++		)
++		if err := m.AddClusterQueue(ctx, utiltestingapi.MakeClusterQueue("cq").QueueingStrategy(kueue.BestEffortFIFO).AdmissionMode(kueue.UsageBasedAdmissionFairSharing).Obj()); err != nil {
++			t.Fatal(err)
++		}
++		lqA := utiltestingapi.MakeLocalQueue("lq-a", "ns").ClusterQueue("cq").FairSharing(&kueue.FairSharing{Weight: new(resource.MustParse("1"))}).Obj()
++		lqB := utiltestingapi.MakeLocalQueue("lq-b", "ns").ClusterQueue("cq").FairSharing(&kueue.FairSharing{Weight: new(resource.MustParse("1"))}).Obj()
++		if err := m.AddLocalQueue(ctx, lqA); err != nil {
++			t.Fatal(err)
++		}
++		if err := m.AddLocalQueue(ctx, lqB); err != nil {
++			t.Fatal(err)
++		}
++		m.AfsUsageLedger.SetForTest("ns/lq-a", corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("2")}, now)
++		m.AfsUsageLedger.SetForTest("ns/lq-b", corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("4")}, now)
++		if err := m.AddOrUpdateWorkload(ctx, log, wlA); err != nil {
++			t.Fatal(err)
++		}
++		if err := m.AddOrUpdateWorkload(ctx, log, wlB); err != nil {
++			t.Fatal(err)
++		}
++		go m.CleanUpOnContext(ctx)
++
++		heads := m.Heads(ctx)
++		if len(heads) != 1 || heads[0].Obj.Name != "wl-a" {
++			t.Fatalf("Heads returned %v, want wl-a", heads)
++		}
++		if !m.RequeueWorkload(ctx, &heads[0].Info, RequeueReasonResidualWait, "") {
++			t.Fatal("RequeueWorkload returned false")
++		}
++
++		ch := startHeads(ctx, m)
++		if returned, got := awaitHeads(ch, 300*time.Millisecond); returned {
++			t.Fatalf("Heads returned %d workloads while wl-a was parked on top", len(got))
++		}
++
++		// Raising lq-b weight to 1.5 leaves its weighted usage (4/1.5) above lq-a (2/1),
++		// so the heap top stays wl-a and Heads remains parked.
++		lqBMid := lqB.DeepCopy()
++		lqBMid.Spec.FairSharing = &kueue.FairSharing{Weight: new(resource.MustParse("1500m"))}
++		if err := m.UpdateLocalQueue(log, lqBMid); err != nil {
++			t.Fatal(err)
++		}
++		if returned, got := awaitHeads(ch, 300*time.Millisecond); returned {
++			t.Fatalf("Heads returned %d workloads when weight update left top unchanged", len(got))
++		}
++
++		// Raising lq-b weight to 4 drops its weighted usage (4/4 = 1) below lq-a (2/1),
++		// promoting wl-b to the top and waking Heads.
++		lqBHigh := lqB.DeepCopy()
++		lqBHigh.Spec.FairSharing = &kueue.FairSharing{Weight: new(resource.MustParse("4"))}
++		if err := m.UpdateLocalQueue(log, lqBHigh); err != nil {
++			t.Fatal(err)
++		}
++		returned, got := awaitHeads(ch, time.Second)
++		if !returned || len(got) != 1 || got[0].Obj.Name != "wl-b" {
++			t.Fatalf("Heads returned (%t, %v), want wl-b after weight update promoted it", returned, got)
++		}
++	})
++}
++
++func TestHeadsParkingUpdateLocalQueueRepointToMissingCQ(t *testing.T) {
++	disableRecheckTimer(t)
++	ctx, log := utiltesting.ContextWithLog(t)
++	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
++	t.Cleanup(cancel)
++
++	wl1 := utiltestingapi.MakeWorkload("wl1", "ns").Queue("lq1").Priority(100).Obj()
++	wl2 := utiltestingapi.MakeWorkload("wl2", "ns").Queue("lq2").Priority(10).Obj()
++	cl := utiltesting.NewClientBuilder().WithObjects(wl1, wl2).Build()
++	m := NewManagerForUnitTests(cl, nil, WithPreemptionExpectations(preemptexpectations.New()))
++	if err := m.AddClusterQueue(ctx, utiltestingapi.MakeClusterQueue("cq").QueueingStrategy(kueue.BestEffortFIFO).Obj()); err != nil {
++		t.Fatal(err)
++	}
++	if err := m.AddLocalQueue(ctx, utiltestingapi.MakeLocalQueue("lq1", "ns").ClusterQueue("cq").Obj()); err != nil {
++		t.Fatal(err)
++	}
++	if err := m.AddLocalQueue(ctx, utiltestingapi.MakeLocalQueue("lq2", "ns").ClusterQueue("cq").Obj()); err != nil {
++		t.Fatal(err)
++	}
++	if err := m.AddOrUpdateWorkload(ctx, log, wl1); err != nil {
++		t.Fatal(err)
++	}
++	if err := m.AddOrUpdateWorkload(ctx, log, wl2); err != nil {
++		t.Fatal(err)
++	}
++	go m.CleanUpOnContext(ctx)
++
++	heads := m.Heads(ctx)
++	if len(heads) != 1 || heads[0].Obj.Name != "wl1" {
++		t.Fatalf("Heads returned %v, want wl1", heads)
++	}
++	if !m.RequeueWorkload(ctx, &heads[0].Info, RequeueReasonResidualWait, "") {
++		t.Fatal("RequeueWorkload returned false")
++	}
++
++	ch := startHeads(ctx, m)
++	if returned, got := awaitHeads(ch, 300*time.Millisecond); returned {
++		t.Fatalf("Heads returned %d workloads while wl1 was parked", len(got))
++	}
++
++	if err := m.UpdateLocalQueue(log, utiltestingapi.MakeLocalQueue("lq1", "ns").ClusterQueue("missing-cq").Obj()); err != nil {
++		t.Fatal(err)
++	}
++
++	m.Lock()
++	_, stillParked := m.residualParking.parked[workload.Key(wl1)]
++	m.Unlock()
++	if stillParked {
++		t.Errorf("wl1 remained in residualParking.parked after LocalQueue was repointed to a missing ClusterQueue")
++	}
++
++	returned, got := awaitHeads(ch, time.Second)
++	if !returned || len(got) != 1 || got[0].Obj.Name != "wl2" {
++		t.Fatalf("Heads returned (%t, %v), want wl2 after repointing lq1 to missing ClusterQueue", returned, got)
++	}
++}
++
++func TestHeadsParkingDeleteWorkloadPrunesWhenLocalQueueMissing(t *testing.T) {
++	disableRecheckTimer(t)
++	ctx, log := utiltesting.ContextWithLog(t)
++	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
++	t.Cleanup(cancel)
++
++	wl := utiltestingapi.MakeWorkload("wl", "ns").Queue("lq").Obj()
++	lq := utiltestingapi.MakeLocalQueue("lq", "ns").ClusterQueue("cq").Obj()
++	cl := utiltesting.NewClientBuilder().WithObjects(wl).Build()
++	m := NewManagerForUnitTests(cl, nil, WithPreemptionExpectations(preemptexpectations.New()))
++	if err := m.AddClusterQueue(ctx, utiltestingapi.MakeClusterQueue("cq").QueueingStrategy(kueue.BestEffortFIFO).Obj()); err != nil {
++		t.Fatal(err)
++	}
++	if err := m.AddLocalQueue(ctx, lq); err != nil {
++		t.Fatal(err)
++	}
++	if err := m.AddOrUpdateWorkload(ctx, log, wl); err != nil {
++		t.Fatal(err)
++	}
++	go m.CleanUpOnContext(ctx)
++
++	heads := m.Heads(ctx)
++	if len(heads) != 1 || !m.RequeueWorkload(ctx, &heads[0].Info, RequeueReasonResidualWait, "") {
++		t.Fatalf("failed to park wl: heads=%d", len(heads))
++	}
++
++	// Check wl back out so takePopped removes it from lq.items while its parked entry remains.
++	m.WakeParked()
++	heads = m.Heads(ctx)
++	if len(heads) != 1 || heads[0].Obj.Name != "wl" {
++		t.Fatalf("Heads returned %v, want wl", heads)
++	}
++
++	// Deleting lq now removes it from m.localQueues without seeing wl in lq.items.
++	m.DeleteLocalQueue(log, lq)
++
++	wlKey := workload.Key(wl)
++	m.Lock()
++	_, parkedBeforeDelete := m.residualParking.parked[wlKey]
++	m.Unlock()
++	if !parkedBeforeDelete {
++		t.Fatal("expected wl to still be in residualParking.parked before DeleteWorkload")
++	}
++
++	m.DeleteWorkload(log, wlKey)
++
++	m.Lock()
++	_, parkedAfterDelete := m.residualParking.parked[wlKey]
++	m.Unlock()
++	if parkedAfterDelete {
++		t.Fatal("wl remained in residualParking.parked after DeleteWorkload with missing LocalQueue")
++	}
++}
++
++func TestHeadsParkingPrunesStaleEntriesAtParkTime(t *testing.T) {
++	disableRecheckTimer(t)
++	ctx, log := utiltesting.ContextWithLog(t)
++	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
++	t.Cleanup(cancel)
++
++	wl1 := utiltestingapi.MakeWorkload("wl1", "ns").Queue("lq1").Obj()
++	wl2 := utiltestingapi.MakeWorkload("wl2", "ns").Queue("lq2").Obj()
++	cl := utiltesting.NewClientBuilder().WithObjects(wl1, wl2).Build()
++	m := NewManagerForUnitTests(cl, nil, WithPreemptionExpectations(preemptexpectations.New()))
++	if err := m.AddClusterQueue(ctx, utiltestingapi.MakeClusterQueue("cq1").QueueingStrategy(kueue.BestEffortFIFO).Obj()); err != nil {
++		t.Fatal(err)
++	}
++	if err := m.AddClusterQueue(ctx, utiltestingapi.MakeClusterQueue("cq2").QueueingStrategy(kueue.BestEffortFIFO).Obj()); err != nil {
++		t.Fatal(err)
++	}
++	if err := m.AddLocalQueue(ctx, utiltestingapi.MakeLocalQueue("lq1", "ns").ClusterQueue("cq1").Obj()); err != nil {
++		t.Fatal(err)
++	}
++	if err := m.AddLocalQueue(ctx, utiltestingapi.MakeLocalQueue("lq2", "ns").ClusterQueue("cq2").Obj()); err != nil {
++		t.Fatal(err)
++	}
++	if err := m.AddOrUpdateWorkload(ctx, log, wl1); err != nil {
++		t.Fatal(err)
++	}
++	if err := m.AddOrUpdateWorkload(ctx, log, wl2); err != nil {
++		t.Fatal(err)
++	}
++	go m.CleanUpOnContext(ctx)
++
++	// Cycle 1: park both wl1 and wl2 at headsSeq s1.
++	heads := m.Heads(ctx)
++	if len(heads) != 2 {
++		t.Fatalf("cycle 1 Heads returned %d workloads, want 2", len(heads))
++	}
++	for i := range heads {
++		if !m.RequeueWorkload(ctx, &heads[i].Info, RequeueReasonResidualWait, "") {
++			t.Fatalf("cycle 1 RequeueWorkload(%s) returned false", heads[i].Obj.Name)
++		}
++	}
++
++	wl1Key := workload.Key(wl1)
++	wl2Key := workload.Key(wl2)
++	m.Lock()
++	_, has1 := m.residualParking.parked[wl1Key]
++	_, has2 := m.residualParking.parked[wl2Key]
++	m.Unlock()
++	if !has1 || !has2 {
++		t.Fatalf("cycle 1 parked = (wl1=%t, wl2=%t), want both true", has1, has2)
++	}
++
++	// Cycle 2: wake advances seq to s2 > s1; wl2 is admitted (forgotten, not requeued)
++	// while wl1 parks again at s2 and must prune the stale s1 entry for wl2.
++	m.WakeParked()
++	heads = m.Heads(ctx)
++	if len(heads) != 2 {
++		t.Fatalf("cycle 2 Heads returned %d workloads, want 2", len(heads))
++	}
++	for i := range heads {
++		if heads[i].Obj.Name == "wl1" {
++			if !m.RequeueWorkload(ctx, &heads[i].Info, RequeueReasonResidualWait, "") {
++				t.Fatal("cycle 2 RequeueWorkload(wl1) returned false")
++			}
++		} else {
++			m.ForgetInflight("cq2", wl2Key)
++		}
++	}
++
++	m.Lock()
++	_, has1 = m.residualParking.parked[wl1Key]
++	_, has2 = m.residualParking.parked[wl2Key]
++	m.Unlock()
++	if !has1 || has2 {
++		t.Fatalf("cycle 2 parked = (wl1=%t, wl2=%t), want (true, false)", has1, has2)
++	}
 +}
 diff --git a/pkg/controller/tas/pod_usage_controller_test.go b/pkg/controller/tas/pod_usage_controller_test.go
-index 183891e..29c36fd 100644
+index 183891e..b9d64d6 100644
 --- a/pkg/controller/tas/pod_usage_controller_test.go
 +++ b/pkg/controller/tas/pod_usage_controller_test.go
 @@ -19,7 +19,9 @@ package tas
@@ -1436,9 +1696,9 @@ index 183891e..29c36fd 100644
 +	}
 +}
 +
-+func TestParkWakeCoalescer(t *testing.T) {
-+	t.Run("burst of notifications coalesces into one trailing wake", func(t *testing.T) {
-+		var c parkWakeCoalescer
++func TestParkWakeThrottle(t *testing.T) {
++	t.Run("burst of notifications throttles into one wake", func(t *testing.T) {
++		var c parkWakeThrottle
 +		c.delay = 60 * time.Millisecond
 +		t.Cleanup(c.stop)
 +
@@ -1456,7 +1716,7 @@ index 183891e..29c36fd 100644
 +	})
 +
 +	t.Run("sustained churn bounds wake rate without starving wakes", func(t *testing.T) {
-+		var c parkWakeCoalescer
++		var c parkWakeThrottle
 +		c.delay = 60 * time.Millisecond
 +		t.Cleanup(c.stop)
 +
@@ -1528,10 +1788,10 @@ index 51c100d..d8343cd 100644
  	for name, tc := range testCases {
 diff --git a/pkg/scheduler/scheduler_residual_wait_parking_test.go b/pkg/scheduler/scheduler_residual_wait_parking_test.go
 new file mode 100644
-index 0000000..1a98567
+index 0000000..1aa6fc8
 --- /dev/null
 +++ b/pkg/scheduler/scheduler_residual_wait_parking_test.go
-@@ -0,0 +1,415 @@
+@@ -0,0 +1,557 @@
 +/*
 +Copyright The Kubernetes Authors.
 +
@@ -1562,8 +1822,10 @@ index 0000000..1a98567
 +
 +	"github.com/go-logr/logr"
 +	corev1 "k8s.io/api/core/v1"
++	apimeta "k8s.io/apimachinery/pkg/api/meta"
 +	"k8s.io/apimachinery/pkg/api/resource"
 +	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
++	"k8s.io/apimachinery/pkg/runtime"
 +	"k8s.io/component-base/featuregate"
 +	testingclock "k8s.io/utils/clock/testing"
 +	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -1584,18 +1846,21 @@ index 0000000..1a98567
 +)
 +
 +type residualWaitFixture struct {
-+	t         *testing.T
-+	ctx       context.Context
-+	cancel    context.CancelFunc
-+	cl        client.Client
-+	cache     *schdcache.Cache
-+	qManager  *qcache.Manager
-+	requeuer  interface{ ProcessRequeues(context.Context) int }
-+	log       logr.Logger
-+	scheduler *Scheduler
-+	wg        *sync.WaitGroup
-+	cqs       []*kueue.ClusterQueue
-+	pod       *corev1.Pod
++	t              *testing.T
++	ctx            context.Context
++	cancel         context.CancelFunc
++	cl             client.Client
++	cache          *schdcache.Cache
++	qManager       *qcache.Manager
++	requeuer       interface{ ProcessRequeues(context.Context) int }
++	log            logr.Logger
++	scheduler      *Scheduler
++	clock          *testingclock.FakeClock
++	wg             *sync.WaitGroup
++	cqs            []*kueue.ClusterQueue
++	pod            *corev1.Pod
++	statusWritesMu sync.Mutex
++	statusWrites   map[string]int
 +}
 +
 +// newResidualWaitFixture builds a cohort with a TAS node holding a terminating
@@ -1664,6 +1929,11 @@ index 0000000..1a98567
 +			Queue("borrower-lq").Creation(now).Priority(1).PodSets(*podSet("1")).Obj())
 +	}
 +
++	f := &residualWaitFixture{
++		t:            t,
++		statusWrites: make(map[string]int),
++	}
++
 +	clientBuilder := utiltesting.NewClientBuilder().
 +		WithLists(
 +			&kueue.WorkloadList{Items: wls},
@@ -1672,7 +1942,28 @@ index 0000000..1a98567
 +			&kueue.LocalQueueList{Items: queues},
 +		).
 +		WithObjects(utiltesting.MakeNamespace("default")).
-+		WithInterceptorFuncs(interceptor.Funcs{SubResourceApply: utiltesting.TreatSSAAsStrategicMergeForApplyConfiguration}).
++		WithInterceptorFuncs(interceptor.Funcs{
++			SubResourceApply: func(ctx context.Context, c client.Client, subResourceName string, obj runtime.ApplyConfiguration, opts ...client.SubResourceApplyOption) error {
++				if subResourceName == "status" {
++					if converted, _, err := utiltesting.ConvertApplyConfigToObject(obj); err == nil {
++						f.recordStatusWrite(converted.GetName())
++					}
++				}
++				return utiltesting.TreatSSAAsStrategicMergeForApplyConfiguration(ctx, c, subResourceName, obj, opts...)
++			},
++			SubResourcePatch: func(ctx context.Context, c client.Client, subResourceName string, obj client.Object, patch client.Patch, opts ...client.SubResourcePatchOption) error {
++				if subResourceName == "status" {
++					f.recordStatusWrite(obj.GetName())
++				}
++				return c.SubResource(subResourceName).Patch(ctx, obj, patch, opts...)
++			},
++			SubResourceUpdate: func(ctx context.Context, c client.Client, subResourceName string, obj client.Object, opts ...client.SubResourceUpdateOption) error {
++				if subResourceName == "status" {
++					f.recordStatusWrite(obj.GetName())
++				}
++				return c.SubResource(subResourceName).Update(ctx, obj, opts...)
++			},
++		}).
 +		WithStatusSubresource(&kueue.Workload{})
 +	_ = tasindexer.SetupIndexes(ctx, utiltesting.AsIndexer(clientBuilder))
 +	cl := clientBuilder.Build()
@@ -1713,8 +2004,9 @@ index 0000000..1a98567
 +	pod.DeletionTimestamp = &deletingAt
 +	cqCache.TASCache().UpdateTASPodUsage(pod, log)
 +
++	fakeClock := testingclock.NewFakeClock(now)
 +	s := New(qManager, cqCache, cl, &utiltesting.EventRecorder{},
-+		WithClock(t, testingclock.NewFakeClock(now)),
++		WithClock(t, fakeClock),
 +		WithPreemptionExpectations(expect))
 +	wg := &sync.WaitGroup{}
 +	s.setAdmissionRoutineWrapper(routine.NewWrapper(func() { wg.Add(1) }, func() { wg.Done() }))
@@ -1723,10 +2015,19 @@ index 0000000..1a98567
 +	go qManager.CleanUpOnContext(ctx)
 +	t.Cleanup(cancel)
 +
-+	return &residualWaitFixture{
-+		t: t, ctx: ctx, cancel: cancel, cl: cl, cache: cqCache, qManager: qManager,
-+		requeuer: requeuer, log: log, scheduler: s, wg: wg, cqs: cqs, pod: pod,
-+	}
++	f.ctx = ctx
++	f.cancel = cancel
++	f.cl = cl
++	f.cache = cqCache
++	f.qManager = qManager
++	f.requeuer = requeuer
++	f.log = log
++	f.scheduler = s
++	f.clock = fakeClock
++	f.wg = wg
++	f.cqs = cqs
++	f.pod = pod
++	return f
 +}
 +
 +func (f *residualWaitFixture) setGates(parking, rescan bool) {
@@ -1947,9 +2248,110 @@ index 0000000..1a98567
 +		t.Errorf("preemptor or lower-priority workload admitted (%q) after the admission settled", got)
 +	}
 +}
++
++func (f *residualWaitFixture) recordStatusWrite(name string) {
++	f.statusWritesMu.Lock()
++	f.statusWrites[name]++
++	f.statusWritesMu.Unlock()
++}
++
++func (f *residualWaitFixture) statusWriteCount(name string) int {
++	f.statusWritesMu.Lock()
++	defer f.statusWritesMu.Unlock()
++	return f.statusWrites[name]
++}
++
++func (f *residualWaitFixture) workload(name string) *kueue.Workload {
++	f.t.Helper()
++	var wl kueue.Workload
++	if err := f.cl.Get(f.ctx, client.ObjectKey{Namespace: "default", Name: name}, &wl); err != nil {
++		f.t.Fatalf("getting workload %s: %v", name, err)
++	}
++	return &wl
++}
++
++// TestResidualWaitParkingStatusPatchIsNoOpAcrossParkedCycles verifies that
++// consecutive parked scheduling cycles compute the same QuotaReserved
++// condition and message for both the waiting preemptor and a skipped cohort
++// sibling, so PatchAdmissionStatus is a no-op and does not issue extra status
++// writes that would re-trigger Workload update events.
++func TestResidualWaitParkingStatusPatchIsNoOpAcrossParkedCycles(t *testing.T) {
++	for _, useMergePatch := range []bool{false, true} {
++		name := "SSA"
++		if useMergePatch {
++			name = "MergePatch"
++		}
++		t.Run(name, func(t *testing.T) {
++			f := newResidualWaitFixture(t, true, true)
++			f.setGates(true, true)
++			features.SetFeatureGateDuringTest(t, features.WorkloadRequestUseMergePatch, useMergePatch)
++			c := &cycler{f: f}
++			defer c.close()
++
++			if !c.step(5 * time.Second) {
++				t.Fatal("cycle 1 did not run")
++			}
++
++			type snapshot struct {
++				rv   string
++				cond metav1.Condition
++			}
++			capture := func(wlName string) snapshot {
++				wl := f.workload(wlName)
++				cond := apimeta.FindStatusCondition(wl.Status.Conditions, kueue.WorkloadQuotaReserved)
++				if cond == nil {
++					t.Fatalf("%s missing %s condition", wlName, kueue.WorkloadQuotaReserved)
++				}
++				return snapshot{rv: wl.ResourceVersion, cond: *cond}
++			}
++
++			preemptorC1 := capture("preemptor")
++			if preemptorC1.cond.Status != metav1.ConditionFalse ||
++				preemptorC1.cond.Reason != kueue.WorkloadQuotaReservedReasonWaitingForPreemptedWorkloads ||
++				preemptorC1.cond.Message == "" {
++				t.Fatalf("cycle 1 preemptor condition = %+v, want False/%s with non-empty message",
++					preemptorC1.cond, kueue.WorkloadQuotaReservedReasonWaitingForPreemptedWorkloads)
++			}
++			lowC1 := capture("low")
++			if lowC1.cond.Status != metav1.ConditionFalse ||
++				lowC1.cond.Reason != kueue.WorkloadQuotaReservedReasonWaitingForQuota ||
++				lowC1.cond.Message == "" {
++				t.Fatalf("cycle 1 low condition = %+v, want False/%s with non-empty message",
++					lowC1.cond, kueue.WorkloadQuotaReservedReasonWaitingForQuota)
++			}
++			preemptorWrites1 := f.statusWriteCount("preemptor")
++			lowWrites1 := f.statusWriteCount("low")
++			if preemptorWrites1 != 1 || lowWrites1 != 1 {
++				t.Fatalf("cycle 1 status writes = (preemptor=%d, low=%d), want (1, 1)", preemptorWrites1, lowWrites1)
++			}
++
++			// Two consecutive parked cycles triggered by wakes (with advancing clock)
++			// must produce identical conditions and issue zero status writes.
++			for cycle := 2; cycle <= 3; cycle++ {
++				f.clock.Step(time.Minute)
++				f.qManager.WakeParked()
++				if !c.step(time.Second) {
++					t.Fatalf("cycle %d did not run after WakeParked", cycle)
++				}
++				for wlName, want := range map[string]snapshot{"preemptor": preemptorC1, "low": lowC1} {
++					got := capture(wlName)
++					if got.cond != want.cond {
++						t.Errorf("cycle %d %s condition changed:\ngot:  %+v\nwant: %+v", cycle, wlName, got.cond, want.cond)
++					}
++					if got.rv != want.rv {
++						t.Errorf("cycle %d %s ResourceVersion changed from %q to %q", cycle, wlName, want.rv, got.rv)
++					}
++					if gotWrites := f.statusWriteCount(wlName); gotWrites != 1 {
++						t.Errorf("cycle %d %s status writes = %d, want 1 (no-op patch on subsequent parked cycles)", cycle, wlName, gotWrites)
++					}
++				}
++			}
++		})
++	}
++}
 diff --git a/test/integration/singlecluster/tas/tas_residual_wait_parking_test.go b/test/integration/singlecluster/tas/tas_residual_wait_parking_test.go
 new file mode 100644
-index 0000000..e4ecd95
+index 0000000..9abf48f
 --- /dev/null
 +++ b/test/integration/singlecluster/tas/tas_residual_wait_parking_test.go
 @@ -0,0 +1,329 @@
@@ -2267,7 +2669,7 @@ index 0000000..e4ecd95
 +			}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
 +			behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, victimPod, true)
 +
-+			// Must be admitted promptly before the 2s recheck timer via the coalesced Pod-freed wake.
++			// Must be admitted promptly before the 2s recheck timer via the throttled Pod-freed wake.
 +			gomega.Eventually(func(g gomega.Gomega) {
 +				g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(preemptor), preemptor)).To(gomega.Succeed())
 +				g.Expect(workload.IsAdmitted(preemptor)).To(gomega.BeTrue())

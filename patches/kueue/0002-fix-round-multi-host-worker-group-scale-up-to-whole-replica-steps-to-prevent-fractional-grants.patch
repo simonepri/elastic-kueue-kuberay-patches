@@ -11,7 +11,7 @@ Enforce whole-replica step increments during partial scale-up for workloads impl
 ---
 diff --git a/pkg/constants/podset_steps.go b/pkg/constants/podset_steps.go
 new file mode 100644
-index 000000000..c7327a379
+index 00000000..c7327a37
 --- /dev/null
 +++ b/pkg/constants/podset_steps.go
 @@ -0,0 +1,24 @@
@@ -40,14 +40,20 @@ index 000000000..c7327a379
 +	PodSetCountStepsAnnotation = "kueue.x-k8s.io/podset-count-steps"
 +)
 diff --git a/pkg/controller/elasticjobs/elastic_job_ungater.go b/pkg/controller/elasticjobs/elastic_job_ungater.go
-index c8b46a953..b51bdd768 100644
+index b2c0bd37..76318943 100644
 --- a/pkg/controller/elasticjobs/elastic_job_ungater.go
 +++ b/pkg/controller/elasticjobs/elastic_job_ungater.go
-@@ -322,2 +322,3 @@ func (r *elasticJobUngater) podsToUngate(ctx context.Context, wl *kueue.Workload
+@@ -318,6 +318,7 @@ func (r *elasticJobUngater) podsToUngate(ctx context.Context, wl *kueue.Workload
+ 	}
+ 
  	granted := workload.ExtractGrantedPodSetCounts(wl)
 +	steps := workload.PodSetCountSteps(wl)
  	var gated []*corev1.Pod
-@@ -335,5 +336,9 @@ func (r *elasticJobUngater) podsToUngate(ctx context.Context, wl *kueue.Workload
+ 	for ps, candidates := range gatedPerPodSet {
+ 		// While a partial-preemption request is in flight, cap ungating at the target so Pods
+@@ -331,9 +332,13 @@ func (r *elasticJobUngater) podsToUngate(ctx context.Context, wl *kueue.Workload
+ 		room := ungateCap - ungatedPerPodSet[ps]
+ 		var toUngate []*corev1.Pod
  		if room > 0 {
 -			toUngate = sortCandidates(log, candidates, wl, ps)
 -			if int32(len(candidates)) > room {
@@ -60,9 +66,11 @@ index c8b46a953..b51bdd768 100644
 +					toUngate = toUngate[:room]
 +				}
  			}
+ 		}
+ 		log.V(4).Info("Elastic ungating quota accounting for PodSet",
 diff --git a/pkg/controller/elasticjobs/ungate_whole_groups.go b/pkg/controller/elasticjobs/ungate_whole_groups.go
 new file mode 100644
-index 000000000..f68380762
+index 00000000..f6838076
 --- /dev/null
 +++ b/pkg/controller/elasticjobs/ungate_whole_groups.go
 @@ -0,0 +1,83 @@
@@ -151,7 +159,7 @@ index 000000000..f68380762
 +}
 diff --git a/pkg/controller/jobframework/podset_steps.go b/pkg/controller/jobframework/podset_steps.go
 new file mode 100644
-index 000000000..fe5dea3dc
+index 00000000..fe5dea3d
 --- /dev/null
 +++ b/pkg/controller/jobframework/podset_steps.go
 @@ -0,0 +1,71 @@
@@ -227,22 +235,31 @@ index 000000000..fe5dea3dc
 +	return workloadslicing.WithPodSetCountSteps(steps)
 +}
 diff --git a/pkg/controller/jobframework/reconciler.go b/pkg/controller/jobframework/reconciler.go
-index 54a0f8c58..954b77e80 100644
+index 5511bbc8..10f7d2c3 100644
 --- a/pkg/controller/jobframework/reconciler.go
 +++ b/pkg/controller/jobframework/reconciler.go
-@@ -1408,3 +1408,3 @@ func (r *JobReconciler) ensureOneWorkload(ctx context.Context, job GenericJob, o
- 		// and the workload will fall back to being processed by the original ensureOneWorkload function.
--		wl, compatible, err := r.workloadSlices.EnsureWorkloadSlices(ctx, podSets, object, job.GVK())
-+		wl, compatible, err := r.workloadSlices.EnsureWorkloadSlices(ctx, podSets, object, job.GVK(), podSetCountStepsOption(job))
- 		if err != nil {
-@@ -2241,4 +2241,5 @@ func ConstructWorkload(ctx context.Context, c client.Client, job GenericJob, lab
+@@ -1408,7 +1408,7 @@ func (r *JobReconciler) ensureWorkloadSlices(ctx context.Context, job GenericJob
+ 	// Workload slices allow modifications only to PodSet.Count.
+ 	// Any other changes will result in the slice being marked as incompatible,
+ 	// and the caller will fall back to ensureMatchingWorkload.
+-	wl, compatible, err := r.workloadSlices.EnsureWorkloadSlices(ctx, podSets, jobObj, job.GVK())
++	wl, compatible, err := r.workloadSlices.EnsureWorkloadSlices(ctx, podSets, jobObj, job.GVK(), podSetCountStepsOption(job))
+ 	if err != nil {
+ 		return nil, true, err
+ 	}
+@@ -2314,14 +2314,21 @@ func ConstructWorkload(ctx context.Context, c client.Client, job GenericJob, lab
+ 		return nil, err
+ 	}
  	extra := ""
 +	var previous *kueue.Workload
  	if ElasticPartialScaleUpEnabled(job) {
 -		extra, err = prepareWorkloadSliceForScaleUp(ctx, c, job, podSets)
 +		extra, previous, err = prepareWorkloadSliceForScaleUp(ctx, c, job, podSets)
  		if err != nil {
-@@ -2249,2 +2250,8 @@ func ConstructWorkload(ctx context.Context, c client.Client, job GenericJob, lab
+ 			return nil, err
+ 		}
+ 	}
+ 
  	wl := NewWorkload(newWorkloadName(job, extra), object, podSets, labelKeysToCopy, annotationsToCopy)
 +	applyPodSetCountSteps(job, wl)
 +	if !features.Enabled(features.ElasticJobsViaWorkloadSlicesWholeReplicaSteps) && previous != nil {
@@ -251,30 +268,46 @@ index 54a0f8c58..954b77e80 100644
 +		}
 +	}
  	if wl.Labels == nil {
-@@ -2267,3 +2274,3 @@ func ConstructWorkload(ctx context.Context, c client.Client, job GenericJob, lab
+ 		wl.Labels = make(map[string]string)
+ 	}
+@@ -2340,11 +2347,11 @@ func ConstructWorkload(ctx context.Context, c client.Client, job GenericJob, lab
+ 	return wl, nil
+ }
  
 -func prepareWorkloadSliceForScaleUp(ctx context.Context, c client.Client, job GenericJob, podSets []kueue.PodSet) (string, error) {
 +func prepareWorkloadSliceForScaleUp(ctx context.Context, c client.Client, job GenericJob, podSets []kueue.PodSet) (string, *kueue.Workload, error) {
  	object := job.Object()
-@@ -2271,3 +2278,3 @@ func prepareWorkloadSliceForScaleUp(ctx context.Context, c client.Client, job Ge
+ 	prevWl, err := workloadslicing.FindLatestActiveWorkload(ctx, c, object, job.GVK())
  	if err != nil {
 -		return "", err
 +		return "", nil, err
  	}
-@@ -2308,3 +2315,3 @@ func prepareWorkloadSliceForScaleUp(ctx context.Context, c client.Client, job Ge
+ 	extra := ""
+ 	if prevWl != nil {
+@@ -2381,7 +2388,7 @@ func prepareWorkloadSliceForScaleUp(ctx context.Context, c client.Client, job Ge
+ 			extra = fmt.Sprintf("%s-%d", extra, admitted)
+ 		}
  	}
 -	return extra, nil
 +	return extra, prevWl, nil
  }
+ 
+ // prepareWorkloadSlice adds necessary workload slice annotations.
 diff --git a/pkg/controller/jobs/raycluster/common.go b/pkg/controller/jobs/raycluster/common.go
-index 84d3e7042..74dca2fe5 100644
+index 80c3b7f3..6bb503cd 100644
 --- a/pkg/controller/jobs/raycluster/common.go
 +++ b/pkg/controller/jobs/raycluster/common.go
-@@ -53,2 +53,3 @@ import (
+@@ -51,6 +51,7 @@ import (
+ 	"sigs.k8s.io/kueue/pkg/util/equality"
+ 	utilpodset "sigs.k8s.io/kueue/pkg/util/podset"
  	utilresource "sigs.k8s.io/kueue/pkg/util/resource"
 +	"sigs.k8s.io/kueue/pkg/workload"
  	"sigs.k8s.io/kueue/pkg/workloadslicing"
-@@ -101,2 +102,17 @@ func effectiveWorkerCount(wgs *rayv1.WorkerGroupSpec) int32 {
+ )
+ 
+@@ -99,6 +100,21 @@ func effectiveWorkerCount(wgs *rayv1.WorkerGroupSpec) int32 {
+ 	return replicas * max(wgs.NumOfHosts, 1)
+ }
  
 +// PodSetCountSteps implements jobframework.JobWithPodSetCountSteps. A replica is the unit
 +// KubeRay creates and deletes, so a worker group changes by numOfHosts pods.
@@ -292,37 +325,55 @@ index 84d3e7042..74dca2fe5 100644
 +}
 +
  // BuildPodSets builds PodSets from RayClusterSpec.
+ func BuildPodSets(rayClusterSpec *rayv1.RayClusterSpec, annotations map[string]string) ([]kueue.PodSet, error) {
+ 	podSets := make([]kueue.PodSet, 0)
 diff --git a/pkg/controller/jobs/raycluster/raycluster_controller.go b/pkg/controller/jobs/raycluster/raycluster_controller.go
-index f057ecccf..edfc2fec8 100644
+index f057eccc..edfc2fec 100644
 --- a/pkg/controller/jobs/raycluster/raycluster_controller.go
 +++ b/pkg/controller/jobs/raycluster/raycluster_controller.go
-@@ -85,2 +85,3 @@ var _ jobframework.JobWithCustomEquivalenceOptions = (*RayCluster)(nil)
+@@ -83,6 +83,7 @@ var _ jobframework.GenericJob = (*RayCluster)(nil)
+ var _ jobframework.JobWithManagedBy = (*RayCluster)(nil)
+ var _ jobframework.JobWithCustomEquivalenceOptions = (*RayCluster)(nil)
  var _ jobframework.JobWithPartialPreemption = (*RayCluster)(nil)
 +var _ jobframework.JobWithPodSetCountSteps = (*RayCluster)(nil)
  
+ func (j *RayCluster) CustomEquivalenceOptions(_ context.Context, _ client.Client, _ *kueue.Workload) []equality.ComparePodSetsOption {
+ 	return EquivalenceOptions()
 diff --git a/pkg/features/kube_features.go b/pkg/features/kube_features.go
-index ee2dc0ba4..ed7b9bc8b 100644
+index f68a2252..9bac60b3 100644
 --- a/pkg/features/kube_features.go
 +++ b/pkg/features/kube_features.go
-@@ -30,2 +30,5 @@ import (
+@@ -28,6 +28,9 @@ import (
+ )
+ 
  const (
 +	// ElasticJobsViaWorkloadSlicesWholeReplicaSteps keeps multi-host elastic scale-up in whole replica groups.
 +	ElasticJobsViaWorkloadSlicesWholeReplicaSteps featuregate.Feature = "ElasticJobsViaWorkloadSlicesWholeReplicaSteps"
 +
  	// ElasticJobsViaWorkloadSlicesMinCountSync updates minimum counts on pending elastic slices.
-@@ -1120,2 +1123,3 @@ func init() {
+ 	ElasticJobsViaWorkloadSlicesMinCountSync featuregate.Feature = "ElasticJobsViaWorkloadSlicesMinCountSync"
+ 
+@@ -1144,6 +1147,7 @@ func init() {
+ // older configs fail validation merely because they disabled TAS or failed-node
+ // replacement.
  var defaultFeatureGateDependencies = map[featuregate.Feature][]featuregate.Feature{
 +	ElasticJobsViaWorkloadSlicesWholeReplicaSteps:       {ElasticJobsViaWorkloadSlicesWithPartialReplicaScaleUp},
  	ElasticJobsViaWorkloadSlicesMinCountSync:            {ElasticJobsViaWorkloadSlices},
-@@ -1169,3 +1173,4 @@ var defaultFeatureGateDependencies = map[featuregate.Feature][]featuregate.Featu
+ 	TASResidualPodAccounting:                            {TopologyAwareScheduling},
+ 	DQOLocalCapacityProvider:                            {DynamicQuotaOrchestration},
+@@ -1193,7 +1197,8 @@ var defaultFeatureGateDependencies = map[featuregate.Feature][]featuregate.Featu
+ // Entries are separated from each other with blank lines to avoid sweeping gofmt changes
+ // when adding or removing one entry.
  var defaultVersionedFeatureGates = map[featuregate.Feature]featuregate.VersionedSpecs{
 -	ElasticJobsViaWorkloadSlicesMinCountSync: {{Version: version.MustParse("0.21"), Default: false, PreRelease: featuregate.Alpha}},
 +	ElasticJobsViaWorkloadSlicesWholeReplicaSteps: {{Version: version.MustParse("0.21"), Default: false, PreRelease: featuregate.Alpha}},
 +	ElasticJobsViaWorkloadSlicesMinCountSync:      {{Version: version.MustParse("0.21"), Default: false, PreRelease: featuregate.Alpha}},
  	PartialAdmission: {
+ 		{Version: version.MustParse("0.4"), Default: false, PreRelease: featuregate.Alpha},
+ 		{Version: version.MustParse("0.5"), Default: true, PreRelease: featuregate.Beta},
 diff --git a/pkg/scheduler/flavorassigner/podset_reducer_steps.go b/pkg/scheduler/flavorassigner/podset_reducer_steps.go
 new file mode 100644
-index 000000000..aed9f3ad7
+index 00000000..aed9f3ad
 --- /dev/null
 +++ b/pkg/scheduler/flavorassigner/podset_reducer_steps.go
 @@ -0,0 +1,96 @@
@@ -424,7 +475,7 @@ index 000000000..aed9f3ad7
 +}
 diff --git a/pkg/scheduler/partial_scale_up_steps.go b/pkg/scheduler/partial_scale_up_steps.go
 new file mode 100644
-index 000000000..2112c464d
+index 00000000..2112c464
 --- /dev/null
 +++ b/pkg/scheduler/partial_scale_up_steps.go
 @@ -0,0 +1,34 @@
@@ -463,17 +514,21 @@ index 000000000..2112c464d
 +	return workload.PodSetCountSteps(wl)
 +}
 diff --git a/pkg/scheduler/scheduler.go b/pkg/scheduler/scheduler.go
-index e3f7e1de4..3dfc90088 100644
+index dc2b2c8d..574a9977 100644
 --- a/pkg/scheduler/scheduler.go
 +++ b/pkg/scheduler/scheduler.go
-@@ -1882,3 +1882,3 @@ func (s *Scheduler) computeAssignmentPlan(ctx context.Context, log logr.Logger,
+@@ -1938,7 +1938,7 @@ func (s *Scheduler) computeAssignmentPlan(ctx context.Context, log logr.Logger,
+ 		// Only an admitted predecessor can already be running these PodSets. A predecessor
+ 		// that only holds quota may still be waiting for admission checks and needs the baseline back.
  		mustGrow := replaceableWorkloadSlice != nil && workload.IsAdmitted(replaceableWorkloadSlice.Obj)
 -		reducer := flavorassigner.NewOrderedPodSetReducer(effectiveReducerPodSets(wl.Obj.Spec.PodSets, replaceableWorkloadSlice, mustGrow), fitsFn)
 +		reducer := flavorassigner.NewSteppedPodSetReducer(effectiveReducerPodSets(wl.Obj.Spec.PodSets, replaceableWorkloadSlice, mustGrow), partialScaleUpSteps(wl.Obj), fitsFn)
  		if _, found := reducer.Reduce(mustGrow); found {
+ 			assignmentPlan = *bestPartialPlan
+ 		}
 diff --git a/pkg/workload/podset_steps.go b/pkg/workload/podset_steps.go
 new file mode 100644
-index 000000000..afa51acb9
+index 00000000..afa51acb
 --- /dev/null
 +++ b/pkg/workload/podset_steps.go
 @@ -0,0 +1,83 @@
@@ -561,28 +616,22 @@ index 000000000..afa51acb9
 +	wl.Annotations[constants.PodSetCountStepsAnnotation] = FormatPodSetCounts(steps)
 +}
 diff --git a/pkg/workloadslicing/manager.go b/pkg/workloadslicing/manager.go
-index baec8455f..442b372f5 100644
+index e3cb6cb1..321bb4ad 100644
 --- a/pkg/workloadslicing/manager.go
 +++ b/pkg/workloadslicing/manager.go
-@@ -56,3 +56,5 @@ func (r *Manager) EnsureWorkloadSlices(
+@@ -53,7 +53,9 @@ func (r *Manager) EnsureWorkloadSlices(
+ 	jobPodSets []kueue.PodSet,
+ 	jobObject client.Object,
  	jobObjectGVK schema.GroupVersionKind,
 +	opts ...EnsureOption,
  ) (*kueue.Workload, bool, error) {
 +	options := newEnsureOptions(opts)
  	jobPodSetsCounts := workload.ExtractPodSetCounts(jobPodSets)
-@@ -110,2 +112,7 @@ func (r *Manager) EnsureWorkloadSlices(
- 			}
-+			if options.apply(wl) {
-+				if err := r.Client.Update(ctx, wl); err != nil {
-+					return nil, true, fmt.Errorf("failed to update workload slice steps: %w", err)
-+				}
-+			}
- 			return wl, true, nil
-@@ -119,2 +126,3 @@ func (r *Manager) EnsureWorkloadSlices(
- 			syncInitialMinCounts(wl, jobPodSets)
-+			options.apply(wl)
- 			if err := r.Client.Update(ctx, wl); err != nil {
-@@ -137,2 +145,10 @@ func (r *Manager) EnsureWorkloadSlices(
+ 
+ 	workloads, err := FindNotFinishedWorkloads(ctx, r.Client, jobObject, jobObjectGVK)
+@@ -73,6 +75,13 @@ func (r *Manager) EnsureWorkloadSlices(
+ 	case 1:
+ 		wl = &workloads[0]
  	default:
 +		for i := range workloads {
 +			if options.apply(&workloads[i]) {
@@ -591,15 +640,50 @@ index baec8455f..442b372f5 100644
 +				}
 +			}
 +		}
+ 		if wl, err = normalizeActiveSlices(ctx, r.Client, r.Clock, workloads); err != nil || wl == nil {
+ 			return nil, true, err
+ 		}
+@@ -84,7 +93,7 @@ func (r *Manager) EnsureWorkloadSlices(
+ 		return nil, false, nil
+ 	}
+ 	if !jobPodSetsCounts.EqualTo(wlCounts) {
+-		wl, err = r.resizeExistingSlice(ctx, wl, wlCounts, jobPodSetsCounts, jobPodSets)
++		wl, err = r.resizeExistingSlice(ctx, wl, wlCounts, jobPodSetsCounts, jobPodSets, options)
+ 		return wl, true, err
+ 	}
+ 	// With several slices, normalizeActiveSlices first finishes the slices the
+@@ -99,6 +108,12 @@ func (r *Manager) EnsureWorkloadSlices(
+ 		return nil, true, nil
+ 	}
+ 
++	if options.apply(wl) {
++		if err := r.Client.Update(ctx, wl); err != nil {
++			return nil, true, fmt.Errorf("failed to update workload slice steps: %w", err)
++		}
++	}
 +
- 		selectedWorkload, err := normalizeActiveSlices(ctx, r.Client, r.Clock, workloads)
-@@ -158,2 +174,3 @@ func (r *Manager) EnsureWorkloadSlices(
- 			syncInitialMinCounts(selectedWorkload, jobPodSets)
-+			options.apply(selectedWorkload)
- 			if err := r.Client.Update(ctx, selectedWorkload); err != nil {
+ 	return wl, true, nil
+ }
+ 
+@@ -128,6 +143,7 @@ func (r *Manager) resizeExistingSlice(
+ 	wl *kueue.Workload,
+ 	wlCounts, jobCounts workload.PodSetsCounts,
+ 	jobPodSets []kueue.PodSet,
++	options ensureOptions,
+ ) (*kueue.Workload, error) {
+ 	// Allow updating the existing slice if:
+ 	// a. It hasn't been admitted (no quota reserved), or
+@@ -135,6 +151,7 @@ func (r *Manager) resizeExistingSlice(
+ 	if !workload.HasQuotaReservation(wl) || ScaledDown(wlCounts, jobCounts) {
+ 		workload.ApplyPodSetCounts(wl, jobCounts)
+ 		syncInitialMinCounts(wl, jobPodSets)
++		options.apply(wl)
+ 		if err := r.Client.Update(ctx, wl); err != nil {
+ 			return nil, fmt.Errorf("failed to update workload's pod set counts: %w", err)
+ 		}
 diff --git a/pkg/workloadslicing/podset_steps.go b/pkg/workloadslicing/podset_steps.go
 new file mode 100644
-index 000000000..5ca98c6fc
+index 00000000..5ca98c6f
 --- /dev/null
 +++ b/pkg/workloadslicing/podset_steps.go
 @@ -0,0 +1,72 @@
@@ -677,7 +761,7 @@ index 000000000..5ca98c6fc
 +}
 diff --git a/pkg/controller/elasticjobs/ungate_whole_groups_test.go b/pkg/controller/elasticjobs/ungate_whole_groups_test.go
 new file mode 100644
-index 000000000..3aeeaa276
+index 00000000..3aeeaa27
 --- /dev/null
 +++ b/pkg/controller/elasticjobs/ungate_whole_groups_test.go
 @@ -0,0 +1,179 @@
@@ -861,22 +945,30 @@ index 000000000..3aeeaa276
 +	return false
 +}
 diff --git a/pkg/controller/jobframework/reconciler_test.go b/pkg/controller/jobframework/reconciler_test.go
-index 4dc9ec2d0..8d328ef47 100644
+index 6e41bf07..eb35c2f3 100644
 --- a/pkg/controller/jobframework/reconciler_test.go
 +++ b/pkg/controller/jobframework/reconciler_test.go
-@@ -3551,2 +3551,3 @@ func TestConstructWorkloadForPartialScaleUp(t *testing.T) {
+@@ -3542,6 +3542,7 @@ func TestConstructWorkloadForPartialScaleUp(t *testing.T) {
+ 				Obj(),
+ 		).Obj(), now).
  		ControllerReference(gvk, "job-multi", "job-uid-multi").
 +		Annotation(kueueconstants.PodSetCountStepsAnnotation, "workers-spot=2").
  		Obj()
-@@ -3735,2 +3736,5 @@ func TestConstructWorkloadForPartialScaleUp(t *testing.T) {
+ 
+ 	cases := map[string]struct {
+@@ -3726,6 +3727,9 @@ func TestConstructWorkloadForPartialScaleUp(t *testing.T) {
+ 			if wl == nil {
+ 				t.Fatal("expected non-nil workload")
  			}
 +			if len(tc.existingObjects) > 0 && wl.Annotations[kueueconstants.PodSetCountStepsAnnotation] != "workers-spot=2" {
 +				t.Errorf("replacement lost existing whole replica steps: %v", wl.Annotations)
 +			}
  			if len(wl.Spec.PodSets) != len(tc.wantCounts) {
+ 				t.Fatalf("expected %d podsets, got %d", len(tc.wantCounts), len(wl.Spec.PodSets))
+ 			}
 diff --git a/pkg/controller/jobs/raycluster/podset_steps_gate_test.go b/pkg/controller/jobs/raycluster/podset_steps_gate_test.go
 new file mode 100644
-index 000000000..5060deeda
+index 00000000..5060deed
 --- /dev/null
 +++ b/pkg/controller/jobs/raycluster/podset_steps_gate_test.go
 @@ -0,0 +1,54 @@
@@ -935,10 +1027,12 @@ index 000000000..5060deeda
 +	}
 +}
 diff --git a/pkg/features/kube_features_test.go b/pkg/features/kube_features_test.go
-index 1d3f30981..0b6acc345 100644
+index 1d3f3098..0b6acc34 100644
 --- a/pkg/features/kube_features_test.go
 +++ b/pkg/features/kube_features_test.go
-@@ -285,2 +285,13 @@ func TestFeatureGateDependencies(t *testing.T) {
+@@ -283,6 +283,17 @@ func TestFeatureGateDependencies(t *testing.T) {
+ 			wantEnabled: map[featuregate.Feature]bool{ElasticJobsViaWorkloadSlicesMinCountSync: true},
+ 		},
  
 +		"ElasticJobsViaWorkloadSlicesWholeReplicaSteps: rejects missing ElasticJobsViaWorkloadSlicesWithPartialReplicaScaleUp": {
 +			feature: ElasticJobsViaWorkloadSlicesWholeReplicaSteps,
@@ -952,9 +1046,11 @@ index 1d3f30981..0b6acc345 100644
 +		},
 +
  		// AdmissionFairSharingAnchorAtQuotaReservation only does anything while AdmissionFairSharing
+ 		// is enabled, so the registry has to reject the combination rather than silently
+ 		// ignoring the anchor. Now that the anchor defaults to enabled, the dependency
 diff --git a/pkg/scheduler/flavorassigner/podset_reducer_steps_test.go b/pkg/scheduler/flavorassigner/podset_reducer_steps_test.go
 new file mode 100644
-index 000000000..d182e0270
+index 00000000..d182e027
 --- /dev/null
 +++ b/pkg/scheduler/flavorassigner/podset_reducer_steps_test.go
 @@ -0,0 +1,138 @@
@@ -1098,7 +1194,7 @@ index 000000000..d182e0270
 +}
 diff --git a/pkg/scheduler/partial_scale_up_steps_test.go b/pkg/scheduler/partial_scale_up_steps_test.go
 new file mode 100644
-index 000000000..fa93b37cf
+index 00000000..fa93b37c
 --- /dev/null
 +++ b/pkg/scheduler/partial_scale_up_steps_test.go
 @@ -0,0 +1,50 @@
@@ -1154,7 +1250,7 @@ index 000000000..fa93b37cf
 +}
 diff --git a/pkg/workload/podset_steps_test.go b/pkg/workload/podset_steps_test.go
 new file mode 100644
-index 000000000..53e0d4372
+index 00000000..53e0d437
 --- /dev/null
 +++ b/pkg/workload/podset_steps_test.go
 @@ -0,0 +1,96 @@
@@ -1256,7 +1352,7 @@ index 000000000..53e0d4372
 +}
 diff --git a/test/integration/singlecluster/controller/jobs/raycluster/raycluster_controller_multi_host_scaleup_test.go b/test/integration/singlecluster/controller/jobs/raycluster/raycluster_controller_multi_host_scaleup_test.go
 new file mode 100644
-index 000000000..7180ffdba
+index 00000000..7180ffdb
 --- /dev/null
 +++ b/test/integration/singlecluster/controller/jobs/raycluster/raycluster_controller_multi_host_scaleup_test.go
 @@ -0,0 +1,145 @@

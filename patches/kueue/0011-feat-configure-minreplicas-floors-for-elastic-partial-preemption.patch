@@ -10,7 +10,7 @@ Introduce the kueue.x-k8s.io/reclaim-min-counts annotation and JobWithReclaimMin
 ---
 diff --git a/pkg/constants/reclaim_floors.go b/pkg/constants/reclaim_floors.go
 new file mode 100644
-index 000000000..e50662be4
+index 00000000..e50662be
 --- /dev/null
 +++ b/pkg/constants/reclaim_floors.go
 @@ -0,0 +1,25 @@
@@ -41,7 +41,7 @@ index 000000000..e50662be4
 +)
 diff --git a/pkg/controller/jobframework/reclaim_floors.go b/pkg/controller/jobframework/reclaim_floors.go
 new file mode 100644
-index 000000000..940759f58
+index 00000000..940759f5
 --- /dev/null
 +++ b/pkg/controller/jobframework/reclaim_floors.go
 @@ -0,0 +1,67 @@
@@ -113,23 +113,33 @@ index 000000000..940759f58
 +	return workloadslicing.WithReclaimFloors(floors)
 +}
 diff --git a/pkg/controller/jobframework/reconciler.go b/pkg/controller/jobframework/reconciler.go
-index c212fac82..e7393a42c 100644
+index 8a33da27..90acf8fc 100644
 --- a/pkg/controller/jobframework/reconciler.go
 +++ b/pkg/controller/jobframework/reconciler.go
-@@ -1415,3 +1415,3 @@ func (r *JobReconciler) ensureOneWorkload(ctx context.Context, job GenericJob, o
- 		// and the workload will fall back to being processed by the original ensureOneWorkload function.
--		wl, compatible, err := r.workloadSlices.EnsureWorkloadSlices(ctx, podSets, object, job.GVK(), podSetCountStepsOption(job))
-+		wl, compatible, err := r.workloadSlices.EnsureWorkloadSlices(ctx, podSets, object, job.GVK(), podSetCountStepsOption(job), reclaimFloorsOption(job))
- 		if err != nil {
-@@ -2368,2 +2368,3 @@ func ConstructWorkload(ctx context.Context, c client.Client, job GenericJob, lab
+@@ -1415,7 +1415,7 @@ func (r *JobReconciler) ensureWorkloadSlices(ctx context.Context, job GenericJob
+ 	// Workload slices allow modifications only to PodSet.Count.
+ 	// Any other changes will result in the slice being marked as incompatible,
+ 	// and the caller will fall back to ensureMatchingWorkload.
+-	wl, compatible, err := r.workloadSlices.EnsureWorkloadSlices(ctx, podSets, jobObj, job.GVK(), podSetCountStepsOption(job))
++	wl, compatible, err := r.workloadSlices.EnsureWorkloadSlices(ctx, podSets, jobObj, job.GVK(), podSetCountStepsOption(job), reclaimFloorsOption(job))
+ 	if err != nil {
+ 		return nil, true, err
+ 	}
+@@ -2441,6 +2441,7 @@ func ConstructWorkload(ctx context.Context, c client.Client, job GenericJob, lab
+ 			metav1.SetMetaDataAnnotation(&wl.ObjectMeta, constants.PodSetCountStepsAnnotation, steps)
+ 		}
  	}
 +	applyReclaimFloors(job, wl)
  	if wl.Labels == nil {
+ 		wl.Labels = make(map[string]string)
+ 	}
 diff --git a/pkg/controller/jobs/raycluster/common.go b/pkg/controller/jobs/raycluster/common.go
-index 74dca2fe5..cdbedfd3b 100644
+index 6bb503cd..fa678bea 100644
 --- a/pkg/controller/jobs/raycluster/common.go
 +++ b/pkg/controller/jobs/raycluster/common.go
-@@ -102,2 +102,17 @@ func effectiveWorkerCount(wgs *rayv1.WorkerGroupSpec) int32 {
+@@ -100,6 +100,21 @@ func effectiveWorkerCount(wgs *rayv1.WorkerGroupSpec) int32 {
+ 	return replicas * max(wgs.NumOfHosts, 1)
+ }
  
 +// ReclaimMinCounts implements jobframework.JobWithReclaimMinCounts. Partial preemption may
 +// shrink a single-host worker group down to its minReplicas. A multi-host group has no
@@ -147,39 +157,57 @@ index 74dca2fe5..cdbedfd3b 100644
 +}
 +
  // PodSetCountSteps implements jobframework.JobWithPodSetCountSteps. A replica is the unit
-@@ -113,2 +128,6 @@ func (j *RayCluster) PodSetCountSteps() workload.PodSetsCounts {
+ // KubeRay creates and deletes, so a worker group changes by numOfHosts pods.
+ func (j *RayCluster) PodSetCountSteps() workload.PodSetsCounts {
+@@ -111,6 +126,10 @@ func (j *RayCluster) PodSetCountSteps() workload.PodSetsCounts {
+ 	return steps
+ }
  
 +func isSingleHost(wgs *rayv1.WorkerGroupSpec) bool {
 +	return max(wgs.NumOfHosts, 1) == 1
 +}
 +
  func hostsPerReplica(wgs *rayv1.WorkerGroupSpec) int32 {
+ 	return max(wgs.NumOfHosts, 1)
+ }
 diff --git a/pkg/controller/jobs/raycluster/raycluster_controller.go b/pkg/controller/jobs/raycluster/raycluster_controller.go
-index e4750c422..e8808c071 100644
+index e4750c42..e8808c07 100644
 --- a/pkg/controller/jobs/raycluster/raycluster_controller.go
 +++ b/pkg/controller/jobs/raycluster/raycluster_controller.go
-@@ -86,2 +86,3 @@ var _ jobframework.JobWithPartialPreemption = (*RayCluster)(nil)
+@@ -84,6 +84,7 @@ var _ jobframework.JobWithManagedBy = (*RayCluster)(nil)
+ var _ jobframework.JobWithCustomEquivalenceOptions = (*RayCluster)(nil)
+ var _ jobframework.JobWithPartialPreemption = (*RayCluster)(nil)
  var _ jobframework.JobWithPodSetCountSteps = (*RayCluster)(nil)
 +var _ jobframework.JobWithReclaimMinCounts = (*RayCluster)(nil)
  
+ func (j *RayCluster) CustomEquivalenceOptions(_ context.Context, _ client.Client, _ *kueue.Workload) []equality.ComparePodSetsOption {
+ 	return EquivalenceOptions()
 diff --git a/pkg/controller/jobs/rayjob/partial_stop.go b/pkg/controller/jobs/rayjob/partial_stop.go
-index 73e24316f..2ef84a807 100644
+index 73e24316..2ef84a80 100644
 --- a/pkg/controller/jobs/rayjob/partial_stop.go
 +++ b/pkg/controller/jobs/rayjob/partial_stop.go
-@@ -22,2 +22,3 @@ var (
+@@ -20,6 +20,7 @@ import (
+ var (
+ 	_ jobframework.JobWithPartialStop      = (*RayJob)(nil)
  	_ jobframework.JobWithPodSetCountSteps = (*RayJob)(nil)
 +	_ jobframework.JobWithReclaimMinCounts = (*RayJob)(nil)
  )
-@@ -36,2 +37,6 @@ func (j *RayJob) PodSetCountSteps() workload.PodSetsCounts {
+ 
+ func (j *RayJob) workerCluster() *raycluster.RayCluster {
+@@ -34,6 +35,10 @@ func (j *RayJob) PodSetCountSteps() workload.PodSetsCounts {
+ 	return j.workerCluster().PodSetCountSteps()
+ }
  
 +func (j *RayJob) ReclaimMinCounts() workload.PodSetsCounts {
 +	return j.workerCluster().ReclaimMinCounts()
 +}
 +
  // StopPartially preserves the head, submitter, and workers in other entries. With
+ // in-tree autoscaling, Kueue counts the RayJob's workers from its RayCluster, so the
+ // workers stop through that RayCluster, as for a RayCluster job; their replicas go
 diff --git a/pkg/workload/reclaim_floors.go b/pkg/workload/reclaim_floors.go
 new file mode 100644
-index 000000000..e03fda3d4
+index 00000000..e03fda3d
 --- /dev/null
 +++ b/pkg/workload/reclaim_floors.go
 @@ -0,0 +1,40 @@
@@ -224,41 +252,12 @@ index 000000000..e03fda3d4
 +	wl.Annotations[constants.ReclaimMinCountsAnnotation] = FormatPodSetCounts(counts)
 +}
 diff --git a/pkg/workloadslicing/manager.go b/pkg/workloadslicing/manager.go
-index f81f5f68a..908860ad9 100644
+index c0bb5b62..45cb86d2 100644
 --- a/pkg/workloadslicing/manager.go
 +++ b/pkg/workloadslicing/manager.go
-@@ -99,2 +99,9 @@ func (r *Manager) EnsureWorkloadSlices(
- 
-+		isScaleDown := !jobPodSetsCounts.EqualTo(wlPodSetsCounts) && (!workload.HasQuotaReservation(wl) || ScaledDown(wlPodSetsCounts, jobPodSetsCounts))
-+		if !isScaleDown {
-+			if err := r.refreshFloors(ctx, workloads, options); err != nil {
-+				return nil, true, err
-+			}
-+		}
-+
- 		// If counts match, return the existing workload slice or nil if the workload was partially admitted.
-@@ -113,7 +120,2 @@ func (r *Manager) EnsureWorkloadSlices(
- 			}
--			if options.apply(wl) {
--				if err := r.Client.Update(ctx, wl); err != nil {
--					return nil, true, fmt.Errorf("failed to update workload slice steps: %w", err)
--				}
--			}
- 			return wl, true, nil
-@@ -124,3 +126,3 @@ func (r *Manager) EnsureWorkloadSlices(
- 		// b. It's a scale-down event.
--		if !workload.HasQuotaReservation(wl) || ScaledDown(wlPodSetsCounts, jobPodSetsCounts) {
-+		if isScaleDown {
- 			if reachesPendingTargets(wl, jobPodSetsCounts) {
-@@ -130,2 +132,7 @@ func (r *Manager) EnsureWorkloadSlices(
- 			if reclaim.keepsSlice(wlPodSetsCounts, jobPodSetsCounts) {
-+				if options.apply(wl) {
-+					if err := r.Client.Update(ctx, wl); err != nil {
-+						return nil, true, fmt.Errorf("failed to update workload slice steps: %w", err)
-+					}
-+				}
- 				return wl, true, nil
-@@ -157,10 +164,2 @@ func (r *Manager) EnsureWorkloadSlices(
+@@ -75,16 +75,13 @@ func (r *Manager) EnsureWorkloadSlices(
+ 	case 1:
+ 		wl = &workloads[0]
  	default:
 -		for i := range workloads {
 -			if options.apply(&workloads[i]) {
@@ -267,32 +266,29 @@ index f81f5f68a..908860ad9 100644
 -				}
 -			}
 -		}
--
- 		selectedWorkload, err := normalizeActiveSlices(ctx, r.Client, r.Clock, workloads)
-@@ -173,3 +172,22 @@ func (r *Manager) EnsureWorkloadSlices(
- 
-+		selectedCounts := workload.ExtractPodSetCountsFromWorkload(selectedWorkload)
+ 		if wl, err = normalizeActiveSlices(ctx, r.Client, r.Clock, workloads); err != nil || wl == nil {
+ 			return nil, true, err
+ 		}
++		selectedCounts := workload.ExtractPodSetCountsFromWorkload(wl)
 +		if !jobPodSetsCounts.HasSamePodSetKeys(selectedCounts) {
 +			return nil, false, nil
 +		}
-+
  		latestWithQuotaReservation, pendingReplacement, _, _ := ClassifySlices(workloads)
-+		var scaleDownTarget *kueue.Workload
-+		if latestWithQuotaReservation != nil && workload.IsPartiallyPreempted(latestWithQuotaReservation) {
-+			targetCounts := workload.ExtractPodSetCountsFromWorkload(latestWithQuotaReservation)
-+			if ScaledDown(targetCounts, jobPodSetsCounts) {
-+				scaleDownTarget = latestWithQuotaReservation
-+			}
-+		} else if !jobPodSetsCounts.EqualTo(selectedCounts) && (!workload.HasQuotaReservation(selectedWorkload) || ScaledDown(selectedCounts, jobPodSetsCounts)) {
-+			scaleDownTarget = selectedWorkload
-+		}
-+
-+		if err := r.refreshFloors(ctx, workloads, options, scaleDownTarget); err != nil {
-+			return nil, true, err
-+		}
-+
  		if latestWithQuotaReservation != nil && workload.IsPartiallyPreempted(latestWithQuotaReservation) {
-@@ -192,2 +210,7 @@ func (r *Manager) EnsureWorkloadSlices(
+ 			targetWorkload := latestWithQuotaReservation
+@@ -93,6 +90,9 @@ func (r *Manager) EnsureWorkloadSlices(
+ 				return nil, false, nil
+ 			}
+ 			if ScaledDown(targetCounts, jobPodSetsCounts) {
++				if err := r.refreshFloors(ctx, workloads, options, targetWorkload); err != nil {
++					return nil, true, err
++				}
+ 				if reachesPendingTargets(targetWorkload, jobPodSetsCounts) {
+ 					return targetWorkload, true, nil
+ 				}
+@@ -104,6 +104,11 @@ func (r *Manager) EnsureWorkloadSlices(
+ 				}
+ 				reclaim := newReclaimScaleDown(targetWorkload, jobPodSetsCounts)
  				if reclaim.keepsSlice(targetCounts, jobPodSetsCounts) {
 +					if options.apply(targetWorkload) {
 +						if err := r.Client.Update(ctx, targetWorkload); err != nil {
@@ -300,24 +296,50 @@ index f81f5f68a..908860ad9 100644
 +						}
 +					}
  					return targetWorkload, true, nil
-@@ -208,8 +231,2 @@ func (r *Manager) EnsureWorkloadSlices(
+ 				}
+ 				workload.ApplyPodSetCounts(targetWorkload, jobPodSetsCounts)
+@@ -126,6 +131,13 @@ func (r *Manager) EnsureWorkloadSlices(
+ 	if !jobPodSetsCounts.HasSamePodSetKeys(wlCounts) {
+ 		return nil, false, nil
+ 	}
++	var scaleDownTarget *kueue.Workload
++	if !jobPodSetsCounts.EqualTo(wlCounts) && (!workload.HasQuotaReservation(wl) || ScaledDown(wlCounts, jobPodSetsCounts)) {
++		scaleDownTarget = wl
++	}
++	if err := r.refreshFloors(ctx, workloads, options, scaleDownTarget); err != nil {
++		return nil, true, err
++	}
+ 	if !jobPodSetsCounts.EqualTo(wlCounts) {
+ 		wl, err = r.resizeExistingSlice(ctx, wl, wlCounts, jobPodSetsCounts, jobPodSets, options)
+ 		return wl, true, err
+@@ -142,12 +154,6 @@ func (r *Manager) EnsureWorkloadSlices(
+ 		return nil, true, nil
+ 	}
  
--		selectedCounts := workload.ExtractPodSetCountsFromWorkload(selectedWorkload)
--
--		if !jobPodSetsCounts.HasSamePodSetKeys(selectedCounts) {
--			return nil, false, nil
+-	if options.apply(wl) {
+-		if err := r.Client.Update(ctx, wl); err != nil {
+-			return nil, true, fmt.Errorf("failed to update workload slice steps: %w", err)
 -		}
+-	}
 -
- 		if jobPodSetsCounts.EqualTo(selectedCounts) {
-@@ -224,2 +241,7 @@ func (r *Manager) EnsureWorkloadSlices(
- 			if reclaim.keepsSlice(selectedCounts, jobPodSetsCounts) {
-+				if options.apply(selectedWorkload) {
-+					if err := r.Client.Update(ctx, selectedWorkload); err != nil {
-+						return nil, true, fmt.Errorf("failed to update workload pod set counts: %w", err)
-+					}
+ 	return wl, true, nil
+ }
+ 
+@@ -188,6 +194,11 @@ func (r *Manager) resizeExistingSlice(
+ 		}
+ 		reclaim := newReclaimScaleDown(wl, jobCounts)
+ 		if reclaim.keepsSlice(wlCounts, jobCounts) {
++			if options.apply(wl) {
++				if err := r.Client.Update(ctx, wl); err != nil {
++					return nil, fmt.Errorf("failed to update workload slice steps: %w", err)
 +				}
- 				return selectedWorkload, true, nil
-@@ -251 +273,21 @@ func (r *Manager) EnsureWorkloadSlices(
++			}
+ 			return wl, nil
+ 		}
+ 		workload.ApplyPodSetCounts(wl, jobCounts)
+@@ -220,3 +231,23 @@ func isPartiallyAdmitted(wl *kueue.Workload, counts workload.PodSetsCounts) bool
+ 	return workload.IsAdmitted(wl) &&
+ 		slices.ContainsFunc(wl.Status.Admission.PodSetAssignments, func(psa kueue.PodSetAssignment) bool { return counts[psa.Name] > *psa.Count })
  }
 +
 +// refreshFloors brings the reclaim floor and step annotations of every slice up to the
@@ -325,7 +347,7 @@ index f81f5f68a..908860ad9 100644
 +func (r *Manager) refreshFloors(ctx context.Context, active []kueue.Workload, options ensureOptions, skip ...*kueue.Workload) error {
 +	for i := range active {
 +		wl := &active[i]
-+		if workloadfinish.IsFinished(wl) {
++		if workload.IsFinished(wl) {
 +			continue
 +		}
 +		if slices.ContainsFunc(skip, func(s *kueue.Workload) bool { return s != nil && workload.Key(s) == workload.Key(wl) }) {
@@ -340,10 +362,12 @@ index f81f5f68a..908860ad9 100644
 +	return nil
 +}
 diff --git a/pkg/workloadslicing/podset_steps.go b/pkg/workloadslicing/podset_steps.go
-index 5ca98c6fc..75a0b7a6e 100644
+index 5ca98c6f..75a0b7a6 100644
 --- a/pkg/workloadslicing/podset_steps.go
 +++ b/pkg/workloadslicing/podset_steps.go
-@@ -28,4 +28,6 @@ type EnsureOption func(*ensureOptions)
+@@ -26,8 +26,10 @@ import (
+ type EnsureOption func(*ensureOptions)
+ 
  type ensureOptions struct {
 -	steps        workload.PodSetsCounts
 -	refreshSteps bool
@@ -352,7 +376,11 @@ index 5ca98c6fc..75a0b7a6e 100644
 +	floors        workload.PodSetsCounts
 +	refreshFloors bool
  }
-@@ -51,22 +53,34 @@ func newEnsureOptions(opts []EnsureOption) ensureOptions {
+ 
+ // WithPodSetCountSteps makes EnsureWorkloadSlices write the job's count steps
+@@ -49,24 +51,36 @@ func newEnsureOptions(opts []EnsureOption) ensureOptions {
+ }
+ 
  func (o *ensureOptions) apply(wl *kueue.Workload) bool {
 -	if !o.refreshSteps {
 -		return false
@@ -406,7 +434,7 @@ index 5ca98c6fc..75a0b7a6e 100644
  }
 diff --git a/pkg/workloadslicing/reclaim_floors.go b/pkg/workloadslicing/reclaim_floors.go
 new file mode 100644
-index 000000000..05e058f88
+index 00000000..05e058f8
 --- /dev/null
 +++ b/pkg/workloadslicing/reclaim_floors.go
 @@ -0,0 +1,46 @@
@@ -458,7 +486,7 @@ index 000000000..05e058f88
 +}
 diff --git a/pkg/controller/jobs/raycluster/reclaim_floors_external_test.go b/pkg/controller/jobs/raycluster/reclaim_floors_external_test.go
 new file mode 100644
-index 000000000..8fb04e5f8
+index 00000000..8fb04e5f
 --- /dev/null
 +++ b/pkg/controller/jobs/raycluster/reclaim_floors_external_test.go
 @@ -0,0 +1,38 @@
@@ -502,7 +530,7 @@ index 000000000..8fb04e5f8
 +}
 diff --git a/pkg/controller/jobs/raycluster/reclaim_floors_test.go b/pkg/controller/jobs/raycluster/reclaim_floors_test.go
 new file mode 100644
-index 000000000..90425dc89
+index 00000000..90425dc8
 --- /dev/null
 +++ b/pkg/controller/jobs/raycluster/reclaim_floors_test.go
 @@ -0,0 +1,118 @@
@@ -625,10 +653,12 @@ index 000000000..90425dc89
 +	}
 +}
 diff --git a/pkg/controller/jobs/rayjob/partial_stop_test.go b/pkg/controller/jobs/rayjob/partial_stop_test.go
-index 9c49af493..157bb10db 100644
+index 9c49af49..157bb10d 100644
 --- a/pkg/controller/jobs/rayjob/partial_stop_test.go
 +++ b/pkg/controller/jobs/rayjob/partial_stop_test.go
-@@ -30,2 +30,9 @@ func TestReclaimRayJobWorkers(t *testing.T) {
+@@ -28,6 +28,13 @@ func TestReclaimRayJobWorkers(t *testing.T) {
+ 	if got := job.PodSetCountSteps(); !reflect.DeepEqual(got, workload.PodSetsCounts{"workers": 2}) {
+ 		t.Fatalf("steps=%v", got)
  	}
 +	if got := job.ReclaimMinCounts(); !reflect.DeepEqual(got, workload.PodSetsCounts{}) {
 +		t.Fatalf("floors for multi-host=%v, want empty", got)
@@ -638,9 +668,11 @@ index 9c49af493..157bb10db 100644
 +		t.Fatalf("floors for single-host=%v, want workers=2", got)
 +	}
  	wl := api.MakeWorkload("slice", "ns").Obj()
+ 	objs := []client.Object{}
+ 	for name, entry := range map[string]string{"a": "workers", "b": "workers--2", "head": "head", "submitter": "submitter"} {
 diff --git a/pkg/workload/reclaim_floors_test.go b/pkg/workload/reclaim_floors_test.go
 new file mode 100644
-index 000000000..6c9a85422
+index 00000000..6c9a8542
 --- /dev/null
 +++ b/pkg/workload/reclaim_floors_test.go
 @@ -0,0 +1,69 @@
@@ -715,7 +747,7 @@ index 000000000..6c9a85422
 +}
 diff --git a/pkg/workloadslicing/reclaim_floors_test.go b/pkg/workloadslicing/reclaim_floors_test.go
 new file mode 100644
-index 000000000..47a45d275
+index 00000000..47a45d27
 --- /dev/null
 +++ b/pkg/workloadslicing/reclaim_floors_test.go
 @@ -0,0 +1,242 @@
@@ -963,7 +995,7 @@ index 000000000..47a45d275
 +}
 diff --git a/test/integration/singlecluster/controller/jobs/raycluster/raycluster_controller_reclaim_floors_test.go b/test/integration/singlecluster/controller/jobs/raycluster/raycluster_controller_reclaim_floors_test.go
 new file mode 100644
-index 000000000..8d080d979
+index 00000000..8d080d97
 --- /dev/null
 +++ b/test/integration/singlecluster/controller/jobs/raycluster/raycluster_controller_reclaim_floors_test.go
 @@ -0,0 +1,196 @@

@@ -9,7 +9,7 @@ Port https://github.com/kubernetes-sigs/kueue/pull/18005 at 070417efd4237d524ea3
 ---
 diff --git a/pkg/controller/jobframework/pending_stop.go b/pkg/controller/jobframework/pending_stop.go
 new file mode 100644
-index 0000000..22521be
+index 00000000..22521be7
 --- /dev/null
 +++ b/pkg/controller/jobframework/pending_stop.go
 @@ -0,0 +1,69 @@
@@ -83,20 +83,20 @@ index 0000000..22521be
 +	return false, ctrl.Result{}, nil
 +}
 diff --git a/pkg/controller/jobframework/reconciler.go b/pkg/controller/jobframework/reconciler.go
-index 735d31a..1d8c607 100644
+index e0567a7a..df39fb63 100644
 --- a/pkg/controller/jobframework/reconciler.go
 +++ b/pkg/controller/jobframework/reconciler.go
-@@ -455,6 +455,9 @@ func (r *JobReconciler) ReconcileGenericJob(ctx context.Context, req ctrl.Reques
+@@ -453,6 +453,9 @@ func (r *JobReconciler) ReconcileGenericJob(ctx context.Context, req ctrl.Reques
  
  	// Attempt to retrieve an existing workload (if any) for this job.
- 	wl, err := r.ensureOneWorkload(ctx, job, object)
+ 	wl, err := r.ensureOneWorkload(ctx, job)
 +	if errors.Is(err, errReconcileAfterPendingStop) {
 +		return ctrl.Result{RequeueAfter: pendingStopRequeue}, nil
 +	}
  	if err != nil {
  		return ctrl.Result{}, err
  	}
-@@ -520,6 +523,10 @@ func (r *JobReconciler) ReconcileGenericJob(ctx context.Context, req ctrl.Reques
+@@ -510,6 +513,10 @@ func (r *JobReconciler) ReconcileGenericJob(ctx context.Context, req ctrl.Reques
  		return result, err
  	}
  
@@ -107,7 +107,7 @@ index 735d31a..1d8c607 100644
  	if job.IsSuspended() {
  		return r.reconcileSuspendedJob(ctx, job, wl)
  	}
-@@ -708,6 +715,14 @@ func (r *JobReconciler) reconcileDeletedWorkload(ctx context.Context, job Generi
+@@ -698,6 +705,14 @@ func (r *JobReconciler) reconcileDeletedWorkload(ctx context.Context, job Generi
  		if err := r.stopJob(ctx, job, wl, StopReasonWorkloadDeleted, "Workload is deleted"); err != nil {
  			return true, ctrl.Result{}, fmt.Errorf("suspending job with deleted Workload: %w", err)
  		}
@@ -122,21 +122,21 @@ index 735d31a..1d8c607 100644
  		return true, ctrl.Result{}, workload.RemoveFinalizer(ctx, r.client, wl)
  	}
  	return false, ctrl.Result{}, nil
-@@ -1473,9 +1488,13 @@ func (r *JobReconciler) ensureOneWorkload(ctx context.Context, job GenericJob, o
- 			} else {
- 				msg = "No matching Workload; restoring pod templates according to existent Workload"
- 			}
-+			pendingStop := isStopPending(job)
- 			if err := r.stopJob(ctx, job, w, StopReasonNoMatchingWorkload, msg); err != nil {
- 				return nil, fmt.Errorf("stopping job with no matching workload: %w", err)
- 			}
-+			if pendingStop || (w != nil && isStopPending(job)) {
-+				return nil, errReconcileAfterPendingStop
-+			}
- 		}
+@@ -1544,9 +1559,13 @@ func (r *JobReconciler) stopJobWithoutMatchingWorkload(ctx context.Context, job
+ 		msg = "No matching Workload; restoring pod templates according to existent Workload"
  	}
  
-@@ -2005,7 +2024,7 @@ func EquivalentToWorkload(ctx context.Context, c client.Client, job GenericJob,
++	pendingStop := isStopPending(job)
+ 	if err := r.stopJob(ctx, job, w, StopReasonNoMatchingWorkload, msg); err != nil {
+ 		return fmt.Errorf("stopping job with no matching workload: %w", err)
+ 	}
++	if pendingStop || (w != nil && isStopPending(job)) {
++		return errReconcileAfterPendingStop
++	}
+ 
+ 	return nil
+ }
+@@ -2081,7 +2100,7 @@ func EquivalentToWorkload(ctx context.Context, c client.Client, job GenericJob,
  	jobPodSets := clearUnusableMinCounts(getPodSets, wl)
  
  	opts := make([]equality.ComparePodSetsOption, 0, 4)
@@ -146,7 +146,7 @@ index 735d31a..1d8c607 100644
  	}
  	// A running Job may have been admitted before RuntimeClassName became part
 diff --git a/pkg/controller/jobs/job/job_controller.go b/pkg/controller/jobs/job/job_controller.go
-index fde1cf3..fea2883 100644
+index fde1cf37..fea28839 100644
 --- a/pkg/controller/jobs/job/job_controller.go
 +++ b/pkg/controller/jobs/job/job_controller.go
 @@ -152,6 +152,7 @@ var _ jobframework.GenericJob = (*Job)(nil)
@@ -235,7 +235,7 @@ index fde1cf3..fea2883 100644
  		j.RestorePodSetsInfo(ctx, podSetsInfo)
  		delete(j.Annotations, StoppingAnnotation)
 diff --git a/pkg/features/kube_features.go b/pkg/features/kube_features.go
-index 0e336e8..b55116f 100644
+index 53fb40ea..cf55b13f 100644
 --- a/pkg/features/kube_features.go
 +++ b/pkg/features/kube_features.go
 @@ -1077,6 +1077,9 @@ const (
@@ -248,7 +248,7 @@ index 0e336e8..b55116f 100644
  	// owner: @jigisha620
  	// kep: https://github.com/kubernetes-sigs/kueue/tree/main/keps/5133-capacity-buffer-support
  	//
-@@ -1216,6 +1219,10 @@ var defaultFeatureGateDependencies = map[featuregate.Feature][]featuregate.Featu
+@@ -1243,6 +1246,10 @@ var defaultFeatureGateDependencies = map[featuregate.Feature][]featuregate.Featu
  // Entries are separated from each other with blank lines to avoid sweeping gofmt changes
  // when adding or removing one entry.
  var defaultVersionedFeatureGates = map[featuregate.Feature]featuregate.VersionedSpecs{
@@ -261,7 +261,7 @@ index 0e336e8..b55116f 100644
  	ElasticJobsViaWorkloadSlicesFlavorPlacement:    {{Version: version.MustParse("0.21"), Default: false, PreRelease: featuregate.Alpha}},
 diff --git a/pkg/controller/jobs/job/deferred_restore_test.go b/pkg/controller/jobs/job/deferred_restore_test.go
 new file mode 100644
-index 0000000..4dbeca8
+index 00000000..4dbeca8b
 --- /dev/null
 +++ b/pkg/controller/jobs/job/deferred_restore_test.go
 @@ -0,0 +1,120 @@
@@ -386,7 +386,7 @@ index 0000000..4dbeca8
 +	}
 +}
 diff --git a/pkg/controller/jobs/job/job_controller_test.go b/pkg/controller/jobs/job/job_controller_test.go
-index a7d5dc2..de3df7f 100644
+index a7d5dc25..de3df7f4 100644
 --- a/pkg/controller/jobs/job/job_controller_test.go
 +++ b/pkg/controller/jobs/job/job_controller_test.go
 @@ -4315,6 +4315,380 @@ func TestReconciler(t *testing.T) {
@@ -827,7 +827,7 @@ index a7d5dc2..de3df7f 100644
  				if err := kClient.List(ctx, &gotWorkloads); err != nil {
  					t.Fatalf("Could not get Workloads after reconcile: %v", err)
 diff --git a/test/integration/singlecluster/controller/jobs/job/job_controller_test.go b/test/integration/singlecluster/controller/jobs/job/job_controller_test.go
-index 23b90a9..6ddb572 100644
+index 62328947..2278d6a7 100644
 --- a/test/integration/singlecluster/controller/jobs/job/job_controller_test.go
 +++ b/test/integration/singlecluster/controller/jobs/job/job_controller_test.go
 @@ -60,6 +60,7 @@ import (
@@ -838,7 +838,7 @@ index 23b90a9..6ddb572 100644
  	"sigs.k8s.io/kueue/pkg/util/admissioncheck"
  	utilpod "sigs.k8s.io/kueue/pkg/util/pod"
  	"sigs.k8s.io/kueue/pkg/util/tas"
-@@ -1261,6 +1262,64 @@ var _ = ginkgo.Describe("Job controller", ginkgo.Label("job:batch", "area:jobs")
+@@ -1280,6 +1281,64 @@ var _ = ginkgo.Describe("Job controller", ginkgo.Label("job:batch", "area:jobs")
  		})
  	})
  

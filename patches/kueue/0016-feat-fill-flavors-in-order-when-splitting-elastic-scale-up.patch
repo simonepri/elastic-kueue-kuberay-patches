@@ -12,10 +12,10 @@ communicate their counts through the existing refusal note. The job
 reconciler materializes the proposal through its resourceVersion-checked
 split path. Quota accounting includes earlier PodSets, independent
 resource groups, borrowing policy, lending limits, count steps and
-reclaim floors. Workers need neither MinCount nor partial scale-up;
-insufficient aggregate quota keeps the existing partial-admission
-behavior. An Info log line records the proposal with the PodSets and
-per-flavor quota it was computed from.
+partial preemption floors. Workers need neither MinCount nor partial
+scale-up; insufficient aggregate quota keeps the existing
+partial-admission behavior. An Info log line records the proposal with
+the PodSets and per-flavor quota it was computed from.
 
 Left on the assignment, the flavor scan progress of the earlier PodSets
 would mark the flavors they fit as tried and make the queue re-evaluate
@@ -25,11 +25,41 @@ next flavor and replace the proposal with one computed against that
 move, which splits the workers into more PodSets than needed. A proposal
 therefore records no scan progress.
 ---
+diff --git a/pkg/constants/ray.go b/pkg/constants/ray.go
+new file mode 100644
+index 0000000..43a00e9
+--- /dev/null
++++ b/pkg/constants/ray.go
+@@ -0,0 +1,24 @@
++/*
++Copyright The Kubernetes Authors.
++
++Licensed under the Apache License, Version 2.0 (the "License");
++you may not use this file except in compliance with the License.
++You may obtain a copy of the License at
++
++    http://www.apache.org/licenses/LICENSE-2.0
++
++Unless required by applicable law or agreed to in writing, software
++distributed under the License is distributed on an "AS IS" BASIS,
++WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++See the License for the specific language governing permissions and
++limitations under the License.
++*/
++
++// Shared names of the fixed Ray PodSets keep controllers and flavor assignment consistent.
++
++package constants
++
++const (
++	RayHeadPodSetName      = "head"
++	RaySubmitterPodSetName = "submitter"
++)
 diff --git a/pkg/controller/elasticjobs/elastic_job_ungater.go b/pkg/controller/elasticjobs/elastic_job_ungater.go
-index 3a82fec0..2456a2e6 100644
+index d90d0a0..2b46fec 100644
 --- a/pkg/controller/elasticjobs/elastic_job_ungater.go
 +++ b/pkg/controller/elasticjobs/elastic_job_ungater.go
-@@ -397,7 +397,7 @@ func (r *elasticJobUngater) podsToUngate(ctx context.Context, wl *kueue.Workload
+@@ -393,7 +393,7 @@ func (r *elasticJobUngater) podsToUngate(ctx context.Context, wl *kueue.Workload
  		)
  		gated = append(gated, toUngate...)
  	}
@@ -39,10 +69,10 @@ index 3a82fec0..2456a2e6 100644
  		return nil, nil, nil, err
  	}
 diff --git a/pkg/controller/elasticjobs/ungate_split_entries.go b/pkg/controller/elasticjobs/ungate_split_entries.go
-index e0dec0dd..a8602c8d 100644
+index 45ae673..f7e66ec 100644
 --- a/pkg/controller/elasticjobs/ungate_split_entries.go
 +++ b/pkg/controller/elasticjobs/ungate_split_entries.go
-@@ -72,10 +72,12 @@ func (r *elasticJobUngater) ungateSplitGroups(
+@@ -73,10 +73,12 @@ func (r *elasticJobUngater) ungateSplitGroups(
  	wl *kueue.Workload,
  	groups splitGroups,
  	gated map[kueue.PodSetReference][]*corev1.Pod,
@@ -55,7 +85,7 @@ index e0dec0dd..a8602c8d 100644
  	byName := func(a, b *corev1.Pod) int { return strings.Compare(a.Name, b.Name) }
  	for _, base := range slices.Sorted(maps.Keys(groups.entries)) {
  		shared := slices.SortedFunc(slices.Values(gated[base]), byName)
-@@ -92,6 +94,25 @@ func (r *elasticJobUngater) ungateSplitGroups(
+@@ -99,6 +101,25 @@ func (r *elasticJobUngater) ungateSplitGroups(
  				}
  				updates[entry] = update
  			}
@@ -82,7 +112,7 @@ index e0dec0dd..a8602c8d 100644
  			if entry != base {
  				for _, p := range slices.SortedFunc(slices.Values(gated[entry]), byName) {
 diff --git a/pkg/controller/jobs/raycluster/raycluster_controller.go b/pkg/controller/jobs/raycluster/raycluster_controller.go
-index e8808c07..0019d868 100644
+index edfc2fe..afcc91c 100644
 --- a/pkg/controller/jobs/raycluster/raycluster_controller.go
 +++ b/pkg/controller/jobs/raycluster/raycluster_controller.go
 @@ -32,6 +32,7 @@ import (
@@ -103,10 +133,10 @@ index e8808c07..0019d868 100644
  )
  
 diff --git a/pkg/scheduler/flavorassigner/flavor_split.go b/pkg/scheduler/flavorassigner/flavor_split.go
-index bc28229b..6df96e94 100644
+index bc28229..5a5ae04 100644
 --- a/pkg/scheduler/flavorassigner/flavor_split.go
 +++ b/pkg/scheduler/flavorassigner/flavor_split.go
-@@ -14,61 +14,308 @@ See the License for the specific language governing permissions and
+@@ -14,61 +14,309 @@ See the License for the specific language governing permissions and
  limitations under the License.
  */
  
@@ -214,7 +244,8 @@ index bc28229b..6df96e94 100644
 +	if ps.Count%step != 0 || running%step != 0 {
 +		return nil
 +	}
-+	floor := max(running, workload.ReclaimMinCounts(a.wl.Obj)[ps.Name])
++	minRetained, _ := workload.PreemptionMinRetainedCount(a.wl.Obj, ps.Name)
++	floor := max(running, minRetained)
 +	var groups []*resourcegroups.ResourceGroup
 +	for name, amount := range ips.podSet.Requests.Iter() {
 +		if amount.Sign() > 0 && a.cq.RGByResource(name) == nil && !IgnoreUndeclaredResources(a.quotaCheckStrategy) {
@@ -456,7 +487,7 @@ index bc28229b..6df96e94 100644
 +		tr.PodSetGroupName != nil || tr.PodSetSliceRequiredTopology != nil)
  }
 diff --git a/pkg/scheduler/flavorassigner/flavorassigner.go b/pkg/scheduler/flavorassigner/flavorassigner.go
-index d6d72623..626f387d 100644
+index d6d7262..626f387 100644
 --- a/pkg/scheduler/flavorassigner/flavorassigner.go
 +++ b/pkg/scheduler/flavorassigner/flavorassigner.go
 @@ -18,6 +18,7 @@ package flavorassigner
@@ -506,10 +537,10 @@ index d6d72623..626f387d 100644
  				result.noFitReason = mostSevereReason(result.noFitReason, kueue.WorkloadQuotaReservedReasonNoMatchingFlavor)
  			}
 diff --git a/pkg/scheduler/scheduler.go b/pkg/scheduler/scheduler.go
-index 9d95bc5d..63f9f3a2 100644
+index d4aede0..6b1070f 100644
 --- a/pkg/scheduler/scheduler.go
 +++ b/pkg/scheduler/scheduler.go
-@@ -1920,7 +1920,8 @@ func (s *Scheduler) computeAssignmentPlan(ctx context.Context, log logr.Logger,
+@@ -1918,7 +1918,8 @@ func (s *Scheduler) computeAssignmentPlan(ctx context.Context, log logr.Logger,
  	assignmentPlan := planner.Plan(ctx, &initialAssignment)
  	topologyRetry := assignmentPlan.TopologyRetry
  
@@ -520,17 +551,17 @@ index 9d95bc5d..63f9f3a2 100644
  		// the counts Reduce returns.
  		var bestPartialPlan *assignment.Plan
 diff --git a/pkg/workloadslicing/flavor_split.go b/pkg/workloadslicing/flavor_split.go
-index 8cd8cdea..cf76020c 100644
+index 2cc0914..287ce9c 100644
 --- a/pkg/workloadslicing/flavor_split.go
 +++ b/pkg/workloadslicing/flavor_split.go
-@@ -285,13 +285,16 @@ func ExpandToSplitEntries(podSets []kueue.PodSet, floors, steps workload.PodSets
+@@ -349,13 +349,16 @@ func runningBaseline(replaced *kueue.Workload) workload.PodSetsCounts {
  // preemption releases quota, is not split, because another flavor would not help it.
  func splitTriedProbe(probe, replaced *kueue.Workload) bool {
  	if workload.HasQuotaReservation(probe) || workload.IsEvicted(probe) ||
 -		!FlavorPlacementOnPods(probe) || !FlavorPlacementOnPods(replaced) ||
--		len(workload.PendingReclaimTargetCounts(replaced)) > 0 {
+-		workload.HasPendingPreemptionRetainedCount(replaced) {
 +		!FlavorPlacementOnPods(probe) ||
-+		(replaced != nil && (!FlavorPlacementOnPods(replaced) || len(workload.PendingReclaimTargetCounts(replaced)) > 0)) {
++		(replaced != nil && (!FlavorPlacementOnPods(replaced) || workload.HasPendingPreemptionRetainedCount(replaced))) {
  		return false
  	}
  	cond := apimeta.FindStatusCondition(probe.Status.Conditions, kueue.WorkloadQuotaReserved)
@@ -544,7 +575,7 @@ index 8cd8cdea..cf76020c 100644
  }
  
  // SplitGrowth moves the growth of each PodSet of probe over what replaced runs in its entries to
-@@ -302,6 +305,14 @@ func splitTriedProbe(probe, replaced *kueue.Workload) bool {
+@@ -366,6 +369,14 @@ func splitTriedProbe(probe, replaced *kueue.Workload) bool {
  // with a topology request or a count step above 1 are not split, nor any once the Workload has
  // as many PodSets as the API allows. It reports whether it changed probe.
  func SplitGrowth(probe, replaced *kueue.Workload, partial bool) bool {
@@ -556,14 +587,13 @@ index 8cd8cdea..cf76020c 100644
 +	if replaced == nil {
 +		return false
 +	}
- 	running := AfterReclaimBaseline(replaced)
+ 	running := runningBaseline(replaced)
  	steps := workload.PodSetCountSteps(probe)
  	groups := splitGroups(probe.Spec.PodSets)
-@@ -359,3 +370,88 @@ func SplitGrowth(probe, replaced *kueue.Workload, partial bool) bool {
- 	}
- 	return changed
+@@ -456,3 +467,83 @@ func partialScaleUpEnabled(jobObject client.Object) bool {
+ 		jobObject.GetAnnotations()[constants.ElasticJobScaleUpStrategyAnnotationKey] == constants.ElasticJobScaleUpStrategyPartial
  }
-+
+ 
 +// applyGreedySplit materializes one count proposal on the reconciler's private copy. Its caller
 +// writes that copy with a resourceVersion precondition, after checking the observed generation.
 +func applyGreedySplit(probe, replaced *kueue.Workload, split flavorassigner.GreedySplit, partial bool) bool {
@@ -582,11 +612,12 @@ index 8cd8cdea..cf76020c 100644
 +		return false
 +	}
 +	base := SplitBase(&probe.Spec.PodSets[idx])
-+	floor := workload.ReclaimMinCounts(probe)
++	groupFloors := splitGroupPartialPreemptionFloors(probe.Spec.PodSets)
++	minRetained, _ := workload.PreemptionMinRetainedCount(probe, split.PodSet)
 +	steps := workload.PodSetCountSteps(probe)
 +	step := steps[split.PodSet]
-+	if split.Fills[0].Count < floor[split.PodSet] ||
-+		(replaced != nil && split.Fills[0].Count < AfterReclaimBaseline(replaced)[split.PodSet]) {
++	if split.Fills[0].Count < minRetained ||
++		(replaced != nil && split.Fills[0].Count < runningBaseline(replaced)[split.PodSet]) {
 +		return false
 +	}
 +	for _, fill := range split.Fills {
@@ -617,13 +648,8 @@ index 8cd8cdea..cf76020c 100644
 +		}
 +		probe.Spec.PodSets = append(probe.Spec.PodSets, entry)
 +		steps[name] = steps[original.Name]
-+		if len(floor) > 0 {
-+			floor[name] = 0
-+		}
 +	}
-+	if len(floor) > 0 {
-+		workload.SetReclaimMinCounts(probe, floor)
-+	}
++	spreadPartialPreemptionFloors(probe.Spec.PodSets, groupFloors)
 +	workload.SetPodSetCountSteps(probe, steps)
 +	return true
 +}
@@ -649,7 +675,7 @@ index 8cd8cdea..cf76020c 100644
 +	}
 +}
 diff --git a/pkg/workloadslicing/initial_min_counts.go b/pkg/workloadslicing/initial_min_counts.go
-index b882d8dd..a46c07f9 100644
+index b882d8d..a46c07f 100644
 --- a/pkg/workloadslicing/initial_min_counts.go
 +++ b/pkg/workloadslicing/initial_min_counts.go
 @@ -39,6 +39,10 @@ func syncInitialMinCounts(wl *kueue.Workload, jobPodSets []kueue.PodSet) {
@@ -664,11 +690,11 @@ index b882d8dd..a46c07f9 100644
  		for _, jobPodSet := range jobPodSets {
  			if wl.Spec.PodSets[i].Name == jobPodSet.Name {
 diff --git a/pkg/workloadslicing/manager.go b/pkg/workloadslicing/manager.go
-index c75ef436..7b1d96f7 100644
+index dd380b3..14427ef 100644
 --- a/pkg/workloadslicing/manager.go
 +++ b/pkg/workloadslicing/manager.go
-@@ -145,10 +145,8 @@ func (r *Manager) EnsureWorkloadSlices(
- 		return nil, true, nil
+@@ -127,10 +127,8 @@ func (r *Manager) EnsureWorkloadSlices(
+ 		}
  	}
  
 -	if len(workloads) > 1 {
@@ -680,7 +706,7 @@ index c75ef436..7b1d96f7 100644
  	}
  
  	return wl, true, nil
-@@ -164,7 +162,7 @@ func (r *Manager) splitRefusedProbe(ctx context.Context, jobObject client.Object
+@@ -146,7 +144,7 @@ func (r *Manager) splitRefusedProbe(ctx context.Context, jobObject client.Object
  		return nil
  	}
  	replaced := admittedPredecessor(workloads, probe)
@@ -689,7 +715,7 @@ index c75ef436..7b1d96f7 100644
  		return nil
  	}
  	// The scheduler writes the probe's status while the reconciler decides, so a conflict
-@@ -186,7 +184,7 @@ func (r *Manager) splitRefusedProbe(ctx context.Context, jobObject client.Object
+@@ -168,7 +166,7 @@ func (r *Manager) splitRefusedProbe(ctx context.Context, jobObject client.Object
  			return nil
  		}
  		ctrl.LoggerFrom(ctx).V(3).Info("Splitting the growth of a refused workload slice into PodSets that may take another flavor",
@@ -700,7 +726,7 @@ index c75ef436..7b1d96f7 100644
  				if getErr := r.Client.Get(ctx, client.ObjectKeyFromObject(probe), probe); getErr != nil {
 diff --git a/pkg/controller/elasticjobs/ungate_split_steps_test.go b/pkg/controller/elasticjobs/ungate_split_steps_test.go
 new file mode 100644
-index 00000000..24ea21d3
+index 0000000..24ea21d
 --- /dev/null
 +++ b/pkg/controller/elasticjobs/ungate_split_steps_test.go
 @@ -0,0 +1,72 @@
@@ -777,7 +803,7 @@ index 00000000..24ea21d3
 +	}
 +}
 diff --git a/pkg/scheduler/flavorassigner/flavor_split_test.go b/pkg/scheduler/flavorassigner/flavor_split_test.go
-index dd5ac5a9..7b4dce25 100644
+index dd5ac5a..7b4dce2 100644
 --- a/pkg/scheduler/flavorassigner/flavor_split_test.go
 +++ b/pkg/scheduler/flavorassigner/flavor_split_test.go
 @@ -23,11 +23,11 @@ import (
@@ -857,7 +883,7 @@ index dd5ac5a9..7b4dce25 100644
  	assigner := New(probe, snapshot.ClusterQueue("cq"), flavors, false, &testOracle{}, workload.NewInfo(log, replaced),
 diff --git a/pkg/scheduler/flavorassigner/greedy_split_test.go b/pkg/scheduler/flavorassigner/greedy_split_test.go
 new file mode 100644
-index 00000000..8b666868
+index 0000000..1089acd
 --- /dev/null
 +++ b/pkg/scheduler/flavorassigner/greedy_split_test.go
 @@ -0,0 +1,321 @@
@@ -1011,7 +1037,7 @@ index 00000000..8b666868
 +				workload.SetPodSetCountSteps(probe, workload.PodSetsCounts{"workers": tc.step})
 +			}
 +			if tc.floor > 0 {
-+				workload.SetReclaimMinCounts(probe, workload.PodSetsCounts{"workers": tc.floor})
++				probe.Spec.PodSets[0].PartialPreemption = &kueue.PodSetPartialPreemption{MinRetainedCount: ptr.To(tc.floor)}
 +			}
 +			if tc.prior > 0 {
 +				probe.Spec.PodSets = append([]kueue.PodSet{*api.MakePodSet("earlier", tc.prior).Request("example.com/gpu", "1").Obj()}, probe.Spec.PodSets...)
@@ -1184,7 +1210,7 @@ index 00000000..8b666868
 +}
 diff --git a/pkg/scheduler/greedy_split_scanstate_test.go b/pkg/scheduler/greedy_split_scanstate_test.go
 new file mode 100644
-index 00000000..11d06fbe
+index 0000000..11d06fb
 --- /dev/null
 +++ b/pkg/scheduler/greedy_split_scanstate_test.go
 @@ -0,0 +1,180 @@
@@ -1369,10 +1395,10 @@ index 00000000..11d06fbe
 +	}
 +}
 diff --git a/pkg/workloadslicing/flavor_split_test.go b/pkg/workloadslicing/flavor_split_test.go
-index a82b1c4a..a1fbf366 100644
+index 0d15dde..b610ca5 100644
 --- a/pkg/workloadslicing/flavor_split_test.go
 +++ b/pkg/workloadslicing/flavor_split_test.go
-@@ -290,6 +290,12 @@ func TestSplitGrowth(t *testing.T) {
+@@ -343,6 +343,12 @@ func TestSplitGrowth(t *testing.T) {
  			replaced: admitted(plainPodSet("workers", 8)),
  			want:     workload.PodSetsCounts{"workers": 12},
  		},
@@ -1387,7 +1413,7 @@ index a82b1c4a..a1fbf366 100644
  				PodSets(*utiltestingapi.MakePodSet("workers", 12).PodIndexLabel(ptr.To("ray.io/worker-group-replica-index")).Request(corev1.ResourceCPU, "1").Obj()).Obj(),
 diff --git a/pkg/workloadslicing/greedy_split_test.go b/pkg/workloadslicing/greedy_split_test.go
 new file mode 100644
-index 00000000..467df560
+index 0000000..e4879fc
 --- /dev/null
 +++ b/pkg/workloadslicing/greedy_split_test.go
 @@ -0,0 +1,142 @@
@@ -1459,7 +1485,7 @@ index 00000000..467df560
 +			workload.SetPodSetCountSteps(probe, workload.PodSetsCounts{"workers": 2})
 +			proposal := flavorassigner.GreedySplit{PodSet: "workers", Fills: []flavorassigner.FlavorFill{{Flavor: "a", Count: 14}, {Flavor: "b", Count: 10}}}
 +			if policy == "floor" {
-+				workload.SetReclaimMinCounts(probe, workload.PodSetsCounts{"workers": 16})
++				probe.Spec.PodSets[0].PartialPreemption = &kueue.PodSetPartialPreemption{MinRetainedCount: ptr.To[int32](16)}
 +			} else {
 +				workload.SetPodSetCountSteps(probe, workload.PodSetsCounts{"workers": 4})
 +			}
@@ -1478,7 +1504,7 @@ index 00000000..467df560
 +	probe := api.MakeWorkload("probe", "default").PodSets(*api.MakePodSet("workers", 24).Obj()).Obj()
 +	replaced := api.MakeWorkload("old", "default").PodSets(*api.MakePodSet("workers", 24).Obj()).
 +		ReserveQuotaAt(api.MakeAdmission("cq").PodSets(api.MakePodSetAssignment("workers").Count(24).Obj()).Obj(), time.Now()).Obj()
-+	workload.SetReclaimTargetCounts(replaced, workload.PodSetsCounts{"workers": 16})
++	replaced.Status.Admission.PodSetAssignments[0].PartialPreemption = &kueue.PodSetPartialPreemptionStatus{RetainedCount: ptr.To[int32](16)}
 +	proposal := flavorassigner.GreedySplit{PodSet: "workers", Fills: []flavorassigner.FlavorFill{{Flavor: "a", Count: 14}, {Flavor: "b", Count: 10}}}
 +	before := probe.DeepCopy()
 +	if applyGreedySplit(probe, replaced, proposal, false) || !reflect.DeepEqual(before, probe) {
@@ -1535,7 +1561,7 @@ index 00000000..467df560
 +}
 diff --git a/test/integration/singlecluster/controller/jobs/rayjob/greedy_split_test.go b/test/integration/singlecluster/controller/jobs/rayjob/greedy_split_test.go
 new file mode 100644
-index 00000000..4df61491
+index 0000000..4df6149
 --- /dev/null
 +++ b/test/integration/singlecluster/controller/jobs/rayjob/greedy_split_test.go
 @@ -0,0 +1,83 @@
@@ -1624,7 +1650,7 @@ index 00000000..4df61491
 +})
 diff --git a/test/integration/singlecluster/scheduler/greedy_split_test.go b/test/integration/singlecluster/scheduler/greedy_split_test.go
 new file mode 100644
-index 00000000..6d2e18f3
+index 0000000..6d2e18f
 --- /dev/null
 +++ b/test/integration/singlecluster/scheduler/greedy_split_test.go
 @@ -0,0 +1,93 @@

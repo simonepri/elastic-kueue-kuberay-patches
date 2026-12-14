@@ -1,0 +1,1876 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Simone Primarosa <simone.primarosa@gmail.com>
+Date: Mon, 14 Dec 2026 12:00:00 +0100
+Subject: [PATCH] feat: hold regrowth of a shrunk workload while its preemptor waits
+
+After partial preemption shrinks an elastic job, the job still asks for its full size, so workload slicing creates a scale-up probe that competes for the quota the preemptor waits for and can win it back. Probes are also named by admitted level, which a shrink lowers, so a later probe can reuse an earlier probe's name.
+
+Behind PartialPreemptionExtensions, the scheduler requeues such a probe as inadmissible while its predecessor's shrink is pending or its recorded preemptor still waits for quota, retries it after each admission and on a periodic recheck, and names probes after their predecessor's UID.
+---
+diff --git a/pkg/cache/queue/cluster_queue.go b/pkg/cache/queue/cluster_queue.go
+index d9e62c1..29fefb6 100644
+--- a/pkg/cache/queue/cluster_queue.go
++++ b/pkg/cache/queue/cluster_queue.go
+@@ -853,7 +853,7 @@ func (c *ClusterQueue) RequeueIfNotPresent(ctx context.Context, wInfo *workload.
+ 	log := ctrl.LoggerFrom(ctx)
+ 	var immediate bool
+ 	if c.queueingStrategy == kueue.StrictFIFO {
+-		immediate = reason != RequeueReasonNamespaceMismatch
++		immediate = reason != RequeueReasonNamespaceMismatch && reason != RequeueReasonRegrowthHeld
+ 	} else {
+ 		immediate = reason == RequeueReasonFailedAfterNomination ||
+ 			reason == RequeueReasonSnapshotFailed ||
+diff --git a/pkg/cache/queue/regrowth_hold.go b/pkg/cache/queue/regrowth_hold.go
+new file mode 100644
+index 0000000..f0b1c74
+--- /dev/null
++++ b/pkg/cache/queue/regrowth_hold.go
+@@ -0,0 +1,21 @@
++/*
++Copyright The Kubernetes Authors.
++
++Licensed under the Apache License, Version 2.0 (the "License");
++you may not use this file except in compliance with the License.
++You may obtain a copy of the License at
++
++    http://www.apache.org/licenses/LICENSE-2.0
++
++Unless required by applicable law or agreed to in writing, software
++distributed under the License is distributed on an "AS IS" BASIS,
++WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++See the License for the specific language governing permissions and
++limitations under the License.
++*/
++
++package queue
++
++// RequeueReasonRegrowthHeld requeues a held workload slice as inadmissible, in
++// StrictFIFO queues too, so it does not block the workloads behind it while it waits.
++const RequeueReasonRegrowthHeld RequeueReason = "RegrowthHeld"
+diff --git a/pkg/controller/jobframework/reconciler.go b/pkg/controller/jobframework/reconciler.go
+index 3b5b49a..91157d7 100644
+--- a/pkg/controller/jobframework/reconciler.go
++++ b/pkg/controller/jobframework/reconciler.go
+@@ -2517,14 +2517,16 @@ func prepareWorkloadSliceForScaleUp(ctx context.Context, c client.Client, job Ge
+ 			// predecessor's live grant while it's still around (see getInitialAssignments).
+ 			// Capped at the new Count in case this PodSet shrank while another grew.
+ 			if prevPodSet != nil && prevPodSet.MinCount != nil {
+-				podSets[i].MinCount = new(min(*prevPodSet.MinCount, podSets[i].Count))
++				minCount := min(*prevPodSet.MinCount, podSets[i].Count)
++				minCount = afterReclaimMinCount(prevWl, podSets[i].Name, minCount)
++				podSets[i].MinCount = &minCount
+ 			}
+ 		}
+ 		if extra != "" {
+ 			// The admitted level the probe is issued against. It grows with every partial
+ 			// admission, so successive probes within one scale event get distinct names,
+ 			// while a retry against an unchanged level reuses the same one.
+-			extra = fmt.Sprintf("%s-%d", extra, admitted)
++			extra = scaleUpProbeName(extra, admitted, prevWl)
+ 		}
+ 	}
+ 	return extra, prevWl, nil
+diff --git a/pkg/controller/jobframework/scale_up_probe.go b/pkg/controller/jobframework/scale_up_probe.go
+new file mode 100644
+index 0000000..07d3eb6
+--- /dev/null
++++ b/pkg/controller/jobframework/scale_up_probe.go
+@@ -0,0 +1,49 @@
++/*
++Copyright The Kubernetes Authors.
++
++Licensed under the Apache License, Version 2.0 (the "License");
++you may not use this file except in compliance with the License.
++You may obtain a copy of the License at
++
++    http://www.apache.org/licenses/LICENSE-2.0
++
++Unless required by applicable law or agreed to in writing, software
++distributed under the License is distributed on an "AS IS" BASIS,
++WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++See the License for the specific language governing permissions and
++limitations under the License.
++*/
++
++package jobframework
++
++import (
++	"fmt"
++
++	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
++	"sigs.k8s.io/kueue/pkg/features"
++	"sigs.k8s.io/kueue/pkg/workload"
++)
++
++// scaleUpProbeName returns the extra name component for a scale-up probe replacing prevWl.
++// Under PartialPreemptionExtensions it keys by prevWl.UID because a partial preemption
++// shrink lowers the admitted level, allowing a later probe to repeat an earlier probe's
++// admitted level and collide with its name. Otherwise it uses upstream's admitted level.
++func scaleUpProbeName(prefix string, admitted int32, prevWl *kueue.Workload) string {
++	if features.Enabled(features.PartialPreemptionExtensions) {
++		return fmt.Sprintf("%s-%s", prefix, prevWl.UID)
++	}
++	return fmt.Sprintf("%s-%d", prefix, admitted)
++}
++
++// afterReclaimMinCount caps a scale-up probe's minCount for podSet at the count its
++// shrunk predecessor prevWl effectively runs, so the probe can still be admitted below
++// the predecessor's original floor as long as it grows past what the predecessor runs.
++func afterReclaimMinCount(prevWl *kueue.Workload, podSet kueue.PodSetReference, minCount int32) int32 {
++	if !workload.IsShrunk(prevWl) {
++		return minCount
++	}
++	if running, found := workload.ExtractGrantedPodSetCountsAfterReclaim(prevWl)[podSet]; found {
++		return min(minCount, running)
++	}
++	return minCount
++}
+diff --git a/pkg/scheduler/regrowth_hold.go b/pkg/scheduler/regrowth_hold.go
+new file mode 100644
+index 0000000..0d0b089
+--- /dev/null
++++ b/pkg/scheduler/regrowth_hold.go
+@@ -0,0 +1,166 @@
++/*
++Copyright The Kubernetes Authors.
++
++Licensed under the Apache License, Version 2.0 (the "License");
++you may not use this file except in compliance with the License.
++You may obtain a copy of the License at
++
++    http://www.apache.org/licenses/LICENSE-2.0
++
++Unless required by applicable law or agreed to in writing, software
++distributed under the License is distributed on an "AS IS" BASIS,
++WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++See the License for the specific language governing permissions and
++limitations under the License.
++*/
++
++package scheduler
++
++import (
++	"context"
++	"fmt"
++	"strings"
++	"sync"
++	"time"
++
++	apierrors "k8s.io/apimachinery/pkg/api/errors"
++	apimeta "k8s.io/apimachinery/pkg/api/meta"
++	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
++	"k8s.io/apimachinery/pkg/util/sets"
++	"k8s.io/klog/v2"
++	ctrl "sigs.k8s.io/controller-runtime"
++	"sigs.k8s.io/controller-runtime/pkg/client"
++
++	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
++	qcache "sigs.k8s.io/kueue/pkg/cache/queue"
++	schdcache "sigs.k8s.io/kueue/pkg/cache/scheduler"
++	"sigs.k8s.io/kueue/pkg/features"
++	"sigs.k8s.io/kueue/pkg/workload"
++	"sigs.k8s.io/kueue/pkg/workloadslicing"
++)
++
++const (
++	// regrowthHoldRecheck is how often a held slice is requeued, so the hold ends even when
++	// the preemptor leaves through an event elsewhere, such as deletion.
++	regrowthHoldRecheck = 5 * time.Second
++)
++
++// regrowthHolds tracks workload slices held back after partial preemption.
++type regrowthHolds struct {
++	mu        sync.Mutex
++	held      sets.Set[workload.Reference]
++	rechecks  map[workload.Reference]*time.Timer
++	afterFunc func(time.Duration, func()) *time.Timer
++}
++
++// regrowthHoldReason returns why the pending replacement slice wl must wait before
++// admission, or "" when it may proceed. Under PartialPreemptionExtensions, a replacement
++// slice is held while its predecessor still has a pending retained count (until
++// PartialPreemptionTimedOut) or while the predecessor's recorded preemptor still waits
++// for quota (within PartialPreemptionTimeout). A held slice is requeued as inadmissible
++// and retried after the next admission and on a periodic recheck.
++func (s *Scheduler) regrowthHoldReason(ctx context.Context, wl *workload.Info, snapshot *schdcache.Snapshot) string {
++	if !features.Enabled(features.PartialPreemptionExtensions) {
++		return ""
++	}
++	_, replaced := workloadslicing.ReplacedWorkloadSlice(wl, snapshot)
++	if replaced == nil {
++		return ""
++	}
++	var msg string
++	recheck := regrowthHoldRecheck
++	now := s.clock.Now()
++	if workload.HasPendingPreemptionRetainedCount(replaced.Obj) {
++		if !workload.PartialPreemptionTimedOut(replaced.Obj, now) {
++			msg = fmt.Sprintf("Workload slice waits until partial preemption releases the quota of %s", workload.Key(replaced.Obj))
++			if _, requestedAt, found := workload.PartialPreemptionRequest(replaced.Obj); found {
++				recheck = min(recheck, requestedAt.Add(workload.PartialPreemptionTimeout).Sub(now))
++			}
++		}
++	} else if preemptor, requestedAt, found := workload.PartialPreemptionRequest(replaced.Obj); found {
++		deadline := requestedAt.Add(workload.PartialPreemptionTimeout)
++		if now.Before(deadline) && s.partialPreemptionPreemptorPending(ctx, preemptor, requestedAt, snapshot) {
++			msg = fmt.Sprintf("Workload slice waits until the partial preemption preemptor %s of %s is admitted", preemptor, workload.Key(replaced.Obj))
++			recheck = min(recheck, deadline.Sub(now))
++		}
++	}
++	if msg == "" {
++		return ""
++	}
++	ctrl.LoggerFrom(ctx).V(3).Info("Holding back a workload slice after partial preemption",
++		"workload", klog.KObj(wl.Obj), "replaced", workload.Key(replaced.Obj), "reason", msg)
++	s.regrowth.hold(ctx, s.queues, workload.Key(wl.Obj), recheck)
++	return msg
++}
++
++// partialPreemptionPreemptorPending reports whether the recorded preemptor still waits
++// for quota: it exists, is active and unfinished, holds no quota reservation in the
++// snapshot (including assumed workloads) or API, and was not evicted since requestedAt
++// (ignoring deactivation, which marks a workload evicted even if it never held quota).
++func (s *Scheduler) partialPreemptionPreemptorPending(ctx context.Context, preemptor workload.Reference, requestedAt time.Time, snapshot *schdcache.Snapshot) bool {
++	for _, cq := range snapshot.ClusterQueues() {
++		if _, found := cq.Workloads[preemptor]; found {
++			return false
++		}
++	}
++	namespace, name, found := strings.Cut(string(preemptor), "/")
++	if !found {
++		return false
++	}
++	wl := &kueue.Workload{}
++	if err := s.client.Get(ctx, client.ObjectKey{Namespace: namespace, Name: name}, wl); err != nil {
++		if !apierrors.IsNotFound(err) {
++			ctrl.LoggerFrom(ctx).Error(err, "Could not read the partial preemption preemptor; holding back the workload slice", "preemptor", preemptor)
++			return true
++		}
++		return false
++	}
++	if evicted := apimeta.FindStatusCondition(wl.Status.Conditions, kueue.WorkloadEvicted); evicted != nil &&
++		evicted.Status == metav1.ConditionTrue && evicted.LastTransitionTime.After(requestedAt) &&
++		!strings.HasPrefix(evicted.Reason, kueue.WorkloadDeactivated) {
++		return false
++	}
++	return workload.IsActive(wl) && !workload.IsFinished(wl) && !workload.HasQuotaReservation(wl)
++}
++
++// hold records the held slice key and arms a periodic timer to requeue it after recheck.
++func (h *regrowthHolds) hold(ctx context.Context, queues *qcache.Manager, key workload.Reference, recheck time.Duration) {
++	h.mu.Lock()
++	defer h.mu.Unlock()
++	if h.held == nil {
++		h.held = sets.New[workload.Reference]()
++		h.rechecks = make(map[workload.Reference]*time.Timer)
++	}
++	h.held.Insert(key)
++	if _, armed := h.rechecks[key]; armed {
++		return
++	}
++	after := h.afterFunc
++	if after == nil {
++		after = time.AfterFunc
++	}
++	h.rechecks[key] = after(recheck, func() {
++		h.mu.Lock()
++		delete(h.rechecks, key)
++		h.mu.Unlock()
++		if ctx.Err() != nil || queues == nil {
++			return
++		}
++		queues.QueueAssociatedInadmissibleWorkloadsAfter(ctx, key, nil)
++	})
++}
++
++// retry requeues the slices held since the last admission once a cycle admits a workload,
++// since admitting a pending preemptor frees no quota to wake waiters on its own.
++func (h *regrowthHolds) retry(ctx context.Context, queues *qcache.Manager, admitted bool) {
++	if !admitted || queues == nil {
++		return
++	}
++	h.mu.Lock()
++	keys := h.held.UnsortedList()
++	clear(h.held)
++	h.mu.Unlock()
++	for _, key := range keys {
++		queues.QueueAssociatedInadmissibleWorkloadsAfter(ctx, key, nil)
++	}
++}
+diff --git a/pkg/scheduler/scheduler.go b/pkg/scheduler/scheduler.go
+index 0d2f69a..72fcd50 100644
+--- a/pkg/scheduler/scheduler.go
++++ b/pkg/scheduler/scheduler.go
+@@ -101,6 +101,9 @@ type Scheduler struct {
+ 	// schedulingCycle identifies the number of scheduling
+ 	// attempts since the last restart.
+ 	schedulingCycle int64
++
++	// regrowth tracks workload slices held back after partial preemption.
++	regrowth regrowthHolds
+ }
+ 
+ type options struct {
+@@ -451,6 +454,7 @@ func (s *Scheduler) schedule(ctx context.Context) wait.SpeedSignal {
+ 	for _, e := range refill.refilledInadmissible() {
+ 		s.finishEntry(ctx, log, e)
+ 	}
++	s.regrowth.retry(ctx, s.queues, result == metrics.AdmissionResultSuccess)
+ 
+ 	log.V(3).Info("Workload processing done", "duration", s.clock.Since(phaseStartTime))
+ 	s.reportSkippedPreemptions(skippedPreemptions)
+@@ -1083,6 +1087,10 @@ func (s *Scheduler) nominateWorkload(ctx context.Context, log logr.Logger, h qca
+ 				e.requeueReason = qcache.RequeueReasonNamespaceMismatch
+ 			}
+ 		}
++	} else if msg := s.regrowthHoldReason(ctx, &h.Info, snap); msg != "" {
++		e.inadmissibleMsg = msg
++		e.quotaReservedReason = kueue.WorkloadQuotaReservedReasonWaitingForQuota
++		e.requeueReason = qcache.RequeueReasonRegrowthHeld
+ 	} else if result, err := s.getAssignments(ctx, log, &e.Info, snap); err != nil {
+ 		log.Error(err, "Failed to compute the initial assignment")
+ 		e.inadmissibleMsg = err.Error()
+diff --git a/pkg/workloadslicing/manager.go b/pkg/workloadslicing/manager.go
+index 14427ef..dd39a6f 100644
+--- a/pkg/workloadslicing/manager.go
++++ b/pkg/workloadslicing/manager.go
+@@ -89,6 +89,9 @@ func (r *Manager) EnsureWorkloadSlices(
+ 		if wl, err = normalizeActiveSlices(ctx, r.Client, r.Clock, workloads); err != nil || wl == nil {
+ 			return nil, true, err
+ 		}
++		if wl, err = r.dropProbeAfterScaleDown(ctx, workloads, wl, jobBaseCounts); err != nil {
++			return nil, true, err
++		}
+ 	}
+ 
+ 	wlCounts := workload.ExtractPodSetCountsFromWorkload(wl)
+diff --git a/pkg/workloadslicing/regrowth_parity.go b/pkg/workloadslicing/regrowth_parity.go
+new file mode 100644
+index 0000000..b3670a6
+--- /dev/null
++++ b/pkg/workloadslicing/regrowth_parity.go
+@@ -0,0 +1,66 @@
++/*
++Copyright The Kubernetes Authors.
++
++Licensed under the Apache License, Version 2.0 (the "License");
++you may not use this file except in compliance with the License.
++You may obtain a copy of the License at
++
++    http://www.apache.org/licenses/LICENSE-2.0
++
++Unless required by applicable law or agreed to in writing, software
++distributed under the License is distributed on an "AS IS" BASIS,
++WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++See the License for the specific language governing permissions and
++limitations under the License.
++*/
++
++package workloadslicing
++
++import (
++	"context"
++
++	ctrl "sigs.k8s.io/controller-runtime"
++
++	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
++	"sigs.k8s.io/kueue/pkg/features"
++	"sigs.k8s.io/kueue/pkg/workload"
++)
++
++// dropProbeAfterScaleDown finishes the pending replacement probe selected for the job
++// when PartialPreemptionExtensions is enabled and the job no longer asks for more pods
++// than the admitted slice it replaces runs, returning that admitted slice so the
++// scale-down updates the slice holding quota instead of resizing a probe that cannot
++// grow past it. Otherwise it returns selected unchanged.
++func (r *Manager) dropProbeAfterScaleDown(ctx context.Context, workloads []kueue.Workload, selected *kueue.Workload, jobBaseCounts workload.PodSetsCounts) (*kueue.Workload, error) {
++	if !features.Enabled(features.PartialPreemptionExtensions) || workload.HasQuotaReservation(selected) {
++		return selected, nil
++	}
++	replaced := admittedPredecessor(workloads, selected)
++	if replaced == nil {
++		return selected, nil
++	}
++	if !jobBaseCounts.HasSamePodSetKeys(FoldSplitCounts(replaced.Spec.PodSets, workload.ExtractPodSetCountsFromWorkload(replaced))) {
++		return selected, nil
++	}
++	if growsPast(jobBaseCounts, replaced) {
++		return selected, nil
++	}
++	ctrl.LoggerFrom(ctx).V(3).Info("Finishing pending replacement workload slice after scale-down",
++		"workload", workload.Key(selected), "replaced", workload.Key(replaced))
++	if err := workload.Finish(ctx, r.Client, selected, kueue.WorkloadFinishedReasonOutOfSync,
++		"The job scaled down to at most the replaced workload slice's admitted count", r.Clock); err != nil {
++		return nil, err
++	}
++	return replaced, nil
++}
++
++// growsPast reports whether the job asks for more pods in any PodSet than wl effectively runs.
++func growsPast(jobBaseCounts workload.PodSetsCounts, wl *kueue.Workload) bool {
++	running := FoldSplitCounts(wl.Spec.PodSets, workload.ExtractGrantedPodSetCountsAfterReclaim(wl))
++	for name, count := range jobBaseCounts {
++		if granted, found := running[name]; found && count > granted {
++			return true
++		}
++	}
++	return false
++}
+diff --git a/pkg/cache/queue/regrowth_hold_test.go b/pkg/cache/queue/regrowth_hold_test.go
+new file mode 100644
+index 0000000..0fa8345
+--- /dev/null
++++ b/pkg/cache/queue/regrowth_hold_test.go
+@@ -0,0 +1,66 @@
++/*
++Copyright The Kubernetes Authors.
++
++Licensed under the Apache License, Version 2.0 (the "License");
++you may not use this file except in compliance with the License.
++You may obtain a copy of the License at
++
++    http://www.apache.org/licenses/LICENSE-2.0
++
++Unless required by applicable law or agreed to in writing, software
++distributed under the License is distributed on an "AS IS" BASIS,
++WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++See the License for the specific language governing permissions and
++limitations under the License.
++*/
++
++package queue
++
++import (
++	"testing"
++
++	config "sigs.k8s.io/kueue/apis/config/v1beta2"
++	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
++	utiltesting "sigs.k8s.io/kueue/pkg/util/testing"
++	utiltestingapi "sigs.k8s.io/kueue/pkg/util/testing/v1beta2"
++	"sigs.k8s.io/kueue/pkg/workload"
++)
++
++func TestRegrowthHoldRequeueIfNotPresent(t *testing.T) {
++	for name, strategy := range map[string]kueue.QueueingStrategy{
++		"StrictFIFO":     kueue.StrictFIFO,
++		"BestEffortFIFO": kueue.BestEffortFIFO,
++	} {
++		t.Run(name, func(t *testing.T) {
++			ctx, log := utiltesting.ContextWithLog(t)
++			cq, err := newClusterQueue(ctx,
++				&kueue.ClusterQueue{
++					Spec: kueue.ClusterQueueSpec{
++						QueueingStrategy: strategy,
++					},
++				}, nil,
++				workload.Ordering{PodsReadyRequeuingTimestamp: config.EvictionTimestamp},
++				nil, nil)
++			if err != nil {
++				t.Fatalf("newClusterQueue() error: %v", err)
++			}
++
++			probe := utiltestingapi.MakeWorkload("probe", defaultNamespace).Priority(100).Obj()
++			other := utiltestingapi.MakeWorkload("other", defaultNamespace).Priority(10).Obj()
++			cq.PushOrUpdate(workload.NewInfo(log, other))
++
++			if ok := cq.RequeueIfNotPresent(ctx, workload.NewInfo(log, probe), RequeueReasonRegrowthHeld, ""); !ok {
++				t.Fatal("RequeueIfNotPresent(probe) = false, want true")
++			}
++			if !cq.workloads.inadmissible.hasKey(workload.Key(probe)) {
++				t.Fatalf("expected held probe in inadmissible queue for %s", strategy)
++			}
++
++			// The held probe must not block a lower-priority workload behind it.
++			popped := cq.Pop()
++			if popped == nil || popped.Obj.Name != other.Name {
++				t.Fatalf("Pop() = %v, want %q", popped, other.Name)
++			}
++		})
++	}
++}
+diff --git a/pkg/controller/jobframework/scale_up_probe_test.go b/pkg/controller/jobframework/scale_up_probe_test.go
+new file mode 100644
+index 0000000..fc14736
+--- /dev/null
++++ b/pkg/controller/jobframework/scale_up_probe_test.go
+@@ -0,0 +1,256 @@
++/*
++Copyright The Kubernetes Authors.
++
++Licensed under the Apache License, Version 2.0 (the "License");
++you may not use this file except in compliance with the License.
++You may obtain a copy of the License at
++
++    http://www.apache.org/licenses/LICENSE-2.0
++
++Unless required by applicable law or agreed to in writing, software
++distributed under the License is distributed on an "AS IS" BASIS,
++WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++See the License for the specific language governing permissions and
++limitations under the License.
++*/
++
++package jobframework_test
++
++import (
++	"context"
++	"testing"
++	"time"
++
++	"go.uber.org/mock/gomock"
++	batchv1 "k8s.io/api/batch/v1"
++	corev1 "k8s.io/api/core/v1"
++	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
++	"k8s.io/apimachinery/pkg/types"
++	"k8s.io/client-go/tools/events"
++	"k8s.io/component-base/featuregate"
++	"k8s.io/utils/ptr"
++	ctrl "sigs.k8s.io/controller-runtime"
++
++	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
++	mocks "sigs.k8s.io/kueue/internal/mocks/controller/jobframework"
++	kueueconstants "sigs.k8s.io/kueue/pkg/constants"
++	"sigs.k8s.io/kueue/pkg/controller/core/indexer"
++	. "sigs.k8s.io/kueue/pkg/controller/jobframework"
++	"sigs.k8s.io/kueue/pkg/features"
++	"sigs.k8s.io/kueue/pkg/podset"
++	utiltesting "sigs.k8s.io/kueue/pkg/util/testing"
++	utiltestingapi "sigs.k8s.io/kueue/pkg/util/testing/v1beta2"
++	testingjob "sigs.k8s.io/kueue/pkg/util/testingjobs/job"
++	"sigs.k8s.io/kueue/pkg/workload"
++	"sigs.k8s.io/kueue/pkg/workloadslicing"
++)
++
++func TestProbeNameCollisionAndUIDNaming(t *testing.T) {
++	gvk := batchv1.SchemeGroupVersion.WithKind("Job")
++	now := time.Now()
++	job := testingjob.MakeJob("job", "ns").
++		SetAnnotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
++		SetAnnotation(kueueconstants.ElasticJobScaleUpStrategyAnnotationKey, kueueconstants.ElasticJobScaleUpStrategyPartial).
++		SetAnnotation(kueueconstants.PartialPreemptionAnnotation, "true").
++		Queue("lq").
++		UID("job-uid").
++		Generation(1).
++		Obj()
++
++	buildProbe := func(t *testing.T, predecessor *kueue.Workload) *kueue.Workload {
++		t.Helper()
++		ctx, _ := utiltesting.ContextWithLog(t)
++		mockctrl := gomock.NewController(t)
++		mgj := mocks.NewMockGenericJob(mockctrl)
++		mgj.EXPECT().Object().Return(job).AnyTimes()
++		mgj.EXPECT().GVK().Return(gvk).AnyTimes()
++		mgj.EXPECT().PodSets(gomock.Any(), gomock.Any()).Return([]kueue.PodSet{{
++			Name:     "workers",
++			Count:    8,
++			MinCount: ptr.To[int32](8),
++		}}, nil).AnyTimes()
++		cl := utiltesting.NewClientBuilder().
++			WithObjects(&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "ns"}}, job, predecessor).
++			WithIndex(&kueue.Workload{}, indexer.OwnerReferenceIndexKey(gvk), indexer.WorkloadOwnerIndexFunc(gvk)).
++			Build()
++		wl, err := ConstructWorkload(ctx, cl, mgj, nil, nil)
++		if err != nil {
++			t.Fatalf("ConstructWorkload() error: %v", err)
++		}
++		return wl
++	}
++
++	makeAdmittedSlice := func(name string, uid types.UID, granted int32, retained *int32) *kueue.Workload {
++		psa := utiltestingapi.MakePodSetAssignment("workers").
++			Assignment(corev1.ResourceCPU, "default", "1").
++			Count(granted)
++		if retained != nil {
++			psa = psa.PartialPreemptionRetainedCount(*retained)
++		}
++		return utiltestingapi.MakeWorkload(name, "ns").
++			UID(uid).
++			Annotation(kueueconstants.PartialPreemptionAnnotation, "true").
++			PodSets(kueue.PodSet{Name: "workers", Count: 8, MinCount: ptr.To[int32](6)}).
++			ReserveQuotaAt(utiltestingapi.MakeAdmission("cq").PodSets(psa.Obj()).Obj(), now).
++			AdmittedAt(true, now).
++			ControllerReference(gvk, "job", "job-uid").
++			Obj()
++	}
++
++	t.Run("gate off: probe after shrink collides with earlier probe name at same admitted level", func(t *testing.T) {
++		features.SetFeatureGatesDuringTest(t, map[featuregate.Feature]bool{
++			features.ElasticJobsViaWorkloadSlices:                          true,
++			features.ElasticJobsViaWorkloadSlicesWithPartialReplicaScaleUp: true,
++			features.PartialPreemption:                                     true,
++			features.ReclaimablePods:                                       true,
++			features.PartialPreemptionExtensions:                           false,
++		})
++		// Initial slice admitted with 4 workers generates probe1 named after admitted level 4.
++		sliceA := makeAdmittedSlice("slice-a", "uid-a", 4, nil)
++		probe1 := buildProbe(t, sliceA)
++		wantUpstream := GenerateWorkloadNameWithExtra(job.GetName(), job.GetUID(), gvk, "1-scale-up-probe-4")
++		if probe1.Name != wantUpstream {
++			t.Fatalf("probe1 name = %q, want %q", probe1.Name, wantUpstream)
++		}
++
++		// Probe1 is admitted as sliceB with 6 workers, then partially preempted back down to 4.
++		sliceB := makeAdmittedSlice(probe1.Name, "uid-b", 4, ptr.To[int32](4))
++		probe2 := buildProbe(t, sliceB)
++		if probe2.Name != probe1.Name {
++			t.Fatalf("expected upstream collision: probe2 name %q != probe1 name %q", probe2.Name, probe1.Name)
++		}
++	})
++
++	t.Run("gate on: probe is named by predecessor UID and avoids collision after shrink", func(t *testing.T) {
++		features.SetFeatureGatesDuringTest(t, map[featuregate.Feature]bool{
++			features.ElasticJobsViaWorkloadSlices:                          true,
++			features.ElasticJobsViaWorkloadSlicesWithPartialReplicaScaleUp: true,
++			features.PartialPreemption:                                     true,
++			features.ReclaimablePods:                                       true,
++			features.PartialPreemptionExtensions:                           true,
++		})
++		sliceA := makeAdmittedSlice("slice-a", "uid-a", 4, nil)
++		probe1 := buildProbe(t, sliceA)
++		wantProbe1 := GenerateWorkloadNameWithExtra(job.GetName(), job.GetUID(), gvk, "1-scale-up-probe-uid-a")
++		if probe1.Name != wantProbe1 {
++			t.Errorf("probe1 name = %q, want %q", probe1.Name, wantProbe1)
++		}
++
++		sliceB := makeAdmittedSlice(probe1.Name, "uid-b", 4, ptr.To[int32](4))
++		probe2 := buildProbe(t, sliceB)
++		wantProbe2 := GenerateWorkloadNameWithExtra(job.GetName(), job.GetUID(), gvk, "1-scale-up-probe-uid-b")
++		if probe2.Name != wantProbe2 {
++			t.Errorf("probe2 name = %q, want %q", probe2.Name, wantProbe2)
++		}
++		if probe2.Name == probe1.Name {
++			t.Errorf("probe2 collided with probe1: %q", probe2.Name)
++		}
++
++		// Retry against the same predecessor reuses the same name.
++		probe2Retry := buildProbe(t, sliceB)
++		if probe2Retry.Name != probe2.Name {
++			t.Errorf("retry probe name = %q, want %q", probe2Retry.Name, probe2.Name)
++		}
++	})
++
++	t.Run("gate on: afterReclaimMinCount caps probe minCount at shrunk predecessor count", func(t *testing.T) {
++		features.SetFeatureGatesDuringTest(t, map[featuregate.Feature]bool{
++			features.ElasticJobsViaWorkloadSlices:                          true,
++			features.ElasticJobsViaWorkloadSlicesWithPartialReplicaScaleUp: true,
++			features.PartialPreemption:                                     true,
++			features.ReclaimablePods:                                       true,
++			features.PartialPreemptionExtensions:                           true,
++		})
++		shrunk := makeAdmittedSlice("shrunk", "uid-shrunk", 4, ptr.To[int32](4))
++		probe := buildProbe(t, shrunk)
++		if got := ptr.Deref(probe.Spec.PodSets[0].MinCount, 0); got != 4 {
++			t.Errorf("probe MinCount = %d, want 4 (shrunk predecessor count)", got)
++		}
++	})
++
++	t.Run("gate off: minCount keeps upstream predecessor floor", func(t *testing.T) {
++		features.SetFeatureGatesDuringTest(t, map[featuregate.Feature]bool{
++			features.ElasticJobsViaWorkloadSlices:                          true,
++			features.ElasticJobsViaWorkloadSlicesWithPartialReplicaScaleUp: true,
++			features.PartialPreemption:                                     true,
++			features.ReclaimablePods:                                       true,
++			features.PartialPreemptionExtensions:                           false,
++		})
++		shrunk := makeAdmittedSlice("shrunk", "uid-shrunk", 4, ptr.To[int32](4))
++		probe := buildProbe(t, shrunk)
++		if got := ptr.Deref(probe.Spec.PodSets[0].MinCount, 0); got != 6 {
++			t.Errorf("probe MinCount = %d, want 6 (upstream predecessor MinCount)", got)
++		}
++	})
++}
++
++func TestRegrowthParitySliceToReconcile(t *testing.T) {
++	gvk := batchv1.SchemeGroupVersion.WithKind("Job")
++	now := time.Now()
++	job := testingjob.MakeJob("job", "ns").
++		SetAnnotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
++		SetAnnotation(kueueconstants.ElasticJobScaleUpStrategyAnnotationKey, kueueconstants.ElasticJobScaleUpStrategyPartial).
++		SetAnnotation(kueueconstants.PartialPreemptionAnnotation, "true").
++		Queue("lq").
++		UID("job-uid").
++		Suspend(true).
++		Obj()
++
++	admitted := utiltestingapi.MakeWorkload("slice", "ns").
++		Annotation(kueueconstants.PartialPreemptionAnnotation, "true").
++		PodSets(*utiltestingapi.MakePodSet("workers", 8).SetMinimumCount(4).Request(corev1.ResourceCPU, "1").Obj()).
++		ReserveQuotaAt(utiltestingapi.MakeAdmission("cq").PodSets(
++			utiltestingapi.MakePodSetAssignment("workers").Count(4).PartialPreemptionRetainedCount(4).
++				Assignment(corev1.ResourceCPU, "default", "4").Obj()).Obj(), now).
++		AdmittedAt(true, now).
++		ControllerReference(gvk, "job", "job-uid").
++		Obj()
++	probe := utiltestingapi.MakeWorkload("probe", "ns").
++		Annotation(workloadslicing.WorkloadSliceReplacementFor, string(workload.Key(admitted))).
++		PodSets(*utiltestingapi.MakePodSet("workers", 8).SetMinimumCount(4).Request(corev1.ResourceCPU, "1").Obj()).
++		ControllerReference(gvk, "job", "job-uid").
++		Obj()
++
++	features.SetFeatureGatesDuringTest(t, map[featuregate.Feature]bool{
++		features.ElasticJobsViaWorkloadSlices:                          true,
++		features.ElasticJobsViaWorkloadSlicesWithPartialReplicaScaleUp: true,
++		features.PartialPreemption:                                     true,
++		features.ReclaimablePods:                                       true,
++	})
++
++	ctx, _ := utiltesting.ContextWithLog(t)
++	flavor := utiltestingapi.MakeResourceFlavor("default").Obj()
++	cl := utiltesting.NewClientBuilder().
++		WithObjects(&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "ns"}}, flavor, job.DeepCopy(), admitted.DeepCopy(), probe.DeepCopy()).
++		WithIndex(&kueue.Workload{}, indexer.OwnerReferenceIndexKey(gvk), indexer.WorkloadOwnerIndexFunc(gvk)).
++		Build()
++
++	mockctrl := gomock.NewController(t)
++	mgj := mocks.NewMockGenericJob(mockctrl)
++	mgj.EXPECT().Object().Return(job).AnyTimes()
++	mgj.EXPECT().GVK().Return(gvk).AnyTimes()
++	mgj.EXPECT().IsSuspended().Return(true).AnyTimes()
++	mgj.EXPECT().IsActive().Return(false).AnyTimes()
++	mgj.EXPECT().PodsReady(gomock.Any(), gomock.Any(), gomock.Any()).Return(false).AnyTimes()
++	mgj.EXPECT().Finished(gomock.Any()).Return("", false, false).AnyTimes()
++	mgj.EXPECT().PodSets(gomock.Any(), gomock.Any()).Return([]kueue.PodSet{{
++		Name:     "workers",
++		Count:    8,
++		MinCount: ptr.To[int32](4),
++	}}, nil).AnyTimes()
++
++	var startedInfos []podset.PodSetInfo
++	mgj.EXPECT().RunWithPodSetsInfo(gomock.Any(), gomock.Any(), gomock.Any()).DoAndReturn(
++		func(_ context.Context, _ any, infos []podset.PodSetInfo) error {
++			startedInfos = infos
++			return nil
++		}).Times(1)
++
++	reconciler := NewReconciler(cl, events.NewFakeRecorder(10))
++	if _, err := reconciler.ReconcileGenericJob(ctx, ctrl.Request{NamespacedName: types.NamespacedName{Namespace: "ns", Name: "job"}}, mgj); err != nil {
++		t.Fatalf("ReconcileGenericJob() error: %v", err)
++	}
++	if len(startedInfos) != 1 || startedInfos[0].Count != 4 {
++		t.Fatalf("started with PodSetInfos %+v, want single PodSetInfo with Count=4 from admitted slice", startedInfos)
++	}
++}
+diff --git a/pkg/scheduler/regrowth_hold_test.go b/pkg/scheduler/regrowth_hold_test.go
+new file mode 100644
+index 0000000..6174aff
+--- /dev/null
++++ b/pkg/scheduler/regrowth_hold_test.go
+@@ -0,0 +1,633 @@
++/*
++Copyright The Kubernetes Authors.
++
++Licensed under the Apache License, Version 2.0 (the "License");
++you may not use this file except in compliance with the License.
++You may obtain a copy of the License at
++
++    http://www.apache.org/licenses/LICENSE-2.0
++
++Unless required by applicable law or agreed to in writing, software
++distributed under the License is distributed on an "AS IS" BASIS,
++WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++See the License for the specific language governing permissions and
++limitations under the License.
++*/
++
++package scheduler
++
++import (
++	"context"
++	"sync"
++	"testing"
++	"time"
++
++	corev1 "k8s.io/api/core/v1"
++	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
++	"k8s.io/component-base/featuregate"
++	testingclock "k8s.io/utils/clock/testing"
++	"sigs.k8s.io/controller-runtime/pkg/client"
++	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
++
++	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
++	qcache "sigs.k8s.io/kueue/pkg/cache/queue"
++	schdcache "sigs.k8s.io/kueue/pkg/cache/scheduler"
++	"sigs.k8s.io/kueue/pkg/constants"
++	"sigs.k8s.io/kueue/pkg/features"
++	preemptexpectations "sigs.k8s.io/kueue/pkg/scheduler/preemption/expectations"
++	"sigs.k8s.io/kueue/pkg/util/routine"
++	utiltesting "sigs.k8s.io/kueue/pkg/util/testing"
++	utiltestingapi "sigs.k8s.io/kueue/pkg/util/testing/v1beta2"
++	"sigs.k8s.io/kueue/pkg/workload"
++	"sigs.k8s.io/kueue/pkg/workloadslicing"
++)
++
++type regrowthFixture struct {
++	scheduler *Scheduler
++	snapshot  *schdcache.Snapshot
++	queues    *qcache.Manager
++	requeuer  interface{ ProcessRequeues(context.Context) int }
++	cache     *schdcache.Cache
++	client    client.Client
++	slice     *kueue.Workload
++	clock     *testingclock.FakeClock
++	wg        *sync.WaitGroup
++
++	mu      sync.Mutex
++	recheck time.Duration
++	fired   []func()
++}
++
++func (f *regrowthFixture) installAfterFunc() {
++	f.scheduler.regrowth.afterFunc = func(d time.Duration, fn func()) *time.Timer {
++		f.mu.Lock()
++		f.recheck = d
++		f.fired = append(f.fired, fn)
++		f.mu.Unlock()
++		return time.NewTimer(time.Hour)
++	}
++}
++
++func (f *regrowthFixture) runTimers() int {
++	f.mu.Lock()
++	fns := f.fired
++	f.fired = nil
++	f.mu.Unlock()
++	for _, fn := range fns {
++		fn()
++	}
++	return len(fns)
++}
++
++func (f *regrowthFixture) lastRecheck() time.Duration {
++	f.mu.Lock()
++	defer f.mu.Unlock()
++	return f.recheck
++}
++
++func (f *regrowthFixture) runCycle(ctx context.Context) {
++	f.scheduler.schedule(ctx)
++	f.wg.Wait()
++}
++
++func newRegrowthFixture(t *testing.T, now time.Time, strategy kueue.QueueingStrategy, quotaCPU, otherQuotaCPU string, slice *kueue.Workload, cached []client.Object, objects ...client.Object) *regrowthFixture {
++	t.Helper()
++	ctx, log := utiltesting.ContextWithLog(t)
++
++	flavor := utiltestingapi.MakeResourceFlavor("default").Obj()
++	victimCQ := utiltestingapi.MakeClusterQueue("victim").
++		QueueingStrategy(strategy).
++		ResourceGroup(*utiltestingapi.MakeFlavorQuotas("default").Resource(corev1.ResourceCPU, quotaCPU).Obj()).
++		Obj()
++	otherCQ := utiltestingapi.MakeClusterQueue("other").
++		ResourceGroup(*utiltestingapi.MakeFlavorQuotas("default").Resource(corev1.ResourceCPU, otherQuotaCPU).Obj()).
++		Obj()
++	victimLQ := utiltestingapi.MakeLocalQueue("victim", "default").ClusterQueue("victim").Obj()
++	otherLQ := utiltestingapi.MakeLocalQueue("other", "default").ClusterQueue("other").Obj()
++
++	allObjects := append([]client.Object{
++		utiltesting.MakeNamespace("default"),
++		flavor, victimCQ, otherCQ, victimLQ, otherLQ, slice,
++	}, objects...)
++	cl := utiltesting.NewClientBuilder().
++		WithObjects(allObjects...).
++		WithStatusSubresource(&kueue.Workload{}).
++		WithInterceptorFuncs(interceptor.Funcs{
++			SubResourceApply: utiltesting.TreatSSAAsStrategicMergeForApplyConfiguration,
++		}).
++		Build()
++
++	cqCache := schdcache.New(cl)
++	cqCache.AddOrUpdateResourceFlavor(log, flavor)
++	if err := cqCache.AddClusterQueue(ctx, victimCQ); err != nil {
++		t.Fatalf("AddClusterQueue(victim): %v", err)
++	}
++	if err := cqCache.AddClusterQueue(ctx, otherCQ); err != nil {
++		t.Fatalf("AddClusterQueue(other): %v", err)
++	}
++	if !cqCache.AddOrUpdateWorkload(ctx, log, slice) {
++		t.Fatalf("AddOrUpdateWorkload(slice) returned false")
++	}
++	for _, obj := range cached {
++		wl := obj.(*kueue.Workload)
++		if !cqCache.AddOrUpdateWorkload(ctx, log, wl) {
++			t.Fatalf("AddOrUpdateWorkload(%s) returned false", wl.Name)
++		}
++	}
++
++	expect := preemptexpectations.New()
++	qManager, requeuer := qcache.NewManagerForUnitTestsWithRequeuer(cl, cqCache, qcache.WithPreemptionExpectations(expect))
++	if err := qManager.AddClusterQueue(ctx, victimCQ); err != nil {
++		t.Fatalf("qManager.AddClusterQueue(victim): %v", err)
++	}
++	if err := qManager.AddClusterQueue(ctx, otherCQ); err != nil {
++		t.Fatalf("qManager.AddClusterQueue(other): %v", err)
++	}
++	if err := qManager.AddLocalQueue(ctx, victimLQ); err != nil {
++		t.Fatalf("qManager.AddLocalQueue(victim): %v", err)
++	}
++	if err := qManager.AddLocalQueue(ctx, otherLQ); err != nil {
++		t.Fatalf("qManager.AddLocalQueue(other): %v", err)
++	}
++	// Drain initial CQ/LQ setup requeues so tests observe only notifications
++	// triggered by regrowth.retry or the periodic recheck timer.
++	requeuer.ProcessRequeues(ctx)
++
++	fakeClock := testingclock.NewFakeClock(now)
++	s := New(qManager, cqCache, cl, &utiltesting.EventRecorder{},
++		WithClock(t, fakeClock),
++		WithPreemptionExpectations(expect),
++	)
++	wg := &sync.WaitGroup{}
++	s.setAdmissionRoutineWrapper(routine.NewWrapper(
++		func() { wg.Add(1) },
++		func() { wg.Done() },
++	))
++	snap, err := cqCache.Snapshot(ctx)
++	if err != nil {
++		t.Fatalf("Snapshot(): %v", err)
++	}
++
++	f := &regrowthFixture{
++		scheduler: s,
++		snapshot:  snap,
++		queues:    qManager,
++		requeuer:  requeuer,
++		cache:     cqCache,
++		client:    cl,
++		slice:     slice,
++		clock:     fakeClock,
++		wg:        wg,
++	}
++	f.installAfterFunc()
++	return f
++}
++
++func (f *regrowthFixture) probeEntry(t *testing.T, minCount int32) *entry {
++	t.Helper()
++	_, log := utiltesting.ContextWithLog(t)
++	wl := utiltestingapi.MakeWorkload("probe", "default").
++		Queue("victim").
++		Annotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
++		Annotation(workloadslicing.WorkloadSliceReplacementFor, string(workload.Key(f.slice))).
++		PodSets(*utiltestingapi.MakePodSet("workers", 8).SetMinimumCount(minCount).Request(corev1.ResourceCPU, "1").Obj()).
++		Obj()
++	info := workload.NewInfo(log, wl)
++	info.ClusterQueue = "victim"
++	return &entry{Head: qcache.Head{Info: *info}}
++}
++
++func makeShrunkSlice(now time.Time, admittedCount, retainedCount int32, preemptor string, requestedAt time.Time) *kueue.Workload {
++	wl := utiltestingapi.MakeWorkload("slice", "default").
++		Queue("victim").
++		Annotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
++		Annotation(constants.PartialPreemptionAnnotation, "true").
++		PodSets(*utiltestingapi.MakePodSet("workers", 8).Request(corev1.ResourceCPU, "1").Obj()).
++		ReserveQuotaAt(utiltestingapi.MakeAdmission("victim").PodSets(
++			utiltestingapi.MakePodSetAssignment("workers").
++				Count(admittedCount).
++				PartialPreemptionRetainedCount(retainedCount).
++				Assignment(corev1.ResourceCPU, "default", "4").Obj()).Obj(), now).
++		AdmittedAt(true, now)
++	if preemptor != "" {
++		wl.Annotation(constants.PartialPreemptionPreemptorAnnotation, preemptor)
++	}
++	if !requestedAt.IsZero() {
++		wl.Annotation(constants.PartialPreemptionRequestedAtAnnotation, requestedAt.UTC().Format(time.RFC3339))
++	}
++	return wl.Obj()
++}
++
++func TestRegrowthHold(t *testing.T) {
++	now := time.Now().Truncate(time.Second)
++	requested := now.Add(-time.Minute)
++
++	preemptor := func() *utiltestingapi.WorkloadWrapper {
++		return utiltestingapi.MakeWorkload("preemptor", "default").
++			Queue("other").
++			PodSets(*utiltestingapi.MakePodSet("main", 4).Request(corev1.ResourceCPU, "1").Obj())
++	}
++	reserved := func(cq kueue.ClusterQueueReference) *utiltestingapi.WorkloadWrapper {
++		return preemptor().ReserveQuotaAt(utiltestingapi.MakeAdmission(cq).PodSets(
++			utiltestingapi.MakePodSetAssignment("main").Count(4).Assignment(corev1.ResourceCPU, "default", "4").Obj()).Obj(), now)
++	}
++	evicted := func(at time.Time, status metav1.ConditionStatus, reason string) client.Object {
++		return preemptor().Condition(metav1.Condition{
++			Type:               kueue.WorkloadEvicted,
++			Status:             status,
++			Reason:             reason,
++			LastTransitionTime: metav1.NewTime(at),
++		}).Obj()
++	}
++	released := func(requestedAt time.Time) *kueue.Workload {
++		return makeShrunkSlice(now, 4, 4, "default/preemptor", requestedAt)
++	}
++
++	cases := map[string]struct {
++		gate        bool
++		slice       *kueue.Workload
++		objects     []client.Object
++		cached      []client.Object
++		wantHeld    bool
++		wantRecheck time.Duration
++	}{
++		"pending retained count holds the probe back": {
++			gate:        true,
++			slice:       makeShrunkSlice(now, 8, 4, "", time.Time{}),
++			wantHeld:    true,
++			wantRecheck: regrowthHoldRecheck,
++		},
++		"pending retained count near timeout caps recheck at remaining timeout": {
++			gate:        true,
++			slice:       makeShrunkSlice(now, 8, 4, "default/preemptor", now.Add(-workload.PartialPreemptionTimeout+2*time.Second)),
++			wantHeld:    true,
++			wantRecheck: 2 * time.Second,
++		},
++		"pending retained count past timeout releases the hold": {
++			gate:     true,
++			slice:    makeShrunkSlice(now, 8, 4, "default/preemptor", now.Add(-workload.PartialPreemptionTimeout)),
++			wantHeld: false,
++		},
++		"gate off: pending retained count does not hold the probe back": {
++			gate:     false,
++			slice:    makeShrunkSlice(now, 8, 4, "default/preemptor", requested),
++			wantHeld: false,
++		},
++		"pending preemptor holds the probe back after quota release": {
++			gate:        true,
++			slice:       released(requested),
++			objects:     []client.Object{preemptor().Obj()},
++			wantHeld:    true,
++			wantRecheck: regrowthHoldRecheck,
++		},
++		"gate off: pending preemptor does not hold the probe back": {
++			gate:     false,
++			slice:    released(requested),
++			objects:  []client.Object{preemptor().Obj()},
++			wantHeld: false,
++		},
++		"recheck of preemptor hold about to time out fires at timeout": {
++			gate:        true,
++			slice:       released(now.Add(-workload.PartialPreemptionTimeout + 2*time.Second)),
++			objects:     []client.Object{preemptor().Obj()},
++			wantHeld:    true,
++			wantRecheck: 2 * time.Second,
++		},
++		"hold ends when request reaches partial preemption timeout": {
++			gate:     true,
++			slice:    released(now.Add(-workload.PartialPreemptionTimeout)),
++			objects:  []client.Object{preemptor().Obj()},
++			wantHeld: false,
++		},
++		"preemptor without request timestamp does not hold the probe back": {
++			gate:     true,
++			slice:    makeShrunkSlice(now, 4, 4, "default/preemptor", time.Time{}),
++			objects:  []client.Object{preemptor().Obj()},
++			wantHeld: false,
++		},
++		"preemptor holding quota in snapshot releases the probe": {
++			gate:     true,
++			slice:    released(requested),
++			objects:  []client.Object{reserved("other").Obj()},
++			cached:   []client.Object{reserved("other").Obj()},
++			wantHeld: false,
++		},
++		"preemptor holding quota in API only releases the probe": {
++			gate:     true,
++			slice:    released(requested),
++			objects:  []client.Object{reserved("not-in-cache").Obj()},
++			wantHeld: false,
++		},
++		"preemptor evicted after request time releases the probe": {
++			gate:     true,
++			slice:    released(requested),
++			objects:  []client.Object{evicted(requested.Add(time.Second), metav1.ConditionTrue, kueue.WorkloadEvictedByPreemption)},
++			wantHeld: false,
++		},
++		"preemptor deactivated and reactivated after request still holds the probe back": {
++			gate:        true,
++			slice:       released(requested),
++			objects:     []client.Object{evicted(requested.Add(time.Second), metav1.ConditionTrue, kueue.WorkloadDeactivated)},
++			wantHeld:    true,
++			wantRecheck: regrowthHoldRecheck,
++		},
++		"preemptor whose eviction ended after request still holds the probe back": {
++			gate:        true,
++			slice:       released(requested),
++			objects:     []client.Object{evicted(requested.Add(time.Second), metav1.ConditionFalse, kueue.WorkloadEvictedByPreemption)},
++			wantHeld:    true,
++			wantRecheck: regrowthHoldRecheck,
++		},
++		"preemptor evicted before request still holds the probe back": {
++			gate:        true,
++			slice:       released(requested),
++			objects:     []client.Object{evicted(requested.Add(-time.Second), metav1.ConditionTrue, kueue.WorkloadEvictedByPreemption)},
++			wantHeld:    true,
++			wantRecheck: regrowthHoldRecheck,
++		},
++		"inactive preemptor releases the probe": {
++			gate:     true,
++			slice:    released(requested),
++			objects:  []client.Object{preemptor().Active(false).Obj()},
++			wantHeld: false,
++		},
++		"finished preemptor releases the probe": {
++			gate:     true,
++			slice:    released(requested),
++			objects:  []client.Object{preemptor().Finished().Obj()},
++			wantHeld: false,
++		},
++		"deleted preemptor releases the probe": {
++			gate:     true,
++			slice:    released(requested),
++			wantHeld: false,
++		},
++	}
++
++	for name, tc := range cases {
++		t.Run(name, func(t *testing.T) {
++			features.SetFeatureGatesDuringTest(t, map[featuregate.Feature]bool{
++				features.ElasticJobsViaWorkloadSlices:                          true,
++				features.ElasticJobsViaWorkloadSlicesWithPartialReplicaScaleUp: true,
++				features.PartialPreemption:                                     true,
++				features.ReclaimablePods:                                       true,
++				features.PartialPreemptionExtensions:                           tc.gate,
++			})
++			ctx, log := utiltesting.ContextWithLog(t)
++			f := newRegrowthFixture(t, now, kueue.BestEffortFIFO, "8", "8", tc.slice, tc.cached, tc.objects...)
++			e := f.probeEntry(t, 4)
++
++			got, nominated := f.scheduler.nominateWorkload(ctx, log, e.Head, f.snapshot)
++			held := got.requeueReason == qcache.RequeueReasonRegrowthHeld
++			if held != tc.wantHeld || held == nominated {
++				t.Fatalf("nominateWorkload() nominated = %v, requeueReason = %q, want held = %v", nominated, got.requeueReason, tc.wantHeld)
++			}
++
++			f.scheduler.regrowth.mu.Lock()
++			defer f.scheduler.regrowth.mu.Unlock()
++			if recorded := f.scheduler.regrowth.held.Has(workload.Key(e.Obj)); recorded != tc.wantHeld {
++				t.Errorf("held slice recorded for retry = %v, want %v", recorded, tc.wantHeld)
++			}
++			if timer, armed := f.scheduler.regrowth.rechecks[workload.Key(e.Obj)]; armed != tc.wantHeld {
++				t.Errorf("recheck timer armed = %v, want %v", armed, tc.wantHeld)
++			} else if armed {
++				timer.Stop()
++				if gotRecheck := f.lastRecheck(); gotRecheck != tc.wantRecheck {
++					t.Errorf("recheck duration = %v, want %v", gotRecheck, tc.wantRecheck)
++				}
++			}
++		})
++	}
++}
++
++func TestRegrowthHoldReleasedWhenPreemptorAdmitted(t *testing.T) {
++	features.SetFeatureGatesDuringTest(t, map[featuregate.Feature]bool{
++		features.ElasticJobsViaWorkloadSlices:                          true,
++		features.ElasticJobsViaWorkloadSlicesWithPartialReplicaScaleUp: true,
++		features.PartialPreemption:                                     true,
++		features.ReclaimablePods:                                       true,
++		features.PartialPreemptionExtensions:                           true,
++	})
++
++	now := time.Now().Truncate(time.Second)
++	ctx, log := utiltesting.ContextWithLog(t)
++
++	slice := makeShrunkSlice(now, 4, 4, "default/preemptor", now.Add(-time.Minute))
++	probe := utiltestingapi.MakeWorkload("probe", "default").
++		Queue("victim").
++		Annotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
++		Annotation(workloadslicing.WorkloadSliceReplacementFor, string(workload.Key(slice))).
++		PodSets(*utiltestingapi.MakePodSet("workers", 8).SetMinimumCount(4).Request(corev1.ResourceCPU, "1").Obj()).
++		Obj()
++	preemptor := utiltestingapi.MakeWorkload("preemptor", "default").
++		Queue("other").
++		PodSets(*utiltestingapi.MakePodSet("main", 4).Request(corev1.ResourceCPU, "1").Obj()).
++		Obj()
++
++	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
++	defer cancel()
++	f := newRegrowthFixture(t, now, kueue.BestEffortFIFO, "8", "8", slice, nil, probe, preemptor)
++	go f.queues.CleanUpOnContext(ctx)
++	if err := f.queues.AddOrUpdateWorkload(ctx, log, probe); err != nil {
++		t.Fatalf("AddOrUpdateWorkload(probe): %v", err)
++	}
++	if err := f.queues.AddOrUpdateWorkload(ctx, log, preemptor); err != nil {
++		t.Fatalf("AddOrUpdateWorkload(preemptor): %v", err)
++	}
++
++	// Cycle 1: preemptor is admitted in "other", while probe is held in "victim" and then
++	// requeued from inadmissible by regrowth.retry because the cycle admitted a workload.
++	f.runCycle(ctx)
++
++	gotPreemptor := &kueue.Workload{}
++	if err := f.client.Get(ctx, client.ObjectKeyFromObject(preemptor), gotPreemptor); err != nil {
++		t.Fatalf("getting preemptor: %v", err)
++	}
++	if !workload.HasQuotaReservation(gotPreemptor) {
++		t.Fatalf("expected preemptor to have quota reservation after cycle 1")
++	}
++	gotProbe := &kueue.Workload{}
++	if err := f.client.Get(ctx, client.ObjectKeyFromObject(probe), gotProbe); err != nil {
++		t.Fatalf("getting probe: %v", err)
++	}
++	if workload.HasQuotaReservation(gotProbe) {
++		t.Fatalf("expected probe to stay held during cycle 1 while preemptor was still pending")
++	}
++
++	if moved := f.requeuer.ProcessRequeues(ctx); moved == 0 {
++		t.Fatalf("expected retry to notify requeuer for held probe")
++	}
++	// Cycle 2: probe was requeued by retry (no timers fired) and is now admitted because
++	// preemptor holds quota in the cache snapshot.
++	f.runCycle(ctx)
++
++	if err := f.client.Get(ctx, client.ObjectKeyFromObject(probe), gotProbe); err != nil {
++		t.Fatalf("getting probe after cycle 2: %v", err)
++	}
++	if !workload.HasQuotaReservation(gotProbe) {
++		t.Fatalf("expected probe to be admitted in cycle 2 after preemptor admission")
++	}
++}
++
++func TestRegrowthHoldReleasedOnPreemptorDeletionViaRecheck(t *testing.T) {
++	features.SetFeatureGatesDuringTest(t, map[featuregate.Feature]bool{
++		features.ElasticJobsViaWorkloadSlices:                          true,
++		features.ElasticJobsViaWorkloadSlicesWithPartialReplicaScaleUp: true,
++		features.PartialPreemption:                                     true,
++		features.ReclaimablePods:                                       true,
++		features.PartialPreemptionExtensions:                           true,
++	})
++
++	now := time.Now().Truncate(time.Second)
++	ctx, log := utiltesting.ContextWithLog(t)
++
++	slice := makeShrunkSlice(now, 4, 4, "default/preemptor", now.Add(-time.Minute))
++	probe := utiltestingapi.MakeWorkload("probe", "default").
++		Queue("victim").
++		Annotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
++		Annotation(workloadslicing.WorkloadSliceReplacementFor, string(workload.Key(slice))).
++		PodSets(*utiltestingapi.MakePodSet("workers", 8).SetMinimumCount(4).Request(corev1.ResourceCPU, "1").Obj()).
++		Obj()
++	// Preemptor exists in the API (not queued in the victim CQ) and stays pending.
++	preemptor := utiltestingapi.MakeWorkload("preemptor", "default").
++		Queue("other").
++		PodSets(*utiltestingapi.MakePodSet("main", 4).Request(corev1.ResourceCPU, "1").Obj()).
++		Obj()
++
++	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
++	defer cancel()
++	f := newRegrowthFixture(t, now, kueue.BestEffortFIFO, "8", "0", slice, nil, probe, preemptor)
++	go f.queues.CleanUpOnContext(ctx)
++	if err := f.queues.AddOrUpdateWorkload(ctx, log, probe); err != nil {
++		t.Fatalf("AddOrUpdateWorkload(probe): %v", err)
++	}
++
++	// Cycle 1: preemptor cannot fit in "other" (0 quota), so probe is held and moved to
++	// inadmissible with a recheck timer armed and no retry triggered.
++	f.runCycle(ctx)
++	gotPreemptor := &kueue.Workload{}
++	if err := f.client.Get(ctx, client.ObjectKeyFromObject(preemptor), gotPreemptor); err != nil {
++		t.Fatalf("getting preemptor: %v", err)
++	}
++	if workload.HasQuotaReservation(gotPreemptor) {
++		t.Fatal("expected preemptor to stay pending without quota reservation")
++	}
++	gotProbe := &kueue.Workload{}
++	if err := f.client.Get(ctx, client.ObjectKeyFromObject(probe), gotProbe); err != nil {
++		t.Fatalf("getting probe: %v", err)
++	}
++	if workload.HasQuotaReservation(gotProbe) {
++		t.Fatal("expected probe to be held while preemptor exists and is pending")
++	}
++	if f.lastRecheck() != regrowthHoldRecheck {
++		t.Fatalf("recheck duration = %v, want %v", f.lastRecheck(), regrowthHoldRecheck)
++	}
++	if moved := f.requeuer.ProcessRequeues(ctx); moved != 0 {
++		t.Fatalf("expected no retry requeues before periodic recheck, got %d", moved)
++	}
++
++	// Delete the preemptor; without the periodic recheck, probe remains inadmissible.
++	if err := f.client.Delete(ctx, preemptor); err != nil {
++		t.Fatalf("deleting preemptor: %v", err)
++	}
++	if pending := f.queues.PendingWorkloadsInfo("victim"); len(pending) == 0 {
++		t.Fatal("expected probe to still be pending in victim queue")
++	}
++	if moved := f.requeuer.ProcessRequeues(ctx); moved != 0 {
++		t.Fatalf("expected probe to stay inadmissible until periodic recheck fires, got %d", moved)
++	}
++
++	// Fire the periodic recheck timer, moving probe back from inadmissible to active.
++	if fired := f.runTimers(); fired != 1 {
++		t.Fatalf("fired timers = %d, want 1", fired)
++	}
++
++	if moved := f.requeuer.ProcessRequeues(ctx); moved == 0 {
++		t.Fatalf("expected periodic recheck to notify requeuer for held probe")
++	}
++	// Cycle 2: probe is now admitted.
++	f.runCycle(ctx)
++	if err := f.client.Get(ctx, client.ObjectKeyFromObject(probe), gotProbe); err != nil {
++		t.Fatalf("getting probe after recheck: %v", err)
++	}
++	if !workload.HasQuotaReservation(gotProbe) {
++		t.Fatal("expected probe to be admitted after preemptor deletion and periodic recheck")
++	}
++}
++
++func TestRegrowthHoldDoesNotBlockStrictFIFO(t *testing.T) {
++	features.SetFeatureGatesDuringTest(t, map[featuregate.Feature]bool{
++		features.ElasticJobsViaWorkloadSlices:                          true,
++		features.ElasticJobsViaWorkloadSlicesWithPartialReplicaScaleUp: true,
++		features.PartialPreemption:                                     true,
++		features.ReclaimablePods:                                       true,
++		features.PartialPreemptionExtensions:                           true,
++	})
++
++	now := time.Now().Truncate(time.Second)
++	ctx, log := utiltesting.ContextWithLog(t)
++
++	slice := makeShrunkSlice(now, 4, 4, "default/preemptor", now.Add(-time.Minute))
++	probe := utiltestingapi.MakeWorkload("probe", "default").
++		Queue("victim").
++		Priority(100).
++		Annotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
++		Annotation(workloadslicing.WorkloadSliceReplacementFor, string(workload.Key(slice))).
++		PodSets(*utiltestingapi.MakePodSet("workers", 8).SetMinimumCount(4).Request(corev1.ResourceCPU, "1").Obj()).
++		Obj()
++	behind := utiltestingapi.MakeWorkload("behind", "default").
++		Queue("victim").
++		Priority(10).
++		PodSets(*utiltestingapi.MakePodSet("main", 4).Request(corev1.ResourceCPU, "1").Obj()).
++		Obj()
++	preemptor := utiltestingapi.MakeWorkload("preemptor", "default").
++		Queue("other").
++		PodSets(*utiltestingapi.MakePodSet("main", 4).Request(corev1.ResourceCPU, "1").Obj()).
++		Obj()
++
++	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
++	defer cancel()
++	f := newRegrowthFixture(t, now, kueue.StrictFIFO, "8", "0", slice, nil, probe, behind, preemptor)
++	go f.queues.CleanUpOnContext(ctx)
++	if err := f.queues.AddOrUpdateWorkload(ctx, log, probe); err != nil {
++		t.Fatalf("AddOrUpdateWorkload(probe): %v", err)
++	}
++	if err := f.queues.AddOrUpdateWorkload(ctx, log, behind); err != nil {
++		t.Fatalf("AddOrUpdateWorkload(behind): %v", err)
++	}
++
++	// Cycle 1: higher-priority probe is popped first, held, and requeued as inadmissible while
++	// preemptor remains pending without quota.
++	f.runCycle(ctx)
++	gotPreemptor := &kueue.Workload{}
++	if err := f.client.Get(ctx, client.ObjectKeyFromObject(preemptor), gotPreemptor); err != nil {
++		t.Fatalf("getting preemptor: %v", err)
++	}
++	if workload.HasQuotaReservation(gotPreemptor) {
++		t.Fatal("expected preemptor to stay pending without quota reservation")
++	}
++	gotProbe := &kueue.Workload{}
++	if err := f.client.Get(ctx, client.ObjectKeyFromObject(probe), gotProbe); err != nil {
++		t.Fatalf("getting probe: %v", err)
++	}
++	if workload.HasQuotaReservation(gotProbe) {
++		t.Fatal("expected probe to stay held")
++	}
++
++	// Cycle 2: lower-priority workload behind probe in the StrictFIFO queue is admitted while
++	// probe remains held.
++	f.runCycle(ctx)
++	gotBehind := &kueue.Workload{}
++	if err := f.client.Get(ctx, client.ObjectKeyFromObject(behind), gotBehind); err != nil {
++		t.Fatalf("getting behind workload: %v", err)
++	}
++	if !workload.HasQuotaReservation(gotBehind) {
++		t.Fatal("expected lower-priority workload in StrictFIFO queue to be admitted behind held probe")
++	}
++	if err := f.client.Get(ctx, client.ObjectKeyFromObject(probe), gotProbe); err != nil {
++		t.Fatalf("getting probe after cycle 2: %v", err)
++	}
++	if workload.HasQuotaReservation(gotProbe) {
++		t.Fatal("expected probe to stay held after behind workload is admitted")
++	}
++}
+diff --git a/pkg/workloadslicing/regrowth_parity_test.go b/pkg/workloadslicing/regrowth_parity_test.go
+new file mode 100644
+index 0000000..e068e75
+--- /dev/null
++++ b/pkg/workloadslicing/regrowth_parity_test.go
+@@ -0,0 +1,213 @@
++/*
++Copyright The Kubernetes Authors.
++
++Licensed under the Apache License, Version 2.0 (the "License");
++you may not use this file except in compliance with the License.
++You may obtain a copy of the License at
++
++    http://www.apache.org/licenses/LICENSE-2.0
++
++Unless required by applicable law or agreed to in writing, software
++distributed under the License is distributed on an "AS IS" BASIS,
++WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++See the License for the specific language governing permissions and
++limitations under the License.
++*/
++
++package workloadslicing
++
++import (
++	"testing"
++	"time"
++
++	batchv1 "k8s.io/api/batch/v1"
++	corev1 "k8s.io/api/core/v1"
++	"k8s.io/component-base/featuregate"
++	"k8s.io/utils/clock"
++	"k8s.io/utils/ptr"
++	"sigs.k8s.io/controller-runtime/pkg/client"
++
++	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
++	"sigs.k8s.io/kueue/pkg/constants"
++	"sigs.k8s.io/kueue/pkg/features"
++	utiltesting "sigs.k8s.io/kueue/pkg/util/testing"
++	utiltestingapi "sigs.k8s.io/kueue/pkg/util/testing/v1beta2"
++	testingjob "sigs.k8s.io/kueue/pkg/util/testingjobs/job"
++	"sigs.k8s.io/kueue/pkg/workload"
++)
++
++func TestRegrowthParityRegrowsAfterReclaim(t *testing.T) {
++	now := time.Now().Truncate(time.Second)
++	gvk := batchv1.SchemeGroupVersion.WithKind("Job")
++	job := testingjob.MakeJob("job", "ns").
++		UID("job-uid").
++		SetAnnotation(EnabledAnnotationKey, EnabledAnnotationValue).
++		SetAnnotation(constants.ElasticJobScaleUpStrategyAnnotationKey, constants.ElasticJobScaleUpStrategyPartial).
++		SetAnnotation(constants.PartialPreemptionAnnotation, "true").
++		Obj()
++
++	features.SetFeatureGatesDuringTest(t, map[featuregate.Feature]bool{
++		features.ElasticJobsViaWorkloadSlices:                          true,
++		features.ElasticJobsViaWorkloadSlicesWithPartialReplicaScaleUp: true,
++		features.PartialPreemption:                                     true,
++		features.ReclaimablePods:                                       true,
++	})
++
++	makeShrunkSlice := func(specCount, admittedCount, retainedCount int32) *kueue.Workload {
++		return utiltestingapi.MakeWorkload("slice", "ns").
++			OwnerReference(gvk, job.Name, string(job.UID)).
++			Annotation(EnabledAnnotationKey, EnabledAnnotationValue).
++			Annotation(constants.PartialPreemptionAnnotation, "true").
++			Creation(now.Add(-time.Minute)).
++			PodSets(*utiltestingapi.MakePodSet("workers", int(specCount)).SetMinimumCount(4).Request(corev1.ResourceCPU, "1").Obj()).
++			ReserveQuotaAt(utiltestingapi.MakeAdmission("cq").PodSets(
++				utiltestingapi.MakePodSetAssignment("workers").
++					Count(admittedCount).
++					PartialPreemptionRetainedCount(retainedCount).
++					Assignment(corev1.ResourceCPU, "default", "4").Obj()).Obj(), now).
++			AdmittedAt(true, now).
++			Obj()
++	}
++
++	t.Run("defers scale-up probe while retained count is still pending", func(t *testing.T) {
++		ctx, _ := utiltesting.ContextWithLog(t)
++		slice := makeShrunkSlice(8, 8, 4)
++		cl := testWorkloadClientBuilder().WithObjects(slice).Build()
++		m := &Manager{Client: cl, Clock: clock.RealClock{}}
++		got, compatible, err := m.EnsureWorkloadSlices(ctx, []kueue.PodSet{
++			*utiltestingapi.MakePodSet("workers", 8).SetMinimumCount(4).Request(corev1.ResourceCPU, "1").Obj(),
++		}, job, gvk)
++		if err != nil || !compatible {
++			t.Fatalf("EnsureWorkloadSlices() = (%v, %v, %v), want compatible without error", got, compatible, err)
++		}
++		if got == nil || got.Name != "slice" {
++			t.Fatalf("EnsureWorkloadSlices() returned %v, want existing slice while retainedCount is pending", got)
++		}
++	})
++
++	t.Run("requests scale-up probe once quota is released down to retained count", func(t *testing.T) {
++		ctx, _ := utiltesting.ContextWithLog(t)
++		slice := makeShrunkSlice(8, 4, 4)
++		cl := testWorkloadClientBuilder().WithObjects(slice).Build()
++		m := &Manager{Client: cl, Clock: clock.RealClock{}}
++		got, compatible, err := m.EnsureWorkloadSlices(ctx, []kueue.PodSet{
++			*utiltestingapi.MakePodSet("workers", 8).SetMinimumCount(4).Request(corev1.ResourceCPU, "1").Obj(),
++		}, job, gvk)
++		if err != nil || !compatible {
++			t.Fatalf("EnsureWorkloadSlices() = (%v, %v, %v), want compatible without error", got, compatible, err)
++		}
++		if got != nil {
++			t.Fatalf("EnsureWorkloadSlices() returned %s, want nil to create scale-up probe", got.Name)
++		}
++	})
++}
++
++func TestRegrowthParityDropProbeAfterScaleDown(t *testing.T) {
++	now := time.Now().Truncate(time.Second)
++	gvk := batchv1.SchemeGroupVersion.WithKind("Job")
++	job := testingjob.MakeJob("job", "ns").
++		UID("job-uid").
++		SetAnnotation(EnabledAnnotationKey, EnabledAnnotationValue).
++		SetAnnotation(constants.ElasticJobScaleUpStrategyAnnotationKey, constants.ElasticJobScaleUpStrategyPartial).
++		SetAnnotation(constants.PartialPreemptionAnnotation, "true").
++		Obj()
++
++	newSlices := func() (*kueue.Workload, *kueue.Workload) {
++		slice := utiltestingapi.MakeWorkload("slice", "ns").
++			OwnerReference(gvk, job.Name, string(job.UID)).
++			Annotation(EnabledAnnotationKey, EnabledAnnotationValue).
++			Annotation(constants.PartialPreemptionAnnotation, "true").
++			Creation(now.Add(-time.Minute)).
++			PodSets(*utiltestingapi.MakePodSet("workers", 8).SetMinimumCount(4).Request(corev1.ResourceCPU, "1").Obj()).
++			ReserveQuotaAt(utiltestingapi.MakeAdmission("cq").PodSets(
++				utiltestingapi.MakePodSetAssignment("workers").
++					Count(4).
++					PartialPreemptionRetainedCount(4).
++					Assignment(corev1.ResourceCPU, "default", "4").Obj()).Obj(), now).
++			AdmittedAt(true, now).
++			Obj()
++		probe := utiltestingapi.MakeWorkload("probe", "ns").
++			OwnerReference(gvk, job.Name, string(job.UID)).
++			Annotation(EnabledAnnotationKey, EnabledAnnotationValue).
++			Annotation(WorkloadSliceReplacementFor, string(workload.Key(slice))).
++			Creation(now).
++			PodSets(*utiltestingapi.MakePodSet("workers", 8).SetMinimumCount(4).Request(corev1.ResourceCPU, "1").Obj()).
++			Obj()
++		return slice, probe
++	}
++
++	cases := map[string]struct {
++		gate             bool
++		scaleDownTo      int32
++		wantSelectedName string
++		wantSelectedCnt  int32
++		wantProbeFinish  bool
++	}{
++		"gate on: scale down to shrunk admitted count drops probe and lowers admitted slice": {
++			gate:             true,
++			scaleDownTo:      4,
++			wantSelectedName: "slice",
++			wantSelectedCnt:  4,
++			wantProbeFinish:  true,
++		},
++		"gate on: scale down below shrunk admitted count drops probe and lowers admitted slice": {
++			gate:             true,
++			scaleDownTo:      2,
++			wantSelectedName: "slice",
++			wantSelectedCnt:  2,
++			wantProbeFinish:  true,
++		},
++		"gate on: scale down still above shrunk admitted count keeps probe": {
++			gate:             true,
++			scaleDownTo:      6,
++			wantSelectedName: "probe",
++			wantSelectedCnt:  6,
++			wantProbeFinish:  false,
++		},
++		"gate off: keeps upstream behavior (resizes probe instead of dropping it)": {
++			gate:             false,
++			scaleDownTo:      4,
++			wantSelectedName: "probe",
++			wantSelectedCnt:  4,
++			wantProbeFinish:  false,
++		},
++	}
++
++	for name, tc := range cases {
++		t.Run(name, func(t *testing.T) {
++			features.SetFeatureGatesDuringTest(t, map[featuregate.Feature]bool{
++				features.ElasticJobsViaWorkloadSlices:                          true,
++				features.ElasticJobsViaWorkloadSlicesWithPartialReplicaScaleUp: true,
++				features.PartialPreemption:                                     true,
++				features.ReclaimablePods:                                       true,
++				features.PartialPreemptionExtensions:                           tc.gate,
++			})
++			ctx, _ := utiltesting.ContextWithLog(t)
++			slice, probe := newSlices()
++			cl := testWorkloadClientBuilder().WithObjects(slice, probe).Build()
++			m := &Manager{Client: cl, Clock: clock.RealClock{}}
++
++			got, compatible, err := m.EnsureWorkloadSlices(ctx, []kueue.PodSet{
++				*utiltestingapi.MakePodSet("workers", int(tc.scaleDownTo)).SetMinimumCount(min(int32(4), tc.scaleDownTo)).Request(corev1.ResourceCPU, "1").Obj(),
++			}, job, gvk)
++			if err != nil || !compatible {
++				t.Fatalf("EnsureWorkloadSlices() = (%v, %v, %v), want compatible without error", got, compatible, err)
++			}
++			if got == nil || got.Name != tc.wantSelectedName {
++				t.Fatalf("EnsureWorkloadSlices() selected = %v, want %s", got, tc.wantSelectedName)
++			}
++			if got.Spec.PodSets[0].Count != tc.wantSelectedCnt {
++				t.Errorf("selected slice Count = %d, want %d", got.Spec.PodSets[0].Count, tc.wantSelectedCnt)
++			}
++
++			storedProbe := &kueue.Workload{}
++			if err := cl.Get(ctx, client.ObjectKeyFromObject(probe), storedProbe); err != nil {
++				t.Fatalf("getting probe: %v", err)
++			}
++			if finished := workload.IsFinished(storedProbe); finished != tc.wantProbeFinish {
++				t.Errorf("probe finished = %v, want %v", finished, tc.wantProbeFinish)
++			}
++			_ = ptr.To[int32](0)
++		})
++	}
++}
+diff --git a/test/integration/singlecluster/controller/jobs/raycluster/raycluster_controller_regrowth_hold_test.go b/test/integration/singlecluster/controller/jobs/raycluster/raycluster_controller_regrowth_hold_test.go
+new file mode 100644
+index 0000000..bfbceae
+--- /dev/null
++++ b/test/integration/singlecluster/controller/jobs/raycluster/raycluster_controller_regrowth_hold_test.go
+@@ -0,0 +1,260 @@
++/*
++Copyright The Kubernetes Authors.
++
++Licensed under the Apache License, Version 2.0 (the "License");
++you may not use this file except in compliance with the License.
++You may obtain a copy of the License at
++
++    http://www.apache.org/licenses/LICENSE-2.0
++
++Unless required by applicable law or agreed to in writing, software
++distributed under the License is distributed on an "AS IS" BASIS,
++WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++See the License for the specific language governing permissions and
++limitations under the License.
++*/
++
++package raycluster
++
++import (
++	"fmt"
++	"time"
++
++	"github.com/onsi/ginkgo/v2"
++	"github.com/onsi/gomega"
++	rayv1 "github.com/ray-project/kuberay/ray-operator/apis/ray/v1"
++	corev1 "k8s.io/api/core/v1"
++	"k8s.io/apimachinery/pkg/api/resource"
++	"k8s.io/component-base/featuregate"
++	"k8s.io/utils/ptr"
++	"sigs.k8s.io/controller-runtime/pkg/client"
++
++	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
++	"sigs.k8s.io/kueue/pkg/constants"
++	"sigs.k8s.io/kueue/pkg/features"
++	utilpod "sigs.k8s.io/kueue/pkg/util/pod"
++	utiltestingapi "sigs.k8s.io/kueue/pkg/util/testing/v1beta2"
++	testingpod "sigs.k8s.io/kueue/pkg/util/testingjobs/pod"
++	testingraycluster "sigs.k8s.io/kueue/pkg/util/testingjobs/raycluster"
++	"sigs.k8s.io/kueue/pkg/workload"
++	"sigs.k8s.io/kueue/pkg/workloadslicing"
++	"sigs.k8s.io/kueue/test/integration/framework"
++	"sigs.k8s.io/kueue/test/util/behavioral"
++)
++
++var _ = ginkgo.Describe("RayCluster regrowth hold", ginkgo.Ordered, ginkgo.Label("job:ray", "area:jobs"), func() {
++	const (
++		headPodSet    kueue.PodSetReference = "head"
++		workersPodSet kueue.PodSetReference = workersGroupName
++	)
++
++	var (
++		ns             *corev1.Namespace
++		resourceFlavor *kueue.ResourceFlavor
++		victimCQ       *kueue.ClusterQueue
++		victimLQ       *kueue.LocalQueue
++		preemptorCQ    *kueue.ClusterQueue
++		preemptorLQ    *kueue.LocalQueue
++	)
++
++	ginkgo.BeforeAll(func() {
++		features.SetFeatureGatesDuringTest(ginkgo.GinkgoTB(), map[featuregate.Feature]bool{
++			features.ElasticJobsViaWorkloadSlices:                          true,
++			features.ElasticJobsViaWorkloadSlicesWithPartialReplicaScaleUp: true,
++			features.PartialPreemption:                                     true,
++			features.ReclaimablePods:                                       true,
++			features.PartialPreemptionExtensions:                           true,
++		})
++		fwk.StartManager(ctx, cfg, managerAndSchedulerSetup())
++	})
++
++	ginkgo.AfterAll(func() {
++		fwk.StopManager(ctx)
++	})
++
++	mintPod := func(name, wlName string, podSet kueue.PodSetReference) {
++		ginkgo.GinkgoHelper()
++		pod := testingpod.MakePod(name, ns.Name).
++			Annotation(kueue.WorkloadAnnotation, wlName).
++			Annotation(kueue.WorkloadSliceNameAnnotation, wlName).
++			Label(constants.PodSetLabel, string(podSet)).
++			Gate(kueue.ElasticJobSchedulingGate).
++			Obj()
++		behavioral.MustCreate(ctx, k8sClient, pod)
++	}
++
++	expectPods := func(podSet kueue.PodSetReference, want int) {
++		ginkgo.GinkgoHelper()
++		gomega.Eventually(func(g gomega.Gomega) {
++			pods := &corev1.PodList{}
++			g.Expect(k8sClient.List(ctx, pods, client.InNamespace(ns.Name),
++				client.MatchingLabels{constants.PodSetLabel: string(podSet)})).Should(gomega.Succeed())
++			g.Expect(pods.Items).Should(gomega.HaveLen(want))
++			for i := range pods.Items {
++				g.Expect(utilpod.HasGate(&pods.Items[i], kueue.ElasticJobSchedulingGate)).Should(gomega.BeFalse())
++			}
++		}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
++	}
++
++	// setupShrunkCluster admits an elastic RayCluster with 4 workers, creates a pending
++	// preemptor in preemptorCQ (which starts with 0 pod quota), stamps partial preemption
++	// onto the admitted workload to shrink workers down to 2, and waits for the scale-up
++	// probe to appear while staying held.
++	setupShrunkCluster := func() (*kueue.Workload, *kueue.Workload, *kueue.Workload) {
++		ginkgo.GinkgoHelper()
++		const (
++			workers int32 = 4
++			target  int32 = 2
++		)
++
++		victim := testingraycluster.MakeCluster("victim", ns.Name).
++			SetAnnotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
++			SetAnnotation(constants.ElasticJobScaleUpStrategyAnnotationKey, constants.ElasticJobScaleUpStrategyPartial).
++			SetAnnotation(constants.PartialPreemptionAnnotation, "true").
++			NodeAnnotation(rayv1.WorkerNode, constants.PodSetPartialPreemptionMinRetainedCountAnnotation, "1").
++			Queue(victimLQ.Name).
++			RequestWorkerGroup(corev1.ResourceCPU, "1").
++			FirstWorkerGroupReplicas(workers, 1, workers).
++			Obj()
++		behavioral.MustCreate(ctx, k8sClient, victim)
++
++		wl := &behavioral.ExpectWorkloadsInNamespace(ctx, k8sClient, ns.Name, 1)[0]
++		behavioral.ExpectPodSetAdmittedCount(ctx, k8sClient, wl, workersPodSet, workers)
++		mintPod("victim-head", wl.Name, headPodSet)
++		for i := range workers {
++			mintPod(fmt.Sprintf("victim-worker-%d", i), wl.Name, workersPodSet)
++		}
++		expectPods(headPodSet, 1)
++		expectPods(workersPodSet, int(workers))
++
++		preemptor := utiltestingapi.MakeWorkload("preemptor", ns.Name).
++			Queue(kueue.LocalQueueName(preemptorLQ.Name)).
++			PodSets(*utiltestingapi.MakePodSet("main", 2).Request(corev1.ResourceCPU, "1").Obj()).
++			Obj()
++		behavioral.MustCreate(ctx, k8sClient, preemptor)
++
++		ginkgo.By("recording the partial-preemption request and shrinking the victim to 2 workers", func() {
++			gomega.Eventually(func(g gomega.Gomega) {
++				g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(wl), wl)).Should(gomega.Succeed())
++				workload.SetPartialPreemptionRequest(wl, workload.Key(preemptor), time.Now().UTC())
++				g.Expect(k8sClient.Update(ctx, wl)).Should(gomega.Succeed())
++			}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
++
++			gomega.Eventually(func(g gomega.Gomega) {
++				g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(wl), wl)).Should(gomega.Succeed())
++				g.Expect(wl.Status.Admission).ShouldNot(gomega.BeNil())
++				for i := range wl.Status.Admission.PodSetAssignments {
++					psa := &wl.Status.Admission.PodSetAssignments[i]
++					if psa.Name == workersPodSet {
++						psa.PartialPreemption = &kueue.PodSetPartialPreemptionStatus{
++							RetainedCount: ptr.To(target),
++						}
++					}
++				}
++				workload.SetPartiallyPreemptedCondition(wl, time.Now(), true,
++					kueue.InClusterQueueReason, "shrunk for preemptor")
++				g.Expect(k8sClient.Status().Update(ctx, wl)).Should(gomega.Succeed())
++			}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
++
++			expectPods(workersPodSet, int(target))
++			behavioral.ExpectPodSetAdmittedCount(ctx, k8sClient, wl, workersPodSet, target)
++		})
++
++		var probe *kueue.Workload
++		ginkgo.By("waiting for the scale-up probe to be created and held while the preemptor is pending", func() {
++			gomega.Eventually(func(g gomega.Gomega) {
++				var list kueue.WorkloadList
++				g.Expect(k8sClient.List(ctx, &list, client.InNamespace(ns.Name))).Should(gomega.Succeed())
++				probe = nil
++				for i := range list.Items {
++					item := &list.Items[i]
++					if key := workloadslicing.ReplacementForKey(item); key != nil && *key == workload.Key(wl) {
++						probe = item.DeepCopy()
++						break
++					}
++				}
++				g.Expect(probe).ShouldNot(gomega.BeNil())
++			}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
++
++			gomega.Consistently(func(g gomega.Gomega) {
++				got := &kueue.Workload{}
++				g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(probe), got)).Should(gomega.Succeed())
++				g.Expect(workload.HasQuotaReservation(got)).Should(gomega.BeFalse())
++			}, behavioral.ConsistentDuration, behavioral.ShortInterval).Should(gomega.Succeed())
++		})
++
++		return wl, probe, preemptor
++	}
++
++	ginkgo.BeforeEach(func() {
++		ns = behavioral.CreateNamespaceFromPrefixWithLog(ctx, k8sClient, "ray-regrowth-hold-")
++		resourceFlavor = utiltestingapi.MakeResourceFlavor("default").Obj()
++		behavioral.MustCreate(ctx, k8sClient, resourceFlavor)
++
++		// victimCQ has room for 1 head + 4 workers (5 pods), so after shrinking to 2 workers
++		// 2 pods are free and only the regrowth hold keeps the scale-up probe pending.
++		victimCQ = utiltestingapi.MakeClusterQueue("victim-cq").
++			ResourceGroup(*utiltestingapi.MakeFlavorQuotas(resourceFlavor.Name).
++				Resource(corev1.ResourcePods, "5").
++				Resource(corev1.ResourceCPU, "100").
++				Obj()).
++			Obj()
++		behavioral.MustCreate(ctx, k8sClient, victimCQ)
++		victimLQ = utiltestingapi.MakeLocalQueue("victim-lq", ns.Name).ClusterQueue(victimCQ.Name).Obj()
++		behavioral.MustCreate(ctx, k8sClient, victimLQ)
++
++		preemptorCQ = utiltestingapi.MakeClusterQueue("preemptor-cq").
++			ResourceGroup(*utiltestingapi.MakeFlavorQuotas(resourceFlavor.Name).
++				Resource(corev1.ResourcePods, "0").
++				Resource(corev1.ResourceCPU, "100").
++				Obj()).
++			Obj()
++		behavioral.MustCreate(ctx, k8sClient, preemptorCQ)
++		preemptorLQ = utiltestingapi.MakeLocalQueue("preemptor-lq", ns.Name).ClusterQueue(preemptorCQ.Name).Obj()
++		behavioral.MustCreate(ctx, k8sClient, preemptorLQ)
++	})
++
++	ginkgo.AfterEach(func() {
++		gomega.Expect(behavioral.DeleteNamespace(ctx, k8sClient, ns)).To(gomega.Succeed())
++		behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, victimCQ, true)
++		behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, preemptorCQ, true)
++		behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, resourceFlavor, true)
++	})
++
++	ginkgo.It("admits the held probe after the preemptor is admitted", framework.SlowSpec, func() {
++		wl, probe, preemptor := setupShrunkCluster()
++
++		ginkgo.By("granting quota to preemptorCQ so the preemptor is admitted", func() {
++			gomega.Eventually(func(g gomega.Gomega) {
++				g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(preemptorCQ), preemptorCQ)).Should(gomega.Succeed())
++				for i := range preemptorCQ.Spec.ResourceGroups[0].Flavors[0].Resources {
++					if preemptorCQ.Spec.ResourceGroups[0].Flavors[0].Resources[i].Name == corev1.ResourcePods {
++						preemptorCQ.Spec.ResourceGroups[0].Flavors[0].Resources[i].NominalQuota = resource.MustParse("2")
++					}
++				}
++				g.Expect(k8sClient.Update(ctx, preemptorCQ)).Should(gomega.Succeed())
++			}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
++
++			behavioral.ExpectWorkloadsToBeAdmitted(ctx, k8sClient, preemptor)
++		})
++
++		ginkgo.By("verifying the probe is admitted and replaces the shrunk slice", func() {
++			behavioral.ExpectPodSetAdmittedCount(ctx, k8sClient, probe, workersPodSet, 4)
++			behavioral.ExpectWorkloadToFinish(ctx, k8sClient, client.ObjectKeyFromObject(wl))
++		})
++	})
++
++	ginkgo.It("admits the held probe after the preemptor is deleted", framework.SlowSpec, func() {
++		wl, probe, preemptor := setupShrunkCluster()
++
++		ginkgo.By("deleting the pending preemptor", func() {
++			gomega.Expect(k8sClient.Delete(ctx, preemptor)).Should(gomega.Succeed())
++			behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, preemptor, false)
++		})
++
++		ginkgo.By("verifying the periodic recheck releases the probe and admits it", func() {
++			behavioral.ExpectPodSetAdmittedCount(ctx, k8sClient, probe, workersPodSet, 4)
++			behavioral.ExpectWorkloadToFinish(ctx, k8sClient, client.ObjectKeyFromObject(wl))
++		})
++	})
++})

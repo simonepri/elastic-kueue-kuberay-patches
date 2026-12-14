@@ -10,7 +10,7 @@ Determining admission feasibility in Kueue requires evaluating complex queue hie
 Expose a dry-run admission simulation endpoint under /apis/visibility.kueue.x-k8s.io/v1beta2/namespaces/{namespace}/localqueues/{localqueue}/simulate behind the PreSubmissionSimulator feature gate. Allow clients to POST hypothetical Job or Workload manifests and return simulated admission decisions, flavor allocations, pod set counts, and queue placement reasons without mutating cluster state.
 ---
 diff --git a/apis/visibility/openapi/zz_generated.openapi.go b/apis/visibility/openapi/zz_generated.openapi.go
-index 3e86c0da..65b9ab2c 100644
+index 3e86c0d..65b9ab2 100644
 --- a/apis/visibility/openapi/zz_generated.openapi.go
 +++ b/apis/visibility/openapi/zz_generated.openapi.go
 @@ -33,68 +33,75 @@ import (
@@ -587,7 +587,7 @@ index 3e86c0da..65b9ab2c 100644
 +	}
 +}
 diff --git a/apis/visibility/v1beta2/groupversion_info.go b/apis/visibility/v1beta2/groupversion_info.go
-index dc247c70..7f0b532c 100644
+index dc247c7..7f0b532 100644
 --- a/apis/visibility/v1beta2/groupversion_info.go
 +++ b/apis/visibility/v1beta2/groupversion_info.go
 @@ -44,7 +44,7 @@ var (
@@ -601,7 +601,7 @@ index dc247c70..7f0b532c 100644
  }
 diff --git a/apis/visibility/v1beta2/simulation_types.go b/apis/visibility/v1beta2/simulation_types.go
 new file mode 100644
-index 00000000..0b3ade4e
+index 0000000..0b3ade4
 --- /dev/null
 +++ b/apis/visibility/v1beta2/simulation_types.go
 @@ -0,0 +1,228 @@
@@ -834,7 +834,7 @@ index 00000000..0b3ade4e
 +	ReclaimTargetCounts map[v1beta2.PodSetReference]int32 `json:"reclaimTargetCounts,omitempty"`
 +}
 diff --git a/apis/visibility/v1beta2/zz_generated.deepcopy.go b/apis/visibility/v1beta2/zz_generated.deepcopy.go
-index 572a6a9d..d74eaaa3 100644
+index 572a6a9..d74eaaa 100644
 --- a/apis/visibility/v1beta2/zz_generated.deepcopy.go
 +++ b/apis/visibility/v1beta2/zz_generated.deepcopy.go
 @@ -21,7 +21,9 @@ limitations under the License.
@@ -1036,7 +1036,7 @@ index 572a6a9d..d74eaaa3 100644
 +	return out
 +}
 diff --git a/apis/visibility/v1beta2/zz_generated.model_name.go b/apis/visibility/v1beta2/zz_generated.model_name.go
-index aebd424a..3ac8d18c 100644
+index aebd424..3ac8d18 100644
 --- a/apis/visibility/v1beta2/zz_generated.model_name.go
 +++ b/apis/visibility/v1beta2/zz_generated.model_name.go
 @@ -55,3 +55,38 @@ func (in PendingWorkloadOptions) OpenAPIModelName() string {
@@ -1079,7 +1079,7 @@ index aebd424a..3ac8d18c 100644
 +	return "io.k8s.kueue.visibility.v1beta2.WorkloadSimulationStatus"
 +}
 diff --git a/cmd/kueue/app/server.go b/cmd/kueue/app/server.go
-index 96df5f64..f7b8115c 100644
+index 96df5f6..f7b8115 100644
 --- a/cmd/kueue/app/server.go
 +++ b/cmd/kueue/app/server.go
 @@ -31,7 +31,6 @@ import (
@@ -1211,7 +1211,7 @@ index 96df5f64..f7b8115c 100644
  	}
 diff --git a/cmd/kueue/app/simulation_options.go b/cmd/kueue/app/simulation_options.go
 new file mode 100644
-index 00000000..059728a8
+index 0000000..059728a
 --- /dev/null
 +++ b/cmd/kueue/app/simulation_options.go
 @@ -0,0 +1,97 @@
@@ -1314,7 +1314,7 @@ index 00000000..059728a8
 +}
 diff --git a/pkg/cache/queue/simulate.go b/pkg/cache/queue/simulate.go
 new file mode 100644
-index 00000000..b51e8824
+index 0000000..b51e882
 --- /dev/null
 +++ b/pkg/cache/queue/simulate.go
 @@ -0,0 +1,62 @@
@@ -1382,7 +1382,7 @@ index 00000000..b51e8824
 +}
 diff --git a/pkg/cache/scheduler/simulate.go b/pkg/cache/scheduler/simulate.go
 new file mode 100644
-index 00000000..80e764c8
+index 0000000..80e764c
 --- /dev/null
 +++ b/pkg/cache/scheduler/simulate.go
 @@ -0,0 +1,48 @@
@@ -1436,7 +1436,7 @@ index 00000000..80e764c8
 +}
 diff --git a/pkg/controller/jobframework/simulate.go b/pkg/controller/jobframework/simulate.go
 new file mode 100644
-index 00000000..ed9fc116
+index 0000000..ed9fc11
 --- /dev/null
 +++ b/pkg/controller/jobframework/simulate.go
 @@ -0,0 +1,285 @@
@@ -1726,7 +1726,7 @@ index 00000000..ed9fc116
 +	return nil
 +}
 diff --git a/pkg/features/kube_features.go b/pkg/features/kube_features.go
-index e11e41cf..3ac9a241 100644
+index 23d9298..ede0651 100644
 --- a/pkg/features/kube_features.go
 +++ b/pkg/features/kube_features.go
 @@ -217,6 +217,7 @@ const (
@@ -1737,15 +1737,15 @@ index e11e41cf..3ac9a241 100644
  
  	// owner: @pbundyra
  	// kep: https://github.com/kubernetes-sigs/kueue/tree/main/keps/2724-topology-aware-scheduling
-@@ -1206,6 +1207,7 @@ var defaultFeatureGateDependencies = map[featuregate.Feature][]featuregate.Featu
+@@ -1204,6 +1205,7 @@ var defaultFeatureGateDependencies = map[featuregate.Feature][]featuregate.Featu
+ 	KueueDRAExcludeDeviceClasses:                        {KueueDRAIntegration},
  	ConfigurablePreemptionLimits:                        {ConfigurablePreemptions},
  	FairSharingPreemptWithinClusterQueueFallback:        {FairSharingVerifyFinalTargets},
- 	PartialWorkerPreemption:                             {ElasticJobsViaWorkloadSlices, ReclaimablePods},
 +	PreSubmissionSimulator:                              {VisibilityOnDemand},
  }
  
  // defaultVersionedFeatureGates consists of all known Kueue-specific feature keys.
-@@ -1306,6 +1308,9 @@ var defaultVersionedFeatureGates = map[featuregate.Feature]featuregate.Versioned
+@@ -1304,6 +1306,9 @@ var defaultVersionedFeatureGates = map[featuregate.Feature]featuregate.Versioned
  	ElasticJobsViaWorkloadSlicesFlavorSplit: {
  		{Version: version.MustParse("0.20"), Default: false, PreRelease: featuregate.Alpha},
  	},
@@ -1756,10 +1756,10 @@ index e11e41cf..3ac9a241 100644
  		{Version: version.MustParse("0.13"), Default: false, PreRelease: featuregate.Alpha},
  		{Version: version.MustParse("0.14"), Default: true, PreRelease: featuregate.Beta},
 diff --git a/pkg/scheduler/scheduler.go b/pkg/scheduler/scheduler.go
-index 63f9f3a2..c18c851a 100644
+index 6b1070f..da7a650 100644
 --- a/pkg/scheduler/scheduler.go
 +++ b/pkg/scheduler/scheduler.go
-@@ -399,13 +399,9 @@ func (s *Scheduler) schedule(ctx context.Context) wait.SpeedSignal {
+@@ -397,13 +397,9 @@ func (s *Scheduler) schedule(ctx context.Context) wait.SpeedSignal {
  	startTime := s.clock.Now()
  	log.V(3).Info("Obtained heads", "headCount", len(heads), "waitDuration", startTime.Sub(cycleStartTime))
  
@@ -1777,7 +1777,7 @@ index 63f9f3a2..c18c851a 100644
  		s.requeueHeadsAfterSnapshotError(ctx, heads)
 diff --git a/pkg/scheduler/simulate.go b/pkg/scheduler/simulate.go
 new file mode 100644
-index 00000000..7eb705a7
+index 0000000..7eb705a
 --- /dev/null
 +++ b/pkg/scheduler/simulate.go
 @@ -0,0 +1,352 @@
@@ -2134,7 +2134,7 @@ index 00000000..7eb705a7
 +	return s.cache.Snapshot(ctx, snapshotOpts...)
 +}
 diff --git a/pkg/visibility/server.go b/pkg/visibility/server.go
-index 278d1183..e7d181f1 100644
+index 278d118..e7d181f 100644
 --- a/pkg/visibility/server.go
 +++ b/pkg/visibility/server.go
 @@ -45,6 +45,8 @@ import (
@@ -2189,10 +2189,10 @@ index 278d1183..e7d181f1 100644
  	return server.InstallAPIGroups(&apiGroupInfo)
 diff --git a/pkg/visibility/storage/simulate.go b/pkg/visibility/storage/simulate.go
 new file mode 100644
-index 00000000..f2ebf211
+index 0000000..8b32209
 --- /dev/null
 +++ b/pkg/visibility/storage/simulate.go
-@@ -0,0 +1,463 @@
+@@ -0,0 +1,469 @@
 +/*
 +Copyright The Kubernetes Authors.
 +
@@ -2635,20 +2635,26 @@ index 00000000..f2ebf211
 +		Priority:       priority.Priority(wl),
 +		Reason:         target.Reason,
 +	}
-+	if target.Remaining == nil {
++	if target.PartialPreemption == nil {
 +		return simulated
 +	}
 +	// The PodSets that keep fewer pods than the victim is charged for, as partial
-+	// preemption writes them to the reclaim target, which it never raises.
++	// preemption writes them to the retained count, which it never raises.
 +	granted := workload.ExtractGrantedPodSetCountsAfterReclaim(wl)
-+	existing := workload.ReclaimTargetCounts(wl)
 +	kept := make(map[kueue.PodSetReference]int32)
-+	for _, ps := range target.Remaining.TotalRequests {
-+		if count, found := granted[ps.Name]; found && ps.Count < count {
-+			kept[ps.Name] = ps.Count
-+			if set, found := existing[ps.Name]; found {
-+				kept[ps.Name] = min(set, ps.Count)
++	if target.PartialPreemption.ReducedInfo != nil {
++		for _, ps := range target.PartialPreemption.ReducedInfo.TotalRequests {
++			if count, found := granted[ps.Name]; found && ps.Count < count {
++				kept[ps.Name] = ps.Count
++				if set, found := workload.PreemptionRetainedCount(wl, ps.Name); found {
++					kept[ps.Name] = min(set, ps.Count)
++				}
 +			}
++		}
++	} else if count, found := granted[target.PartialPreemption.PodSet]; found && target.PartialPreemption.RetainedCount < count {
++		kept[target.PartialPreemption.PodSet] = target.PartialPreemption.RetainedCount
++		if set, found := workload.PreemptionRetainedCount(wl, target.PartialPreemption.PodSet); found {
++			kept[target.PartialPreemption.PodSet] = min(set, target.PartialPreemption.RetainedCount)
 +		}
 +	}
 +	if len(kept) > 0 {
@@ -2657,7 +2663,7 @@ index 00000000..f2ebf211
 +	return simulated
 +}
 diff --git a/pkg/visibility/storage/storage.go b/pkg/visibility/storage/storage.go
-index 6ac13e38..613b54ef 100644
+index 6ac13e3..613b54e 100644
 --- a/pkg/visibility/storage/storage.go
 +++ b/pkg/visibility/storage/storage.go
 @@ -17,16 +17,24 @@ limitations under the License.
@@ -2689,7 +2695,7 @@ index 6ac13e38..613b54ef 100644
  }
 diff --git a/pkg/workloadslicing/simulate.go b/pkg/workloadslicing/simulate.go
 new file mode 100644
-index 00000000..3e427b08
+index 0000000..3e427b0
 --- /dev/null
 +++ b/pkg/workloadslicing/simulate.go
 @@ -0,0 +1,35 @@
@@ -2730,7 +2736,7 @@ index 00000000..3e427b08
 +}
 diff --git a/pkg/controller/jobframework/simulate_internal_test.go b/pkg/controller/jobframework/simulate_internal_test.go
 new file mode 100644
-index 00000000..3601f9ec
+index 0000000..3601f9e
 --- /dev/null
 +++ b/pkg/controller/jobframework/simulate_internal_test.go
 @@ -0,0 +1,78 @@
@@ -2814,7 +2820,7 @@ index 00000000..3601f9ec
 +}
 diff --git a/pkg/controller/jobframework/simulate_test.go b/pkg/controller/jobframework/simulate_test.go
 new file mode 100644
-index 00000000..1d989dc3
+index 0000000..1d989dc
 --- /dev/null
 +++ b/pkg/controller/jobframework/simulate_test.go
 @@ -0,0 +1,484 @@
@@ -3304,7 +3310,7 @@ index 00000000..1d989dc3
 +}
 diff --git a/pkg/scheduler/simulate_consistency_test.go b/pkg/scheduler/simulate_consistency_test.go
 new file mode 100644
-index 00000000..4d10f5e1
+index 0000000..ab91ab9
 --- /dev/null
 +++ b/pkg/scheduler/simulate_consistency_test.go
 @@ -0,0 +1,264 @@
@@ -3419,11 +3425,11 @@ index 00000000..4d10f5e1
 +			want:      outcome{Mode: "Preempt", Targets: []string{"borrower"}},
 +		},
 +		"shrinks an elastic workload": {
-+			gates:  map[featuregate.Feature]bool{features.PartialWorkerPreemption: true},
++			gates:  map[featuregate.Feature]bool{features.PartialPreemption: true},
 +			queues: []*kueue.ClusterQueue{cpuQueue("cq", "4").Preemption(lowerPriority).Obj()},
 +			workloads: []*kueue.Workload{utiltestingapi.MakeWorkload("elastic", "default").Queue("lq-cq").Priority(1).
-+				Annotation(constants.ReclaimMinCountsAnnotation, "main=1").
-+				PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 4).Request(corev1.ResourceCPU, "1").Obj()).
++				Annotation(constants.PartialPreemptionAnnotation, "true").
++				PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 4).PartialPreemptionMinRetainedCount(1).Request(corev1.ResourceCPU, "1").Obj()).
 +				ReserveQuotaAt(utiltestingapi.MakeAdmission("cq").PodSets(utiltestingapi.MakePodSetAssignment(kueue.DefaultPodSetName).
 +					Count(4).Assignment(corev1.ResourceCPU, "default", "4").Obj()).Obj(), now).AdmittedAt(true, now).Obj()},
 +			incoming: incoming(10, "2").Obj(),
@@ -3564,7 +3570,7 @@ index 00000000..4d10f5e1
 +		switch {
 +		case wl.Name == "incoming" && wl.Status.Admission != nil:
 +			return outcome{Mode: "Fit"}
-+		case workload.IsEvicted(&wl) || wl.Annotations[constants.ReclaimTargetCountsAnnotation] != "":
++		case workload.IsEvicted(&wl) || workload.HasPendingPreemptionRetainedCount(&wl):
 +			result.Mode = "Preempt"
 +			result.Targets = append(result.Targets, wl.Name)
 +		}
@@ -3574,10 +3580,10 @@ index 00000000..4d10f5e1
 +}
 diff --git a/pkg/scheduler/simulate_test.go b/pkg/scheduler/simulate_test.go
 new file mode 100644
-index 00000000..03edebde
+index 0000000..608e7ab
 --- /dev/null
 +++ b/pkg/scheduler/simulate_test.go
-@@ -0,0 +1,252 @@
+@@ -0,0 +1,256 @@
 +/*
 +Copyright The Kubernetes Authors.
 +
@@ -3633,7 +3639,7 @@ index 00000000..03edebde
 +// scheduling. With the race detector on, it checks that a simulation shares no
 +// state with the running scheduler that either side writes without a lock.
 +func TestSimulateWhileScheduling(t *testing.T) {
-+	features.SetFeatureGatesDuringTest(t, map[featuregate.Feature]bool{features.TopologyAwareScheduling: true, features.PartialWorkerPreemption: true})
++	features.SetFeatureGatesDuringTest(t, map[featuregate.Feature]bool{features.TopologyAwareScheduling: true, features.PartialPreemption: true})
 +	const pending = 6
 +	now := time.Now().Truncate(time.Second)
 +	ctx, log := utiltesting.ContextWithLog(t)
@@ -3649,7 +3655,11 @@ index 00000000..03edebde
 +	}
 +	workloads := []kueue.Workload{
 +		*onNode("low-0", "x1", 1, 2).Obj(),
-+		*onNode("elastic", "x2", 1, 2).Annotation(constants.ReclaimMinCountsAnnotation, "main=1").Obj(),
++		func() kueue.Workload {
++			wl := onNode("elastic", "x2", 1, 2).Annotation(constants.PartialPreemptionAnnotation, "true").Obj()
++			wl.Spec.PodSets[0].PartialPreemption = &kueue.PodSetPartialPreemption{MinRetainedCount: new(int32(1))}
++			return *wl
++		}(),
 +	}
 +	for i := range pending {
 +		workloads = append(workloads, *utiltestingapi.MakeWorkload(fmt.Sprintf("pending-%d", i), "default").Queue("lq").Priority(10).
@@ -3760,7 +3770,7 @@ index 00000000..03edebde
 +	}
 +	var preempted []string
 +	for _, wl := range list.Items {
-+		if workload.IsEvicted(&wl) || wl.Annotations[constants.ReclaimTargetCountsAnnotation] != "" {
++		if workload.IsEvicted(&wl) || workload.HasPendingPreemptionRetainedCount(&wl) {
 +			preempted = append(preempted, wl.Name)
 +		}
 +	}
@@ -3832,7 +3842,7 @@ index 00000000..03edebde
 +}
 diff --git a/pkg/visibility/server_simulate_test.go b/pkg/visibility/server_simulate_test.go
 new file mode 100644
-index 00000000..57fdb967
+index 0000000..57fdb96
 --- /dev/null
 +++ b/pkg/visibility/server_simulate_test.go
 @@ -0,0 +1,249 @@
@@ -4087,7 +4097,7 @@ index 00000000..57fdb967
 +}
 diff --git a/pkg/visibility/storage/simulate_job_test.go b/pkg/visibility/storage/simulate_job_test.go
 new file mode 100644
-index 00000000..e5aa4cb2
+index 0000000..e5aa4cb
 --- /dev/null
 +++ b/pkg/visibility/storage/simulate_job_test.go
 @@ -0,0 +1,344 @@
@@ -4437,10 +4447,10 @@ index 00000000..e5aa4cb2
 +}
 diff --git a/pkg/visibility/storage/simulate_test.go b/pkg/visibility/storage/simulate_test.go
 new file mode 100644
-index 00000000..bdae6f27
+index 0000000..4d2f5d3
 --- /dev/null
 +++ b/pkg/visibility/storage/simulate_test.go
-@@ -0,0 +1,1132 @@
+@@ -0,0 +1,1138 @@
 +/*
 +Copyright The Kubernetes Authors.
 +
@@ -4880,13 +4890,13 @@ index 00000000..bdae6f27
 +			},
 +		},
 +		"shrinks an elastic workload instead of evicting it": {
-+			gates: map[featuregate.Feature]bool{features.PartialWorkerPreemption: true},
++			gates: map[featuregate.Feature]bool{features.PartialPreemption: true},
 +			setup: simulationSetup{
 +				clusterQueues: []*kueue.ClusterQueue{cpuClusterQueue("cq-a", "4").Preemption(lowerPriority).Obj()},
 +				workloads: []*kueue.Workload{
 +					utiltestingapi.MakeWorkload("elastic", simulationNamespace).Queue("lq-a").Priority(1).
-+						Annotation(constants.ReclaimMinCountsAnnotation, "main=1").
-+						PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 4).Request(corev1.ResourceCPU, "1").Obj()).
++						Annotation(constants.PartialPreemptionAnnotation, "true").
++						PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 4).PartialPreemptionMinRetainedCount(1).Request(corev1.ResourceCPU, "1").Obj()).
 +						ReserveQuotaAt(utiltestingapi.MakeAdmission("cq-a").PodSets(utiltestingapi.MakePodSetAssignment(kueue.DefaultPodSetName).
 +							Count(4).Assignment(corev1.ResourceCPU, "default", "4").Obj()).Obj(), now).
 +						AdmittedAt(true, now).Obj(),
@@ -5381,15 +5391,21 @@ index 00000000..bdae6f27
 +	now := time.Now()
 +	_, log := utiltesting.ContextWithLog(t)
 +	victim := workload.NewInfo(log, utiltestingapi.MakeWorkload("elastic", simulationNamespace).Queue("lq-a").
-+		Annotation(constants.ReclaimTargetCountsAnnotation, "main=1").
-+		PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 4).Request(corev1.ResourceCPU, "1").Obj()).
++		Annotation(constants.PartialPreemptionAnnotation, "true").
++		PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 4).PartialPreemptionMinRetainedCount(1).Request(corev1.ResourceCPU, "1").Obj()).
 +		ReserveQuotaAt(utiltestingapi.MakeAdmission("cq-a").PodSets(utiltestingapi.MakePodSetAssignment(kueue.DefaultPodSetName).
-+			Count(4).Assignment(corev1.ResourceCPU, "default", "4").Obj()).Obj(), now).Obj())
++			Count(4).PartialPreemptionRetainedCount(1).Assignment(corev1.ResourceCPU, "default", "4").Obj()).Obj(), now).Obj())
 +	victim.ClusterQueue = "cq-a"
++	reduced := *victim
++	reduced.TotalRequests = []workload.PodSetResources{*victim.TotalRequests[0].ScaledTo(2)}
 +	got := simulatedTarget(&preemption.Target{
 +		WorkloadInfo: victim,
 +		Reason:       kueue.InClusterQueueReason,
-+		Remaining:    policy.ShrunkTo(victim, workload.PodSetsCounts{kueue.DefaultPodSetName: 2}),
++		PartialPreemption: &policy.PartialPreemptionTarget{
++			PodSet:        kueue.DefaultPodSetName,
++			RetainedCount: 2,
++			ReducedInfo:   &reduced,
++		},
 +	})
 +	if diff := cmp.Diff(map[kueue.PodSetReference]int32{kueue.DefaultPodSetName: 1}, got.ReclaimTargetCounts); diff != "" {
 +		t.Errorf("Unexpected reclaim target counts (-want,+got):\n%s", diff)

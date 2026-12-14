@@ -121,10 +121,10 @@ index 0000000..7a6b874
 +	return nil
 +}
 diff --git a/pkg/controller/jobframework/reconciler.go b/pkg/controller/jobframework/reconciler.go
-index 1d8c607..296bf29 100644
+index 1fa7882..3b5b49a 100644
 --- a/pkg/controller/jobframework/reconciler.go
 +++ b/pkg/controller/jobframework/reconciler.go
-@@ -105,6 +105,7 @@ type JobReconciler struct {
+@@ -103,6 +103,7 @@ type JobReconciler struct {
  	queues                       *qcache.Manager
  	cache                        *schdcache.Cache
  	client                       client.Client
@@ -132,7 +132,7 @@ index 1d8c607..296bf29 100644
  	record                       events.EventRecorder
  	manageJobsWithoutQueueName   bool
  	managedJobsNamespaceSelector labels.Selector
-@@ -389,6 +390,7 @@ func NewReconciler(
+@@ -387,6 +388,7 @@ func NewReconciler(
  		queues:                       options.Queues,
  		cache:                        options.Cache,
  		client:                       client,
@@ -140,7 +140,7 @@ index 1d8c607..296bf29 100644
  		record:                       record,
  		manageJobsWithoutQueueName:   options.ManageJobsWithoutQueueName,
  		managedJobsNamespaceSelector: options.ManagedJobsNamespaceSelector,
-@@ -848,6 +850,9 @@ func (r *JobReconciler) reconcileSuspendedJob(ctx context.Context, job GenericJo
+@@ -831,6 +833,9 @@ func (r *JobReconciler) reconcileSuspendedJob(ctx context.Context, job GenericJo
  	// start the job if the workload has been admitted, and the job is still suspended
  	if workload.IsAdmitted(wl) {
  		log.V(4).Info("Job admitted, unsuspending")
@@ -150,7 +150,7 @@ index 1d8c607..296bf29 100644
  		if err := r.startJob(ctx, job, job.Object(), wl); err != nil {
  			if podset.IsPermanent(err) {
  				log.Error(err, "Job cannot start because of a permanent error")
-@@ -3007,6 +3012,7 @@ func (r *genericReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
+@@ -3066,6 +3071,7 @@ func (r *genericReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
  }
  
  func (r *genericReconciler) SetupWithManager(mgr ctrl.Manager) error {
@@ -476,12 +476,12 @@ index 9f1b833..87c7d34 100644
  }
  
 diff --git a/pkg/features/kube_features.go b/pkg/features/kube_features.go
-index b55116f..7720ff7 100644
+index 3ab14c8..558d004 100644
 --- a/pkg/features/kube_features.go
 +++ b/pkg/features/kube_features.go
-@@ -1077,6 +1077,9 @@ const (
- 	PartialPreemption       featuregate.Feature = "PartialPreemption"
- 	PartialWorkerPreemption featuregate.Feature = "PartialWorkerPreemption"
+@@ -1076,6 +1076,9 @@ const (
+ 	// workload tolerates downscaling.
+ 	PartialPreemption featuregate.Feature = "PartialPreemption"
  
 +	// RestoreJobSetChildTemplates clears prior admission placement from stopped child Jobs.
 +	RestoreJobSetChildTemplates featuregate.Feature = "RestoreJobSetChildTemplates"
@@ -489,7 +489,7 @@ index b55116f..7720ff7 100644
  	// DeferJobTemplateRestore waits for stopped Jobs before restoring their templates.
  	DeferJobTemplateRestore featuregate.Feature = "DeferJobTemplateRestore"
  
-@@ -1219,6 +1222,10 @@ var defaultFeatureGateDependencies = map[featuregate.Feature][]featuregate.Featu
+@@ -1244,6 +1247,10 @@ var defaultFeatureGateDependencies = map[featuregate.Feature][]featuregate.Featu
  // Entries are separated from each other with blank lines to avoid sweeping gofmt changes
  // when adding or removing one entry.
  var defaultVersionedFeatureGates = map[featuregate.Feature]featuregate.VersionedSpecs{

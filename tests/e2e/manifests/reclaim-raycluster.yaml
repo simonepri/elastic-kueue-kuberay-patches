@@ -8,7 +8,7 @@ metadata:
   annotations:
     kueue.x-k8s.io/elastic-job: "true"
     kueue.x-k8s.io/elastic-job-scale-up-strategy: partial
-    kueue.x-k8s.io/reclaim-min-counts: '{"workers":0}'
+    kueue.x-k8s.io/partial-preemption: "true"
 spec:
   rayVersion: "2.61.0"
   headGroupSpec:
@@ -31,6 +31,9 @@ spec:
       minReplicas: 0
       maxReplicas: 3
       template:
+        metadata:
+          annotations:
+            kueue.x-k8s.io/podset-partial-preemption-min-retained-count: "0"
         spec:
           containers:
             - name: ray-worker

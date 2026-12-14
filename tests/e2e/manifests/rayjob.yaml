@@ -8,7 +8,7 @@ metadata:
   annotations:
     kueue.x-k8s.io/elastic-job: "true"
     kueue.x-k8s.io/elastic-job-scale-up-strategy: partial
-    kueue.x-k8s.io/reclaim-min-counts: '{"workers":1}'
+    kueue.x-k8s.io/partial-preemption: "true"
 spec:
   submissionMode: HTTPMode
   entrypoint: "python -c 'import time; time.sleep(120)'"
@@ -36,6 +36,9 @@ spec:
         minReplicas: 1
         maxReplicas: 4
         template:
+          metadata:
+            annotations:
+              kueue.x-k8s.io/podset-partial-preemption-min-retained-count: "1"
           spec:
             priorityClassName: priority-low
             containers:

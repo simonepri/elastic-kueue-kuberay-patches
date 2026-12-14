@@ -1025,7 +1025,7 @@ spec:
   description: >
     Verifies TAS partial preemption extensions on an unconstrained-topology elastic RayCluster:
     1. Shrinking workers from 3 to 1 (above-zero floor) frees quota for a higher-priority TAS
-       preemptor while keeping the worker PodSet's topologyAssignment domains and head pod alive.
+       preemptor while keeping the worker PodSet's topology assignment and head pod alive.
     2. Shrinking workers further from 1 to 0 releases the worker PodSet's remaining TAS domain
        capacity so a second TAS preemptor admits while the Ray head survives and recreated
        workers remain gated and unscheduled.
@@ -1125,7 +1125,7 @@ spec:
                 (conditions[?type=='Admitted' && status=='True'] | length(@) > `0`): true
                 (conditions[?type=='PodsReady' && status=='True'] | length(@) > `0`): true
                 (admission.podSetAssignments[?name=='workers'] | [0].count): 3
-                (admission.podSetAssignments[?name=='workers'] | [0].topologyAssignment.domains | length(@ || `[]`) > `0`): true
+                (admission.podSetAssignments[?name=='workers'] | [0].topologyAssignment.slices | length(@ || `[]`) > `0`): true
         - assert:
             resource:
               (length(x_k8s_list($client, 'v1', 'Pod', $namespace).items[?status.phase == 'Running' && metadata.labels."ray.io/group" == 'workers'])): 3
@@ -1186,7 +1186,7 @@ spec:
                 (conditions[?type=='PartiallyPreempted' && status=='False' && reason=='QuotaReleased'] | length(@) > `0`): true
                 (admission.podSetAssignments[?name=='workers'] | [0].count): 1
                 (admission.podSetAssignments[?name=='workers'] | [0].partialPreemption.retainedCount): 1
-                (admission.podSetAssignments[?name=='workers'] | [0].topologyAssignment.domains | length(@ || `[]`) > `0`): true
+                (admission.podSetAssignments[?name=='workers'] | [0].topologyAssignment.slices | length(@ || `[]`) > `0`): true
         - assert:
             resource:
               (length(x_k8s_list($client, 'v1', 'Pod', $namespace).items[?status.phase == 'Running' && metadata.labels."job-name" == 'tas-preemptor-partial'])): 3
@@ -1451,7 +1451,8 @@ spec:
                 value: ($namespace)
             content: |
               set -eu
-              if kubectl -n "${NS}" create --dry-run=server -f - <<'EOF' >/dev/null 2>&1
+              manifest="$(mktemp)"
+              cat >"${manifest}" <<'EOF'
               apiVersion: ray.io/v1
               kind: RayCluster
               metadata:
@@ -1496,10 +1497,17 @@ spec:
                                 cpu: "100m"
                                 memory: "256Mi"
               EOF
-              then
+              if out="$(kubectl -n "${NS}" create --dry-run=server -f "${manifest}" 2>&1)"; then
                 echo "expected RayCluster webhook to reject min-retained-count not divisible by numOfHosts" >&2
                 exit 1
               fi
+              case "${out}" in
+                *"must be a multiple of numOfHosts"*) ;;
+                *)
+                  echo "RayCluster was rejected for another reason: ${out}" >&2
+                  exit 1
+                  ;;
+              esac
 
     - name: 03-submit-multihost-raycluster
       try:
@@ -1594,8 +1602,11 @@ spec:
                 | select((.metadata.annotations["kueue.x-k8s.io/partial-preemption-preemptor"] // "") | startswith($ns + "/job-reclaim-multihost-owner-job-"))
                 | select((.metadata.annotations["kueue.x-k8s.io/partial-preemption-requested-at"] // "") != "")
               ] | length == 1' >/dev/null
+              # The two surviving pods are both hosts of one replica: the shrink removed a whole replica.
               kubectl -n "${NS}" get pods -l ray.io/cluster=reclaim-multihost-raycluster,ray.io/group=multihost-workers -o json | jq -e '
                 ([.items[] | select(.status.phase == "Running")] | length == 2)
+                and ([.items[] | select(.status.phase == "Running") | .metadata.labels["ray.io/worker-group-replica-name"] // ""]
+                  | unique | length == 1 and .[0] != "")
                 and all(.items[] | select(.status.phase != "Running");
                   ((.spec.nodeName // "") == "")
                   and any(.spec.schedulingGates[]?; .name == "kueue.x-k8s.io/elastic-job"))

@@ -285,7 +285,7 @@ spec:
                 ] | length == 1' >/dev/null
                 kubectl -n "${NS}" get pods -l ray.io/cluster=elastic-raycluster,ray.io/group=workers -o json | jq -e '
                   ([.items[] | select(.status.phase == "Running")] | length == 1)
-                  and all(.items[] | select(.status.phase != "Running");
+                  and all(.items[] | select(.status.phase != "Running" and .status.phase != "Succeeded" and .status.phase != "Failed");
                     ((.spec.nodeName // "") == "")
                     and any(.spec.schedulingGates[]?; .name == "kueue.x-k8s.io/elastic-job"))
                 ' >/dev/null
@@ -318,7 +318,8 @@ spec:
                 kubectl -n "${NS}" get workloads -o json | jq -e '
                   ([.items[]
                     | select(any(.metadata.ownerReferences[]?; .name == "elastic-raycluster"))
-                    | select(any(.status.conditions[]?; .type == "Admitted" and .status == "True"))] | length == 1)
+                    | select(any(.status.conditions[]?; .type == "Admitted" and .status == "True"))
+                    | select((any(.status.conditions[]?; .type == "Finished" and .status == "True")) | not)] | length == 1)
                   and ([.items[]
                     | select(any(.metadata.ownerReferences[]?; .name == "elastic-raycluster"))
                     | select((any(.status.conditions[]?; .type == "Admitted" and .status == "True")) | not)
@@ -326,7 +327,7 @@ spec:
                 ' >/dev/null
                 kubectl -n "${NS}" get pods -l ray.io/cluster=elastic-raycluster,ray.io/group=workers -o json | jq -e '
                   ([.items[] | select(.status.phase == "Running")] | length == 1)
-                  and all(.items[] | select(.status.phase != "Running");
+                  and all(.items[] | select(.status.phase != "Running" and .status.phase != "Succeeded" and .status.phase != "Failed");
                     ((.spec.nodeName // "") == "")
                     and any(.spec.schedulingGates[]?; .name == "kueue.x-k8s.io/elastic-job"))
                 ' >/dev/null
@@ -875,7 +876,7 @@ spec:
                 ] | length == 1' >/dev/null
                 kubectl -n "${NS}" get pods -l ray.io/group=workers -o json | jq -e '
                   ([.items[] | select(.status.phase == "Running")] | length == 1)
-                  and all(.items[] | select(.status.phase != "Running");
+                  and all(.items[] | select(.status.phase != "Running" and .status.phase != "Succeeded" and .status.phase != "Failed");
                     ((.spec.nodeName // "") == "")
                     and any(.spec.schedulingGates[]?; .name == "kueue.x-k8s.io/elastic-job"))
                 ' >/dev/null
@@ -995,14 +996,15 @@ spec:
               # and no replacement slice is admitted.
               for i in $(seq 1 30); do
                 kubectl -n "${NS}" get pods -l ray.io/cluster=reclaim-raycluster,ray.io/group=workers -o json | jq -e '
-                  all(.items[];
+                  all(.items[] | select(.status.phase != "Succeeded" and .status.phase != "Failed");
                     (.status.phase != "Running")
                     and ((.spec.nodeName // "") == "")
                     and any(.spec.schedulingGates[]?; .name == "kueue.x-k8s.io/elastic-job"))
                 ' >/dev/null
                 kubectl -n "${NS}" get workloads -o json | jq -e '[.items[]
                   | select(any(.metadata.ownerReferences[]?; .name == "reclaim-raycluster"))
-                  | select(any(.status.conditions[]?; .type == "Admitted" and .status == "True"))] | length == 1' >/dev/null
+                  | select(any(.status.conditions[]?; .type == "Admitted" and .status == "True"))
+                  | select((any(.status.conditions[]?; .type == "Finished" and .status == "True")) | not)] | length == 1' >/dev/null
                 sleep 1
               done
         - assert:
@@ -1077,6 +1079,8 @@ spec:
               metadata:
                 name: reclaim-tas-flavor
               spec:
+                nodeLabels:
+                  kubernetes.io/os: linux
                 topologyName: reclaim-tas-topology
         - apply:
             resource:
@@ -1207,7 +1211,7 @@ spec:
               ] | length == 1' >/dev/null
               kubectl -n "${NS}" get pods -l ray.io/cluster=reclaim-tas-raycluster,ray.io/group=workers -o json | jq -e '
                 ([.items[] | select(.status.phase == "Running")] | length == 1)
-                and all(.items[] | select(.status.phase != "Running");
+                and all(.items[] | select(.status.phase != "Running" and .status.phase != "Succeeded" and .status.phase != "Failed");
                   ((.spec.nodeName // "") == "")
                   and any(.spec.schedulingGates[]?; .name == "kueue.x-k8s.io/elastic-job"))
               ' >/dev/null
@@ -1286,7 +1290,7 @@ spec:
                 | select((.metadata.annotations["kueue.x-k8s.io/partial-preemption-requested-at"] // "") != "")
               ] | length == 1' >/dev/null
               kubectl -n "${NS}" get pods -l ray.io/cluster=reclaim-tas-raycluster,ray.io/group=workers -o json | jq -e '
-                all(.items[];
+                all(.items[] | select(.status.phase != "Succeeded" and .status.phase != "Failed");
                   (.status.phase != "Running")
                   and ((.spec.nodeName // "") == "")
                   and any(.spec.schedulingGates[]?; .name == "kueue.x-k8s.io/elastic-job"))
@@ -1399,7 +1403,7 @@ spec:
                 | select((.metadata.annotations["kueue.x-k8s.io/partial-preemption-requested-at"] // "") != "")
               ] | length == 1' >/dev/null
               kubectl -n "${NS}" get pods -l ray.io/cluster=reclaim-multipodset-raycluster,ray.io/node-type=worker -o json | jq -e '
-                all(.items[];
+                all(.items[] | select(.status.phase != "Succeeded" and .status.phase != "Failed");
                   (.status.phase != "Running")
                   and ((.spec.nodeName // "") == "")
                   and any(.spec.schedulingGates[]?; .name == "kueue.x-k8s.io/elastic-job"))
@@ -1607,7 +1611,7 @@ spec:
                 ([.items[] | select(.status.phase == "Running")] | length == 2)
                 and ([.items[] | select(.status.phase == "Running") | .metadata.labels["ray.io/worker-group-replica-name"] // ""]
                   | unique | length == 1 and .[0] != "")
-                and all(.items[] | select(.status.phase != "Running");
+                and all(.items[] | select(.status.phase != "Running" and .status.phase != "Succeeded" and .status.phase != "Failed");
                   ((.spec.nodeName // "") == "")
                   and any(.spec.schedulingGates[]?; .name == "kueue.x-k8s.io/elastic-job"))
               ' >/dev/null

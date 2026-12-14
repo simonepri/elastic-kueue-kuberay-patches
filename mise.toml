@@ -144,9 +144,8 @@ run = "go test -race ./controllers/ray/... -skip TestAPIs"
 
 [tasks."test:kueue"]
 description = "Run patched Kueue unit tests"
-dir = "third_party/kueue"
 depends = ["patch:kueue"]
-run = "go test -race ./pkg/..."
+run = "build/kueue/test-unit.sh"
 
 [tasks."test:kueue-integration"]
 description = "Run patched Kueue Ginkgo integration tests"

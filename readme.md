@@ -168,8 +168,8 @@ mise run patch                # Applies all patches
 # Run unit and integration tests
 mise run test:interlink       # Patched interLink unit tests
 mise run test:kuberay         # Patched KubeRay unit tests (with race detector)
-mise run test:kueue           # Patched Kueue unit tests (with race detector)
-mise run test:kueue-integration # Patched Kueue Ginkgo integration suites against envtest
+mise run test:kueue           # Patched Kueue unit tests (with race detector; supports -- --shard K/N)
+mise run test:kueue-integration # Patched Kueue Ginkgo integration suites against envtest (supports -- --shard K/N)
 mise run test:checks          # Static RBAC and topology bounds checks
 
 # Build patched images

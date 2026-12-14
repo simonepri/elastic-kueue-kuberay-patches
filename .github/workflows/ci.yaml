@@ -37,31 +37,96 @@ jobs:
       - name: Check Gofmt on Patched Kueue Go Files
         run: mise run test:gofmt-patched
 
-  kueue-unit-tests:
-    name: Kueue Unit Tests
+  kueue-unit-tests-shard:
+    name: Kueue Unit Tests (${{ matrix.shard }}/4)
     needs: [validate-patches]
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4]
     steps:
       - uses: actions/checkout@v7
       - name: Install Mise
         uses: jdx/mise-action@v5
         with:
           cache: true
+      - name: Cache Go Build and Module Cache
+        uses: actions/cache@v6
+        with:
+          path: |
+            ~/go/pkg/mod
+            ~/.cache/go-build
+          key: go-${{ runner.os }}-${{ runner.arch }}-kueue-unit-${{ matrix.shard }}-${{ hashFiles('mise.toml', 'patches/kueue/upstream.env', 'patches/kueue/*.patch') }}
+          restore-keys: |
+            go-${{ runner.os }}-${{ runner.arch }}-kueue-unit-${{ matrix.shard }}-
+            go-${{ runner.os }}-${{ runner.arch }}-kueue-unit-
+            go-${{ runner.os }}-${{ runner.arch }}-
       - name: Run Patched Kueue Unit Tests
-        run: mise run test:kueue
+        run: mise run test:kueue -- --shard ${{ matrix.shard }}/4
+
+  kueue-unit-tests:
+    name: Kueue Unit Tests
+    needs: [validate-patches, kueue-unit-tests-shard]
+    if: ${{ always() }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Verify All Kueue Unit Test Shards Passed
+        run: |
+          if [ "${{ needs.validate-patches.result }}" != "success" ]; then
+            echo "Validate Upstream Patch Rebase did not succeed (result: ${{ needs.validate-patches.result }})" >&2
+            exit 1
+          fi
+          if [ "${{ needs.kueue-unit-tests-shard.result }}" != "success" ]; then
+            echo "Kueue unit test shards did not succeed (result: ${{ needs.kueue-unit-tests-shard.result }})" >&2
+            exit 1
+          fi
+
+  kueue-integration-tests-shard:
+    name: Kueue Integration Tests (${{ matrix.shard }}/3)
+    needs: [validate-patches]
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3]
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install Mise
+        uses: jdx/mise-action@v5
+        with:
+          cache: true
+      - name: Cache Go Build, Module, and Envtest Assets
+        uses: actions/cache@v6
+        with:
+          path: |
+            ~/go/pkg/mod
+            ~/.cache/go-build
+            ~/.local/share/kubebuilder-envtest
+          key: go-${{ runner.os }}-${{ runner.arch }}-kueue-integration-${{ matrix.shard }}-${{ hashFiles('mise.toml', 'patches/kueue/upstream.env', 'patches/kueue/*.patch') }}
+          restore-keys: |
+            go-${{ runner.os }}-${{ runner.arch }}-kueue-integration-${{ matrix.shard }}-
+            go-${{ runner.os }}-${{ runner.arch }}-kueue-integration-
+            go-${{ runner.os }}-${{ runner.arch }}-
+      - name: Run Patched Kueue Integration Tests
+        run: mise run test:kueue-integration -- --shard ${{ matrix.shard }}/3
 
   kueue-integration-tests:
     name: Kueue Integration Tests
-    needs: [validate-patches]
+    needs: [validate-patches, kueue-integration-tests-shard]
+    if: ${{ always() }}
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
-      - name: Install Mise
-        uses: jdx/mise-action@v5
-        with:
-          cache: true
-      - name: Run Patched Kueue Integration Tests
-        run: mise run test:kueue-integration
+      - name: Verify All Kueue Integration Test Shards Passed
+        run: |
+          if [ "${{ needs.validate-patches.result }}" != "success" ]; then
+            echo "Validate Upstream Patch Rebase did not succeed (result: ${{ needs.validate-patches.result }})" >&2
+            exit 1
+          fi
+          if [ "${{ needs.kueue-integration-tests-shard.result }}" != "success" ]; then
+            echo "Kueue integration test shards did not succeed (result: ${{ needs.kueue-integration-tests-shard.result }})" >&2
+            exit 1
+          fi
 
   kuberay-unit-tests:
     name: KubeRay Unit Tests
@@ -73,6 +138,15 @@ jobs:
         uses: jdx/mise-action@v5
         with:
           cache: true
+      - name: Cache Go Build and Module Cache
+        uses: actions/cache@v6
+        with:
+          path: |
+            ~/go/pkg/mod
+            ~/.cache/go-build
+          key: go-${{ runner.os }}-${{ runner.arch }}-kuberay-unit-${{ hashFiles('mise.toml', 'patches/kuberay/upstream.env', 'patches/kuberay/*.patch') }}
+          restore-keys: |
+            go-${{ runner.os }}-${{ runner.arch }}-kuberay-unit-
       - name: Run Patched KubeRay Unit Tests
         run: mise run test:kuberay
 
@@ -86,12 +160,21 @@ jobs:
         uses: jdx/mise-action@v5
         with:
           cache: true
+      - name: Cache Go Build and Module Cache
+        uses: actions/cache@v6
+        with:
+          path: |
+            ~/go/pkg/mod
+            ~/.cache/go-build
+          key: go-${{ runner.os }}-${{ runner.arch }}-interlink-unit-${{ hashFiles('mise.toml', 'patches/interlink/upstream.env', 'patches/interlink/*.patch') }}
+          restore-keys: |
+            go-${{ runner.os }}-${{ runner.arch }}-interlink-unit-
       - name: Run Patched Virtual Kubelet Unit Tests
         run: mise run test:interlink
 
   e2e-integration-tests:
     name: Canonical E2E Integration Test
-    needs: [validate-patches, kueue-unit-tests, kuberay-unit-tests]
+    needs: [validate-patches]
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
@@ -100,6 +183,38 @@ jobs:
         uses: jdx/mise-action@v5
         with:
           cache: true
+      - name: Cache Go Build and Module Cache
+        uses: actions/cache@v6
+        with:
+          path: |
+            ~/go/pkg/mod
+            ~/.cache/go-build
+          key: go-${{ runner.os }}-${{ runner.arch }}-e2e-${{ hashFiles('mise.toml', 'patches/kueue/upstream.env', 'patches/kueue/*.patch', 'patches/kuberay/upstream.env', 'patches/kuberay/*.patch') }}
+          restore-keys: |
+            go-${{ runner.os }}-${{ runner.arch }}-e2e-
+            go-${{ runner.os }}-${{ runner.arch }}-
+      - name: Resolve Kind Node Image
+        id: kind-image
+        run: |
+          ref="$(python3 -c 'import re, shutil; m = re.search(rb"kindest/node:v[0-9]+\.[0-9]+\.[0-9]+@sha256:[0-9a-f]+", open(shutil.which("kind"), "rb").read()); print(m.group().decode() if m else "")')"
+          if [ -n "$ref" ]; then
+            echo "ref=$ref" >> "$GITHUB_OUTPUT"
+            echo "tag=${ref%@*}" >> "$GITHUB_OUTPUT"
+            echo "digest=${ref#*@sha256:}" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Restore Kind Node Image Cache
+        id: kind-cache
+        if: ${{ steps.kind-image.outputs.digest != '' }}
+        uses: actions/cache/restore@v6
+        with:
+          path: .local/cache/kind-node.tar
+          key: kind-node-${{ runner.os }}-${{ runner.arch }}-${{ steps.kind-image.outputs.digest }}
+      - name: Load Cached Kind Node Image
+        if: ${{ steps.kind-cache.outputs.cache-hit == 'true' }}
+        run: |
+          docker load -i .local/cache/kind-node.tar
+          rm -f .local/cache/kind-node.tar
+          echo "KIND_NODE_IMAGE=${{ steps.kind-image.outputs.tag }}" >> "$GITHUB_ENV"
       - name: Build Patched Images
         run: mise run build:e2e
       - name: Spin up Cluster and Deploy Patched Controllers
@@ -132,3 +247,26 @@ jobs:
           name: e2e-failure-evidence
           path: evidence/
           retention-days: 14
+      - name: Prepare Kind Node Image Cache
+        id: kind-save
+        if: ${{ always() && steps.kind-image.outputs.digest != '' && steps.kind-cache.outputs.cache-hit != 'true' }}
+        run: |
+          src="${{ steps.kind-image.outputs.ref }}"
+          if ! docker image inspect "$src" >/dev/null 2>&1; then
+            src="${{ steps.kind-image.outputs.tag }}"
+          fi
+          if docker image inspect "$src" >/dev/null 2>&1; then
+            mkdir -p .local/cache
+            docker tag "$src" "${{ steps.kind-image.outputs.tag }}"
+            docker save "${{ steps.kind-image.outputs.tag }}" -o .local/cache/kind-node.tar
+            echo "ready=true" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Save Kind Node Image Cache
+        if: ${{ always() && steps.kind-save.outputs.ready == 'true' }}
+        uses: actions/cache/save@v6
+        with:
+          path: .local/cache/kind-node.tar
+          key: kind-node-${{ runner.os }}-${{ runner.arch }}-${{ steps.kind-image.outputs.digest }}
+      - name: Clean Kind Node Image Archive
+        if: ${{ always() && steps.kind-save.outputs.ready == 'true' }}
+        run: rm -f .local/cache/kind-node.tar

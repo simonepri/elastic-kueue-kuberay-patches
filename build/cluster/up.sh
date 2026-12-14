@@ -31,7 +31,11 @@ fi
 mkdir -p "$(dirname "$KUBECONFIG")"
 if ! kind get clusters | grep -q "^$CLUSTER_NAME$"; then
   echo "Creating Kind cluster $CLUSTER_NAME..."
-  kind create cluster --config kind-config.yaml --name "$CLUSTER_NAME" --kubeconfig "$KUBECONFIG"
+  kind_args=(create cluster --config kind-config.yaml --name "$CLUSTER_NAME" --kubeconfig "$KUBECONFIG")
+  if [ -n "${KIND_NODE_IMAGE:-}" ]; then
+    kind_args+=(--image "$KIND_NODE_IMAGE")
+  fi
+  kind "${kind_args[@]}"
 else
   kind export kubeconfig --name "$CLUSTER_NAME" --kubeconfig "$KUBECONFIG"
 fi
@@ -43,14 +47,13 @@ kubectl label nodes --all karpenter.sh/nodepool=elastic-nodepool --overwrite
 KUEUE_IMG=$(cat .kueue-image.txt)
 KUBERAY_IMG=$(cat .kuberay-image.txt)
 echo "Loading images into Kind..."
-kind load docker-image "$KUEUE_IMG" --name "$CLUSTER_NAME"
-kind load docker-image "$KUBERAY_IMG" --name "$CLUSTER_NAME"
+images=("$KUEUE_IMG" "$KUBERAY_IMG")
 if [ -f .ray-image.txt ]; then
   RAY_IMG=$(cat .ray-image.txt)
   echo "Loading Ray image into Kind: $RAY_IMG..."
-  kind load docker-image "$RAY_IMG" --name "$CLUSTER_NAME"
-  kind load docker-image "kind.local/ray:latest" --name "$CLUSTER_NAME"
+  images+=("$RAY_IMG" "kind.local/ray:latest")
 fi
+kind load docker-image "${images[@]}" --name "$CLUSTER_NAME"
 
 # 4. Install CRDs
 echo "Installing base CRDs..."

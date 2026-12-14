@@ -68,13 +68,17 @@ jobs:
   kueue-unit-tests:
     name: Kueue Unit Tests
     needs: [validate-patches, kueue-unit-tests-shard]
-    if: ${{ !cancelled() && needs.validate-patches.result == 'success' }}
+    if: ${{ always() }}
     runs-on: ubuntu-latest
     steps:
       - name: Verify All Kueue Unit Test Shards Passed
         run: |
+          if [ "${{ needs.validate-patches.result }}" != "success" ]; then
+            echo "Validate Upstream Patch Rebase did not succeed (result: ${{ needs.validate-patches.result }})" >&2
+            exit 1
+          fi
           if [ "${{ needs.kueue-unit-tests-shard.result }}" != "success" ]; then
-            echo "Kueue unit test shards failed (result: ${{ needs.kueue-unit-tests-shard.result }})" >&2
+            echo "Kueue unit test shards did not succeed (result: ${{ needs.kueue-unit-tests-shard.result }})" >&2
             exit 1
           fi
 
@@ -110,13 +114,17 @@ jobs:
   kueue-integration-tests:
     name: Kueue Integration Tests
     needs: [validate-patches, kueue-integration-tests-shard]
-    if: ${{ !cancelled() && needs.validate-patches.result == 'success' }}
+    if: ${{ always() }}
     runs-on: ubuntu-latest
     steps:
       - name: Verify All Kueue Integration Test Shards Passed
         run: |
+          if [ "${{ needs.validate-patches.result }}" != "success" ]; then
+            echo "Validate Upstream Patch Rebase did not succeed (result: ${{ needs.validate-patches.result }})" >&2
+            exit 1
+          fi
           if [ "${{ needs.kueue-integration-tests-shard.result }}" != "success" ]; then
-            echo "Kueue integration test shards failed (result: ${{ needs.kueue-integration-tests-shard.result }})" >&2
+            echo "Kueue integration test shards did not succeed (result: ${{ needs.kueue-integration-tests-shard.result }})" >&2
             exit 1
           fi
 

@@ -59,12 +59,53 @@ SUITES=(
   './test/integration/singlecluster/webhook/jobs/...|1|--focus="RayCluster Webhook"'
 )
 
-selected=()
-for ((i = 0; i < ${#SUITES[@]}; i++)); do
-  if [ $((i % shard_total)) -eq $((shard_index - 1)) ]; then
-    selected+=("${SUITES[$i]}")
+if [ "${#SUITES[@]}" -eq 0 ]; then
+  echo "error: integration suite list is empty" >&2
+  exit 1
+fi
+
+select_shard_items() {
+  local idx="$1" total="$2"
+  shift 2
+  local i=0 item
+  for item in "$@"; do
+    if [ $((i % total)) -eq $((idx - 1)) ]; then
+      printf '%s\n' "$item"
+    fi
+    i=$((i + 1))
+  done
+}
+
+verify_partition() {
+  local total="$1"
+  shift
+  local expected union s shard_out
+  expected="$(printf '%s\n' "$@" | LC_ALL=C sort)"
+  union=""
+  for ((s = 1; s <= total; s++)); do
+    shard_out="$(select_shard_items "$s" "$total" "$@")"
+    if [ -n "$shard_out" ]; then
+      if [ -n "$union" ]; then
+        union="${union}"$'\n'"${shard_out}"
+      else
+        union="$shard_out"
+      fi
+    fi
+  done
+  union="$(printf '%s\n' "$union" | LC_ALL=C sort)"
+  if [ "$union" != "$expected" ]; then
+    echo "error: integration suite shard partition self-check failed" >&2
+    exit 1
   fi
-done
+}
+
+verify_partition "$shard_total" "${SUITES[@]}"
+
+selected=()
+selected_out="$(select_shard_items "$shard_index" "$shard_total" "${SUITES[@]}")"
+while IFS= read -r entry; do
+  [ -n "$entry" ] && selected+=("$entry")
+done <<< "$selected_out"
 
 if [ "$dry_run" -eq 1 ]; then
   echo "shard: ${shard_index}/${shard_total}"

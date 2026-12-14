@@ -48,36 +48,100 @@ if [ -n "$shard_spec" ]; then
   fi
 fi
 
+select_shard_items() {
+  local idx="$1" total="$2"
+  shift 2
+  local i=0 item
+  for item in "$@"; do
+    if [ $((i % total)) -eq $((idx - 1)) ]; then
+      printf '%s\n' "$item"
+    fi
+    i=$((i + 1))
+  done
+}
+
+verify_partition() {
+  local label="$1" total="$2"
+  shift 2
+  local expected union s shard_out
+  expected="$(printf '%s\n' "$@" | LC_ALL=C sort)"
+  union=""
+  for ((s = 1; s <= total; s++)); do
+    shard_out="$(select_shard_items "$s" "$total" "$@")"
+    if [ -n "$shard_out" ]; then
+      if [ -n "$union" ]; then
+        union="${union}"$'\n'"${shard_out}"
+      else
+        union="$shard_out"
+      fi
+    fi
+  done
+  union="$(printf '%s\n' "$union" | LC_ALL=C sort)"
+  if [ "$union" != "$expected" ]; then
+    echo "error: shard partition self-check failed for $label" >&2
+    exit 1
+  fi
+}
+
 cd "$ROOT/third_party/kueue"
 
 if [ "$shard_total" -eq 1 ]; then
   if [ "$dry_run" -eq 1 ]; then
+    pkg_list="$(go list ./pkg/...)"
+    if [ -z "$pkg_list" ]; then
+      echo "error: go list ./pkg/... returned no packages" >&2
+      exit 1
+    fi
     echo "shard: 1/1"
     while IFS= read -r pkg; do
       [ -n "$pkg" ] && echo "pkg $pkg"
-    done < <(go list ./pkg/...)
+    done <<< "$pkg_list"
     exit 0
   fi
   exec go test -race ./pkg/...
 fi
 
+pkg_list="$(go list ./pkg/...)"
+all_pkgs=()
 other_pkgs=()
 has_split_pkg=0
 while IFS= read -r pkg; do
   [ -z "$pkg" ] && continue
+  all_pkgs+=("$pkg")
   if [ "$pkg" = "$SPLIT_PKG" ]; then
     has_split_pkg=1
   else
     other_pkgs+=("$pkg")
   fi
-done < <(go list ./pkg/...)
+done <<< "$pkg_list"
+
+if [ "${#all_pkgs[@]}" -eq 0 ]; then
+  echo "error: go list ./pkg/... returned no packages" >&2
+  exit 1
+fi
+
+if [ "${#other_pkgs[@]}" -gt 0 ]; then
+  verify_partition "packages" "$shard_total" "${other_pkgs[@]}"
+fi
+
+expected_all="$(printf '%s\n' "${all_pkgs[@]}" | LC_ALL=C sort)"
+reconstructed_pkgs=(${other_pkgs[@]+"${other_pkgs[@]}"})
+if [ "$has_split_pkg" -eq 1 ]; then
+  reconstructed_pkgs+=("$SPLIT_PKG")
+fi
+reconstructed_all="$(printf '%s\n' "${reconstructed_pkgs[@]}" | LC_ALL=C sort)"
+if [ "$reconstructed_all" != "$expected_all" ]; then
+  echo "error: shard package split does not cover go list ./pkg/..." >&2
+  exit 1
+fi
 
 shard_pkgs=()
-for ((i = 0; i < ${#other_pkgs[@]}; i++)); do
-  if [ $((i % shard_total)) -eq $((shard_index - 1)) ]; then
-    shard_pkgs+=("${other_pkgs[$i]}")
-  fi
-done
+if [ "${#other_pkgs[@]}" -gt 0 ]; then
+  selected_pkgs="$(select_shard_items "$shard_index" "$shard_total" "${other_pkgs[@]}")"
+  while IFS= read -r pkg; do
+    [ -n "$pkg" ] && shard_pkgs+=("$pkg")
+  done <<< "$selected_pkgs"
+fi
 
 shard_split_tests=()
 if [ "$has_split_pkg" -eq 1 ]; then
@@ -87,18 +151,25 @@ if [ "$has_split_pkg" -eq 1 ]; then
   fi
   list_args+=(-list . "$SPLIT_PKG")
 
+  split_output="$(go "${list_args[@]}")"
   split_tests=()
   while IFS= read -r line; do
-    if [[ "$line" =~ ^(Test|Fuzz|Example) ]]; then
+    if [[ "$line" =~ ^(Test|Fuzz|Example)[A-Za-z0-9_]*$ ]]; then
       split_tests+=("$line")
     fi
-  done < <(go "${list_args[@]}")
+  done <<< "$split_output"
 
-  for ((i = 0; i < ${#split_tests[@]}; i++)); do
-    if [ $((i % shard_total)) -eq $((shard_index - 1)) ]; then
-      shard_split_tests+=("${split_tests[$i]}")
-    fi
-  done
+  if [ "${#split_tests[@]}" -eq 0 ]; then
+    echo "error: go test -list returned no runnable tests for $SPLIT_PKG" >&2
+    exit 1
+  fi
+
+  verify_partition "$SPLIT_PKG tests" "$shard_total" "${split_tests[@]}"
+
+  selected_tests="$(select_shard_items "$shard_index" "$shard_total" "${split_tests[@]}")"
+  while IFS= read -r t; do
+    [ -n "$t" ] && shard_split_tests+=("$t")
+  done <<< "$selected_tests"
 fi
 
 if [ "$dry_run" -eq 1 ]; then

@@ -52,6 +52,7 @@ SUITES=(
   './test/integration/singlecluster/controller/jobs/job|1|--focus="ignoring PodsReady state from previous admission"'
   './test/integration/singlecluster/scheduler/podsready|1|--focus="RequeueState reset on sustained PodsReady"'
   './test/integration/singlecluster/scheduler|1|--focus="Greedy flavor fill"'
+  './test/integration/singlecluster/scheduler|1|--focus="partial preemption extensions"'
   './test/integration/singlecluster/tas|1|--focus="Topology Aware Scheduling residual wait parking"'
   './test/integration/singlecluster/tas/...|4|'
   './test/integration/singlecluster/controller/jobs/rayjob/...|1|'

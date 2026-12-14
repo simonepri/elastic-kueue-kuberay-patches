@@ -1,0 +1,49 @@
+apiVersion: ray.io/v1
+kind: RayCluster
+metadata:
+  name: reclaim-tas-raycluster
+  labels:
+    kueue.x-k8s.io/queue-name: reclaim-tas-local-queue
+    kueue.x-k8s.io/priority-class: reclaim-priority-low
+  annotations:
+    kueue.x-k8s.io/elastic-job: "true"
+    kueue.x-k8s.io/elastic-job-scale-up-strategy: partial
+    kueue.x-k8s.io/partial-preemption: "true"
+spec:
+  rayVersion: "2.61.0"
+  headGroupSpec:
+    rayStartParams:
+      dashboard-host: "0.0.0.0"
+    template:
+      metadata:
+        annotations:
+          kueue.x-k8s.io/podset-unconstrained-topology: "true"
+      spec:
+        containers:
+          - name: ray-head
+            image: kind.local/ray:latest
+            imagePullPolicy: IfNotPresent
+            resources:
+              requests:
+                cpu: "100m"
+                memory: "256Mi"
+  workerGroupSpecs:
+    - groupName: workers
+      rayStartParams: {}
+      replicas: 3
+      minReplicas: 0
+      maxReplicas: 3
+      template:
+        metadata:
+          annotations:
+            kueue.x-k8s.io/podset-unconstrained-topology: "true"
+            kueue.x-k8s.io/podset-partial-preemption-min-retained-count: "0"
+        spec:
+          containers:
+            - name: ray-worker
+              image: kind.local/ray:latest
+              imagePullPolicy: IfNotPresent
+              resources:
+                requests:
+                  cpu: "100m"
+                  memory: "256Mi"

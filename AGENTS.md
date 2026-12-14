@@ -25,15 +25,14 @@
 
 ## Decisions
 
-- **Preserve upstream feature gate defaults**: vanilla Kueue and KubeRay behavior must remain unchanged when feature gates are left at upstream defaults; every custom behavior must sit behind explicit feature gates (`PartialWorkerPreemption`, `ElasticJobsViaWorkloadSlicesFlavorSplit`, etc.).
+- **Preserve upstream feature gate defaults**: vanilla Kueue and KubeRay behavior must remain unchanged when feature gates are left at upstream defaults; every custom behavior must sit behind explicit feature gates (`PartialPreemptionExtensions`, `ElasticJobsViaWorkloadSlicesFlavorSplit`, etc.).
 - **Regenerate patches against a pristine checkout**: when editing a patch, re-apply the stack up to that patch, edit the code, verify tests, and regenerate the patch by diffing production code first followed by tests using git pathspecs (e.g. `git diff -- . ':(exclude)*_test.*' ':(exclude)test/**'` followed by `git diff -- '*_test.*' 'test/**'`).
 
 # Architecture & Invariants
 
 ## Principles
 
-- **Write admission status once**: only the Kueue scheduler sets `status.admission`; no controller or webhook may mutate admitted counts or resource usages post-admission.
-- **Release quota dynamically only after pods terminate**: never release quota based on intent; quota drops only when `status.reclaimablePods` increments after excess worker pods have fully terminated, or when a workload is evicted.
+- **Restrict admission status writes and release quota only after pods terminate**: only the Kueue scheduler sets `status.admission`, with one exception, the elastic ungater, which lowers `podSetAssignments[].count` and `resourceUsage` toward `partialPreemption.retainedCount` as the pods above it terminate (webhook-enforced: pending request only, proportional, never below retained); otherwise quota drops only when `status.reclaimablePods` grows after pods terminate or the workload is evicted.
 - **Protect Ray head state during preemption**: partial preemption must shrink elastic worker groups down to `minReplicas` floor while keeping the Ray head pod alive and un-evicted.
 - **Clamp worker pod creation at admission boundaries**: the KubeRay operator (via ScaleGate) must clamp worker pod creation to the currently admitted Workload counts, preventing un-admitted or unschedulable pod thrashing.
 - **Isolate JIT provisioned capacity with anti-theft taints**: nodes provisioned by the Karpenter admission check must carry `karpenter.sh/claimed-by` taints matching the admitted workload's UID to prevent capacity theft by unmanaged pods.

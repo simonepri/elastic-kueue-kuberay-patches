@@ -11,7 +11,7 @@ JOBSET_UPSTREAM="$(awk '$1 == "sigs.k8s.io/jobset" { print $2; exit }' "$ROOT/th
 KUBERAY_UPSTREAM="${KUBERAY_UPSTREAM:-$(source "$ROOT/patches/kuberay/upstream.env"; printf '%s' "$KUBERAY_UPSTREAM")}"
 KARPENTER_UPSTREAM="${KARPENTER_UPSTREAM:-v1.15.1}"
 KUEUE_LOG_LEVEL="${KUEUE_LOG_LEVEL:-}"
-KUEUE_FEATURE_GATES="${KUEUE_FEATURE_GATES:-ConcurrentAdmission=true,ElasticJobsViaWorkloadSlices=true,TopologyAwareScheduling=true,ElasticJobsViaWorkloadSlicesWithPartialReplicaScaleUp=true,ElasticJobsViaWorkloadSlicesFlavorChangeFromZero=true,ElasticJobsViaWorkloadSlicesMinCountSync=true,ElasticJobsViaWorkloadSlicesWholeReplicaSteps=true,ElasticJobsViaWorkloadSlicesRayTemplateRestamp=true,ElasticJobsViaWorkloadSlicesFlavorPlacement=true,TASPreemptionRetry=true,TASNonTASFlavorFallback=true,PartialPreemption=false,ReclaimablePods=true,PartialWorkerPreemption=true,ElasticJobsViaWorkloadSlicesFlavorSplit=true,KarpenterAdmissionCheck=true,VisibilityOnDemand=true,PreSubmissionSimulator=true,FlavorFungibilityRescanOnNoFit=true,RestoreJobSetChildTemplates=true,ParkResidualWaitUntilEvent=true}"
+KUEUE_FEATURE_GATES="${KUEUE_FEATURE_GATES:-ConcurrentAdmission=true,ElasticJobsViaWorkloadSlices=true,TopologyAwareScheduling=true,ElasticJobsViaWorkloadSlicesWithPartialReplicaScaleUp=true,ElasticJobsViaWorkloadSlicesFlavorChangeFromZero=true,ElasticJobsViaWorkloadSlicesMinCountSync=true,ElasticJobsViaWorkloadSlicesWholeReplicaSteps=true,ElasticJobsViaWorkloadSlicesRayTemplateRestamp=true,ElasticJobsViaWorkloadSlicesFlavorPlacement=true,TASPreemptionRetry=true,TASNonTASFlavorFallback=true,PartialPreemption=true,PartialPreemptionExtensions=true,ReclaimablePods=true,ElasticJobsViaWorkloadSlicesFlavorSplit=true,KarpenterAdmissionCheck=true,VisibilityOnDemand=true,PreSubmissionSimulator=true,FlavorFungibilityRescanOnNoFit=true,RestoreJobSetChildTemplates=true,ParkResidualWaitUntilEvent=true}"
 case ",$KUEUE_FEATURE_GATES," in
   *,RestoreJobSetChildTemplates=*) ;;
   *) KUEUE_FEATURE_GATES="$KUEUE_FEATURE_GATES,RestoreJobSetChildTemplates=true" ;;
@@ -124,6 +124,19 @@ curl -sL "https://github.com/kubernetes-sigs/kueue/releases/download/$KUEUE_UPST
       -e "s|imagePullPolicy: Always|imagePullPolicy: IfNotPresent|g" \
       -e "s| - /manager| - /ko-app/kueue|g" | \
   kubectl apply --server-side --force-conflicts -f -
+
+# Configure a short waitForPodsReady recoveryTimeout so shrunk Ray workloads prove they stay PodsReady.
+kueue_cfg="$(kubectl get configmap kueue-manager-config -n kueue-system -o jsonpath='{.data.controller_manager_config\.yaml}')"
+if ! printf '%s\n' "$kueue_cfg" | grep -q '^waitForPodsReady:'; then
+  kueue_cfg="${kueue_cfg}
+waitForPodsReady:
+  timeout: 30m
+  recoveryTimeout: 15s
+"
+  kubectl create configmap kueue-manager-config -n kueue-system \
+    --from-literal="controller_manager_config.yaml=${kueue_cfg}" \
+    --dry-run=client -o yaml | kubectl apply --server-side --force-conflicts -f -
+fi
 
 # Apply patched generated manager role
 KUEUE_FEATURE_GATES="$KUEUE_FEATURE_GATES" bash build/kueue/install-rbac.sh

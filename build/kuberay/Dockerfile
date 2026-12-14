@@ -11,7 +11,7 @@ COPY . .
 
 USER root
 ARG TARGETARCH
-RUN CGO_ENABLED=0 GOOS=linux GOARCH=${TARGETARCH} go build -ldflags="-w -s" -a -o /workspace/manager main.go
+RUN CGO_ENABLED=0 GOOS=linux GOARCH=${TARGETARCH} go build -ldflags="-w -s" -o /workspace/manager main.go
 RUN mkdir -p /workspace/ko-app && ln -s /manager /workspace/ko-app/ray-operator
 
 FROM ${BASE_IMAGE}

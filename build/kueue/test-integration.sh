@@ -50,14 +50,15 @@ fi
 # Format: target|nprocs|filters
 SUITES=(
   './test/integration/singlecluster/controller/jobs/job|1|--focus="ignoring PodsReady state from previous admission"'
-  './test/integration/singlecluster/scheduler/podsready|1|--focus="RequeueState reset on sustained PodsReady"'
+  './test/integration/singlecluster/scheduler/podsready|1|--focus="RequeueState reset on sustained PodsReady|Partial preemption of not-yet-ready workloads"'
   './test/integration/singlecluster/scheduler|1|--focus="Greedy flavor fill"'
   './test/integration/singlecluster/scheduler|1|--focus="partial preemption extensions"'
   './test/integration/singlecluster/tas|1|--focus="Topology Aware Scheduling residual wait parking"'
   './test/integration/singlecluster/tas/...|4|'
   './test/integration/singlecluster/controller/jobs/rayjob/...|1|'
   './test/integration/singlecluster/controller/jobs/raycluster/...|1|'
-  './test/integration/singlecluster/webhook/jobs/...|1|--focus="RayCluster Webhook"'
+  './test/integration/singlecluster/webhook/jobs/...|1|--focus="RayCluster Webhook|RayCluster partial preemption opt-in webhook"'
+  './test/integration/singlecluster/webhook/core|1|--focus="Workload webhook partial preemption floors"'
 )
 
 if [ "${#SUITES[@]}" -eq 0 ]; then

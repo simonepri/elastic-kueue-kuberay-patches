@@ -1,0 +1,1834 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Simone Primarosa <simone.primarosa@gmail.com>
+Date: Thu, 17 Dec 2026 12:00:00 +0100
+Subject: [PATCH] feat: derive Ray worker floors from minReplicas and keep admitted floors in sync
+
+Upstream gives a Ray worker group a partial-preemption floor only from the kueue.x-k8s.io/podset-partial-preemption-min-retained-count template annotation and never changes a Workload's floors after creation. An opted-in Ray job without the annotation can therefore be shrunk below minReplicas, and a minReplicas edit or an opt-in added to a running job never reaches its admitted Workload.
+
+Behind PartialPreemptionExtensions, BuildPodSets derives a missing worker floor for opted-in Ray jobs from minReplicas times numOfHosts, capped at the worker count in whole replicas; the annotation still wins. The job reconciler keeps the floors of an opted-in job's live Workloads in sync with the job, spreading a group's floor across its flavor-split entries, and the Workload webhook accepts floor-only spec changes. A recorded retainedCount below a raised floor stays valid, so an in-flight shrink completes, and later shrinks honor the new floor.
+---
+diff --git a/pkg/controller/jobframework/partial_preemption_floors.go b/pkg/controller/jobframework/partial_preemption_floors.go
+new file mode 100644
+index 0000000..d5b77b5
+--- /dev/null
++++ b/pkg/controller/jobframework/partial_preemption_floors.go
+@@ -0,0 +1,84 @@
++/*
++Copyright The Kubernetes Authors.
++
++Licensed under the Apache License, Version 2.0 (the "License");
++you may not use this file except in compliance with the License.
++You may obtain a copy of the License at
++
++    http://www.apache.org/licenses/LICENSE-2.0
++
++Unless required by applicable law or agreed to in writing, software
++distributed under the License is distributed on an "AS IS" BASIS,
++WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++See the License for the specific language governing permissions and
++limitations under the License.
++*/
++
++package jobframework
++
++import (
++	"context"
++
++	"sigs.k8s.io/controller-runtime/pkg/client"
++
++	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
++	"sigs.k8s.io/kueue/pkg/constants"
++	"sigs.k8s.io/kueue/pkg/features"
++	clientutil "sigs.k8s.io/kueue/pkg/util/client"
++	"sigs.k8s.io/kueue/pkg/workload"
++	"sigs.k8s.io/kueue/pkg/workloadslicing"
++)
++
++// UpdatePartialPreemptionFloors patches each non-finished Workload's
++// spec.podSets[].partialPreemption floors to match jobPodSets, spreading group floors
++// across flavor-split entries and skipping writes when floors already match.
++func UpdatePartialPreemptionFloors(ctx context.Context, c client.Client, jobPodSets []kueue.PodSet, wls ...*kueue.Workload) error {
++	if !features.Enabled(features.PartialPreemption) || !features.Enabled(features.PartialPreemptionExtensions) {
++		return nil
++	}
++	for _, wl := range wls {
++		if wl == nil || workload.IsFinished(wl) {
++			continue
++		}
++		if err := clientutil.Patch(ctx, c, wl, func() (bool, error) {
++			return workloadslicing.SyncPartialPreemptionFloors(wl.Spec.PodSets, jobPodSets), nil
++		}); err != nil {
++			return err
++		}
++	}
++	return nil
++}
++
++// syncPartialPreemptionFloors reconciles partial-preemption floors onto live Workloads
++// for opted-in jobs that implement JobWithPartialPreemption, reusing podSets when the
++// caller already built them and otherwise reading job.PodSets. Jobs without the opt-in
++// or interface are never partially preempted, so skipping them avoids extra PodSets calls.
++func (r *JobReconciler) syncPartialPreemptionFloors(ctx context.Context, job GenericJob, podSets []kueue.PodSet, wls ...*kueue.Workload) error {
++	if !features.Enabled(features.PartialPreemption) || !features.Enabled(features.PartialPreemptionExtensions) {
++		return nil
++	}
++	if _, ok := job.(JobWithPartialPreemption); !ok {
++		return nil
++	}
++	if job.Object().GetAnnotations()[constants.PartialPreemptionAnnotation] != "true" {
++		return nil
++	}
++	hasLive := false
++	for _, wl := range wls {
++		if wl != nil && !workload.IsFinished(wl) {
++			hasLive = true
++			break
++		}
++	}
++	if !hasLive {
++		return nil
++	}
++	if podSets == nil {
++		var err error
++		podSets, err = job.PodSets(ctx, r.client)
++		if err != nil {
++			return err
++		}
++	}
++	return UpdatePartialPreemptionFloors(ctx, r.client, podSets, wls...)
++}
+diff --git a/pkg/controller/jobframework/reconciler.go b/pkg/controller/jobframework/reconciler.go
+index 91157d7..3008127 100644
+--- a/pkg/controller/jobframework/reconciler.go
++++ b/pkg/controller/jobframework/reconciler.go
+@@ -1255,7 +1255,7 @@ func (m *IntegrationManager) FindAncestorJobManagedByKueue(ctx context.Context,
+ // pending replacement and only the replacement is returned, but both are
+ // ordered against other Workloads during preemption, so updating one alone
+ // would split the Job's priority. wl is nil when a new slice is to be created.
+-func (r *JobReconciler) syncWorkloadSliceState(ctx context.Context, job GenericJob, object client.Object, wl *kueue.Workload) error {
++func (r *JobReconciler) syncWorkloadSliceState(ctx context.Context, job GenericJob, object client.Object, wl *kueue.Workload, podSets []kueue.PodSet) error {
+ 	log := ctrl.LoggerFrom(ctx)
+ 
+ 	// Quota-reserved rather than admitted: FindLatestActiveWorkload selects on
+@@ -1276,7 +1276,10 @@ func (r *JobReconciler) syncWorkloadSliceState(ctx context.Context, job GenericJ
+ 	if err := r.updateWorkloadPriorityAndQueueName(ctx, job, live...); err != nil {
+ 		return err
+ 	}
+-	return UpdatePartialPreemptionAnnotation(ctx, r.client, job.Object(), live...)
++	if err := UpdatePartialPreemptionAnnotation(ctx, r.client, job.Object(), live...); err != nil {
++		return err
++	}
++	return r.syncPartialPreemptionFloors(ctx, job, podSets, live...)
+ }
+ 
+ // workloadOwnedBy reports whether the workload is already associated with the
+@@ -1438,7 +1441,7 @@ func (r *JobReconciler) ensureWorkloadSlices(ctx context.Context, job GenericJob
+ 		return nil, false, nil
+ 	}
+ 
+-	if err := r.syncWorkloadSliceState(ctx, job, jobObj, wl); err != nil {
++	if err := r.syncWorkloadSliceState(ctx, job, jobObj, wl, podSets); err != nil {
+ 		return nil, true, err
+ 	}
+ 	if wl != nil {
+@@ -1613,6 +1616,10 @@ func (r *JobReconciler) syncMatchingWorkload(ctx context.Context, job GenericJob
+ 		return err
+ 	}
+ 
++	if err := r.syncPartialPreemptionFloors(ctx, job, nil, match); err != nil {
++		return err
++	}
++
+ 	if err := r.updateWorkloadPriorityAndQueueName(ctx, job, match); err != nil {
+ 		return err
+ 	}
+diff --git a/pkg/controller/jobs/raycluster/common.go b/pkg/controller/jobs/raycluster/common.go
+index c7f6872..4b4bf42 100644
+--- a/pkg/controller/jobs/raycluster/common.go
++++ b/pkg/controller/jobs/raycluster/common.go
+@@ -209,6 +209,8 @@ func BuildPodSets(rayClusterSpec *rayv1.RayClusterSpec, annotations map[string]s
+ 		if features.Enabled(features.PartialPreemption) && (wgs.NumOfHosts <= 1 || (options.wholeReplicaShrink && multiHostPartialPreemption())) {
+ 			if minRetainedCount, err := jobframework.ParsePartialPreemptionMinRetainedCount(wgs.Template.Annotations); err == nil && minRetainedCount != nil {
+ 				workerPodSet.PartialPreemption = &kueue.PodSetPartialPreemption{MinRetainedCount: minRetainedCount}
++			} else if err == nil {
++				workerPodSet.PartialPreemption = derivedWorkerPartialPreemption(wgs, annotations, workerPodSet.Count)
+ 			}
+ 		}
+ 		if collectorOptions != nil {
+diff --git a/pkg/controller/jobs/raycluster/partial_preemption_floors.go b/pkg/controller/jobs/raycluster/partial_preemption_floors.go
+new file mode 100644
+index 0000000..a97d7d5
+--- /dev/null
++++ b/pkg/controller/jobs/raycluster/partial_preemption_floors.go
+@@ -0,0 +1,50 @@
++/*
++Copyright The Kubernetes Authors.
++
++Licensed under the Apache License, Version 2.0 (the "License");
++you may not use this file except in compliance with the License.
++You may obtain a copy of the License at
++
++    http://www.apache.org/licenses/LICENSE-2.0
++
++Unless required by applicable law or agreed to in writing, software
++distributed under the License is distributed on an "AS IS" BASIS,
++WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++See the License for the specific language governing permissions and
++limitations under the License.
++*/
++
++package raycluster
++
++import (
++	rayv1 "github.com/ray-project/kuberay/ray-operator/apis/ray/v1"
++	"k8s.io/utils/ptr"
++
++	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
++	"sigs.k8s.io/kueue/pkg/constants"
++	"sigs.k8s.io/kueue/pkg/features"
++)
++
++// derivedWorkerPartialPreemption derives a worker group's partial-preemption floor
++// from minReplicas when both partial-preemption gates are enabled, the job opted in,
++// and the worker template does not set an explicit floor annotation. When minReplicas
++// is unset the floor is 0, matching KubeRay's default, so an opted-in job without
++// minReplicas may shrink to zero workers. The floor is capped at workerCount while
++// staying a multiple of hostsPerReplica.
++func derivedWorkerPartialPreemption(wgs *rayv1.WorkerGroupSpec, jobAnnotations map[string]string, workerCount int32) *kueue.PodSetPartialPreemption {
++	if !features.Enabled(features.PartialPreemption) || !features.Enabled(features.PartialPreemptionExtensions) {
++		return nil
++	}
++	if jobAnnotations[constants.PartialPreemptionAnnotation] != "true" {
++		return nil
++	}
++	if _, hasExplicit := wgs.Template.Annotations[constants.PodSetPartialPreemptionMinRetainedCountAnnotation]; hasExplicit {
++		return nil
++	}
++	minReplicas := int64(max(ptr.Deref(wgs.MinReplicas, int32(0)), int32(0)))
++	hosts := int64(hostsPerReplica(wgs))
++	capCount := int64(max(workerCount, int32(0)))
++	floor := min(minReplicas*hosts, capCount)
++	floor -= floor % hosts
++	return &kueue.PodSetPartialPreemption{MinRetainedCount: ptr.To(int32(floor))}
++}
+diff --git a/pkg/webhooks/workload_partial_preemption_floors.go b/pkg/webhooks/workload_partial_preemption_floors.go
+new file mode 100644
+index 0000000..3dd188d
+--- /dev/null
++++ b/pkg/webhooks/workload_partial_preemption_floors.go
+@@ -0,0 +1,39 @@
++/*
++Copyright The Kubernetes Authors.
++
++Licensed under the Apache License, Version 2.0 (the "License");
++you may not use this file except in compliance with the License.
++You may obtain a copy of the License at
++
++    http://www.apache.org/licenses/LICENSE-2.0
++
++Unless required by applicable law or agreed to in writing, software
++distributed under the License is distributed on an "AS IS" BASIS,
++WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++See the License for the specific language governing permissions and
++limitations under the License.
++*/
++
++package webhooks
++
++import (
++	"sigs.k8s.io/kueue/pkg/features"
++)
++
++// allowPartialPreemptionFloorUpdate reports whether PodSet.PartialPreemption floors
++// may be set, changed, or cleared on a Workload that already holds a quota reservation.
++func allowPartialPreemptionFloorUpdate() bool {
++	return features.Enabled(features.PartialPreemption) &&
++		features.Enabled(features.PartialPreemptionExtensions)
++}
++
++// keepsExistingRetainedCount reports whether an admission update preserves an existing
++// partial-preemption target unchanged. Under PartialPreemptionExtensions, a live floor
++// may be raised above an already-recorded retainedCount; letting unchanged targets pass
++// avoids blocking the floor update itself and subsequent status writes on a shrunk Workload.
++// An in-flight drain still completes to its recorded target even if the floor rises meanwhile,
++// because the preemptor was admitted against the quota that target frees, and later shrinks
++// honor the new floor.
++func keepsExistingRetainedCount(oldHasTarget bool, oldRetained, newRetained int32) bool {
++	return allowPartialPreemptionFloorUpdate() && oldHasTarget && newRetained == oldRetained
++}
+diff --git a/pkg/webhooks/workload_webhook.go b/pkg/webhooks/workload_webhook.go
+index 2eccf3d..5367f0b 100644
+--- a/pkg/webhooks/workload_webhook.go
++++ b/pkg/webhooks/workload_webhook.go
+@@ -528,7 +528,7 @@ func validateAdmissionUpdate(newObj, oldObj *kueue.Workload, path *field.Path) f
+ 					continue
+ 				}
+ 				// The target may not shrink the PodSet below its configured floor.
+-				if floor, ok := workload.PreemptionMinRetainedCount(newObj, np.Name); ok && newRetained < floor {
++				if floor, ok := workload.PreemptionMinRetainedCount(newObj, np.Name); ok && newRetained < floor && !keepsExistingRetainedCount(oldHasTarget, oldRetained, newRetained) {
+ 					allErrs = append(allErrs, field.Invalid(
+ 						path.Child("podSetAssignments").Index(i).Child("partialPreemption", "retainedCount"),
+ 						newRetained,
+@@ -652,6 +652,9 @@ func validateImmutablePodSet(new, old kueue.PodSet, path *field.Path, allowMinCo
+ 		// assigned nodes, so the admission stays valid.
+ 		new.Template.Spec.Tolerations = old.Template.Spec.Tolerations
+ 	}
++	if allowPartialPreemptionFloorUpdate() {
++		new.PartialPreemption = old.PartialPreemption
++	}
+ 	return apivalidation.ValidateImmutableField(new, old, path)
+ }
+ 
+diff --git a/pkg/workloadslicing/partial_preemption_floors.go b/pkg/workloadslicing/partial_preemption_floors.go
+new file mode 100644
+index 0000000..5e26d2c
+--- /dev/null
++++ b/pkg/workloadslicing/partial_preemption_floors.go
+@@ -0,0 +1,55 @@
++/*
++Copyright The Kubernetes Authors.
++
++Licensed under the Apache License, Version 2.0 (the "License");
++you may not use this file except in compliance with the License.
++You may obtain a copy of the License at
++
++    http://www.apache.org/licenses/LICENSE-2.0
++
++Unless required by applicable law or agreed to in writing, software
++distributed under the License is distributed on an "AS IS" BASIS,
++WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++See the License for the specific language governing permissions and
++limitations under the License.
++*/
++
++package workloadslicing
++
++import (
++	"k8s.io/utils/ptr"
++
++	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
++)
++
++// SyncPartialPreemptionFloors updates each PodSet's PartialPreemption floor in podSets to
++// match the group floors from jobPodSets, spreading each group's floor across its
++// flavor-split entries and clearing floors for groups without one. It reports whether any
++// entry changed.
++func SyncPartialPreemptionFloors(podSets, jobPodSets []kueue.PodSet) bool {
++	desired := make([]kueue.PodSet, len(podSets))
++	for i := range podSets {
++		desired[i].Name = podSets[i].Name
++		desired[i].Count = podSets[i].Count
++		desired[i].Template.Annotations = podSets[i].Template.Annotations
++	}
++	spreadPartialPreemptionFloors(desired, podSetPartialPreemptionFloors(jobPodSets))
++
++	changed := false
++	for i := range podSets {
++		if !partialPreemptionEqual(podSets[i].PartialPreemption, desired[i].PartialPreemption) {
++			podSets[i].PartialPreemption = desired[i].PartialPreemption
++			changed = true
++		}
++	}
++	return changed
++}
++
++// partialPreemptionEqual reports whether two PodSetPartialPreemption configs have the
++// same presence and MinRetainedCount value.
++func partialPreemptionEqual(a, b *kueue.PodSetPartialPreemption) bool {
++	if a == nil || b == nil {
++		return a == b
++	}
++	return ptr.Equal(a.MinRetainedCount, b.MinRetainedCount)
++}
+diff --git a/pkg/controller/jobframework/partial_preemption_floors_test.go b/pkg/controller/jobframework/partial_preemption_floors_test.go
+new file mode 100644
+index 0000000..2a8f1ce
+--- /dev/null
++++ b/pkg/controller/jobframework/partial_preemption_floors_test.go
+@@ -0,0 +1,621 @@
++/*
++Copyright The Kubernetes Authors.
++
++Licensed under the Apache License, Version 2.0 (the "License");
++you may not use this file except in compliance with the License.
++You may obtain a copy of the License at
++
++    http://www.apache.org/licenses/LICENSE-2.0
++
++Unless required by applicable law or agreed to in writing, software
++distributed under the License is distributed on an "AS IS" BASIS,
++WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++See the License for the specific language governing permissions and
++limitations under the License.
++*/
++
++package jobframework_test
++
++import (
++	"context"
++	"testing"
++	"time"
++
++	"github.com/google/go-cmp/cmp"
++	"go.uber.org/mock/gomock"
++	batchv1 "k8s.io/api/batch/v1"
++	corev1 "k8s.io/api/core/v1"
++	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
++	"k8s.io/apimachinery/pkg/types"
++	"k8s.io/client-go/tools/events"
++	"k8s.io/component-base/featuregate"
++	"k8s.io/utils/ptr"
++	ctrl "sigs.k8s.io/controller-runtime"
++	"sigs.k8s.io/controller-runtime/pkg/client"
++	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
++
++	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
++	mocks "sigs.k8s.io/kueue/internal/mocks/controller/jobframework"
++	"sigs.k8s.io/kueue/pkg/constants"
++	"sigs.k8s.io/kueue/pkg/controller/core/indexer"
++	. "sigs.k8s.io/kueue/pkg/controller/jobframework"
++	"sigs.k8s.io/kueue/pkg/features"
++	utiltesting "sigs.k8s.io/kueue/pkg/util/testing"
++	utiltestingapi "sigs.k8s.io/kueue/pkg/util/testing/v1beta2"
++	testingjob "sigs.k8s.io/kueue/pkg/util/testingjobs/job"
++	"sigs.k8s.io/kueue/pkg/workloadslicing"
++)
++
++func podSetWithFloor(name kueue.PodSetReference, count int32, floor *int32, splitOf string) kueue.PodSet {
++	b := utiltestingapi.MakePodSet(name, int(count))
++	if splitOf != "" {
++		b = b.Annotations(map[string]string{workloadslicing.FlavorSplitOfAnnotation: splitOf})
++	}
++	ps := *b.Obj()
++	if floor != nil {
++		ps.PartialPreemption = &kueue.PodSetPartialPreemption{MinRetainedCount: ptr.To(*floor)}
++	}
++	return ps
++}
++
++func extractFloors(wl *kueue.Workload) map[kueue.PodSetReference]*int32 {
++	out := make(map[kueue.PodSetReference]*int32, len(wl.Spec.PodSets))
++	for i := range wl.Spec.PodSets {
++		ps := &wl.Spec.PodSets[i]
++		if ps.PartialPreemption != nil && ps.PartialPreemption.MinRetainedCount != nil {
++			out[ps.Name] = ptr.To(*ps.PartialPreemption.MinRetainedCount)
++		} else {
++			out[ps.Name] = nil
++		}
++	}
++	return out
++}
++
++func TestUpdatePartialPreemptionFloors(t *testing.T) {
++	cases := map[string]struct {
++		partialPreemption bool
++		extensions        bool
++		wlPodSets         []kueue.PodSet
++		finished          bool
++		jobPodSets        []kueue.PodSet
++		wantFloors        map[kueue.PodSetReference]*int32
++		wantPatches       int
++	}{
++		"raise floor": {
++			partialPreemption: true,
++			extensions:        true,
++			wlPodSets: []kueue.PodSet{
++				podSetWithFloor("head", 1, nil, ""),
++				podSetWithFloor("workers", 6, ptr.To[int32](1), ""),
++			},
++			jobPodSets: []kueue.PodSet{
++				podSetWithFloor("head", 1, nil, ""),
++				podSetWithFloor("workers", 6, ptr.To[int32](4), ""),
++			},
++			wantFloors: map[kueue.PodSetReference]*int32{
++				"head":    nil,
++				"workers": ptr.To[int32](4),
++			},
++			wantPatches: 1,
++		},
++		"lower floor": {
++			partialPreemption: true,
++			extensions:        true,
++			wlPodSets: []kueue.PodSet{
++				podSetWithFloor("head", 1, nil, ""),
++				podSetWithFloor("workers", 6, ptr.To[int32](4), ""),
++			},
++			jobPodSets: []kueue.PodSet{
++				podSetWithFloor("head", 1, nil, ""),
++				podSetWithFloor("workers", 6, ptr.To[int32](1), ""),
++			},
++			wantFloors: map[kueue.PodSetReference]*int32{
++				"head":    nil,
++				"workers": ptr.To[int32](1),
++			},
++			wantPatches: 1,
++		},
++		"add floors to floorless workload": {
++			partialPreemption: true,
++			extensions:        true,
++			wlPodSets: []kueue.PodSet{
++				podSetWithFloor("head", 1, nil, ""),
++				podSetWithFloor("workers", 6, nil, ""),
++			},
++			jobPodSets: []kueue.PodSet{
++				podSetWithFloor("head", 1, nil, ""),
++				podSetWithFloor("workers", 6, ptr.To[int32](2), ""),
++			},
++			wantFloors: map[kueue.PodSetReference]*int32{
++				"head":    nil,
++				"workers": ptr.To[int32](2),
++			},
++			wantPatches: 1,
++		},
++		"clear floors when job has none": {
++			partialPreemption: true,
++			extensions:        true,
++			wlPodSets: []kueue.PodSet{
++				podSetWithFloor("head", 1, nil, ""),
++				podSetWithFloor("workers", 6, ptr.To[int32](2), ""),
++			},
++			jobPodSets: []kueue.PodSet{
++				podSetWithFloor("head", 1, nil, ""),
++				podSetWithFloor("workers", 6, nil, ""),
++			},
++			wantFloors: map[kueue.PodSetReference]*int32{
++				"head":    nil,
++				"workers": nil,
++			},
++			wantPatches: 1,
++		},
++		"flavor-split spreads group floor across entries": {
++			partialPreemption: true,
++			extensions:        true,
++			wlPodSets: []kueue.PodSet{
++				podSetWithFloor("head", 1, nil, ""),
++				podSetWithFloor("workers", 2, nil, ""),
++				podSetWithFloor("workers--2", 4, nil, "workers"),
++			},
++			jobPodSets: []kueue.PodSet{
++				podSetWithFloor("head", 1, nil, ""),
++				podSetWithFloor("workers", 6, ptr.To[int32](5), ""),
++			},
++			wantFloors: map[kueue.PodSetReference]*int32{
++				"head":       nil,
++				"workers":    ptr.To[int32](2),
++				"workers--2": ptr.To[int32](3),
++			},
++			wantPatches: 1,
++		},
++		"flavor-split lowers floor across entries keeping zero on overflow": {
++			partialPreemption: true,
++			extensions:        true,
++			wlPodSets: []kueue.PodSet{
++				podSetWithFloor("head", 1, nil, ""),
++				podSetWithFloor("workers", 2, ptr.To[int32](2), ""),
++				podSetWithFloor("workers--2", 4, ptr.To[int32](3), "workers"),
++			},
++			jobPodSets: []kueue.PodSet{
++				podSetWithFloor("head", 1, nil, ""),
++				podSetWithFloor("workers", 6, ptr.To[int32](1), ""),
++			},
++			wantFloors: map[kueue.PodSetReference]*int32{
++				"head":       nil,
++				"workers":    ptr.To[int32](1),
++				"workers--2": ptr.To[int32](0),
++			},
++			wantPatches: 1,
++		},
++		"finished workload is skipped": {
++			partialPreemption: true,
++			extensions:        true,
++			finished:          true,
++			wlPodSets: []kueue.PodSet{
++				podSetWithFloor("head", 1, nil, ""),
++				podSetWithFloor("workers", 6, ptr.To[int32](1), ""),
++			},
++			jobPodSets: []kueue.PodSet{
++				podSetWithFloor("head", 1, nil, ""),
++				podSetWithFloor("workers", 6, ptr.To[int32](4), ""),
++			},
++			wantFloors: map[kueue.PodSetReference]*int32{
++				"head":    nil,
++				"workers": ptr.To[int32](1),
++			},
++			wantPatches: 0,
++		},
++		"no write when floors already match": {
++			partialPreemption: true,
++			extensions:        true,
++			wlPodSets: []kueue.PodSet{
++				podSetWithFloor("head", 1, nil, ""),
++				podSetWithFloor("workers", 2, ptr.To[int32](2), ""),
++				podSetWithFloor("workers--2", 4, ptr.To[int32](1), "workers"),
++			},
++			jobPodSets: []kueue.PodSet{
++				podSetWithFloor("head", 1, nil, ""),
++				podSetWithFloor("workers", 6, ptr.To[int32](3), ""),
++			},
++			wantFloors: map[kueue.PodSetReference]*int32{
++				"head":       nil,
++				"workers":    ptr.To[int32](2),
++				"workers--2": ptr.To[int32](1),
++			},
++			wantPatches: 0,
++		},
++		"extensions gate off writes nothing": {
++			partialPreemption: true,
++			extensions:        false,
++			wlPodSets: []kueue.PodSet{
++				podSetWithFloor("workers", 6, nil, ""),
++			},
++			jobPodSets: []kueue.PodSet{
++				podSetWithFloor("workers", 6, ptr.To[int32](2), ""),
++			},
++			wantFloors: map[kueue.PodSetReference]*int32{
++				"workers": nil,
++			},
++			wantPatches: 0,
++		},
++		"both gates off writes nothing": {
++			partialPreemption: false,
++			extensions:        false,
++			wlPodSets: []kueue.PodSet{
++				podSetWithFloor("workers", 6, nil, ""),
++			},
++			jobPodSets: []kueue.PodSet{
++				podSetWithFloor("workers", 6, ptr.To[int32](2), ""),
++			},
++			wantFloors: map[kueue.PodSetReference]*int32{
++				"workers": nil,
++			},
++			wantPatches: 0,
++		},
++	}
++
++	for name, tc := range cases {
++		t.Run(name, func(t *testing.T) {
++			features.SetFeatureGatesDuringTest(t, map[featuregate.Feature]bool{
++				features.ElasticJobsViaWorkloadSlices: true,
++				features.ReclaimablePods:              true,
++				features.PartialPreemption:            tc.partialPreemption,
++				features.PartialPreemptionExtensions:  tc.extensions,
++			})
++			ctx, _ := utiltesting.ContextWithLog(t)
++
++			wlBuilder := utiltestingapi.MakeWorkload("wl", "ns").PodSets(tc.wlPodSets...)
++			if tc.finished {
++				wlBuilder = wlBuilder.Finished()
++			}
++			wl := wlBuilder.Obj()
++
++			var patches int
++			cl := utiltesting.NewClientBuilder().
++				WithObjects(wl).
++				WithInterceptorFuncs(interceptor.Funcs{
++					Patch: func(ctx context.Context, c client.WithWatch, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
++						patches++
++						return c.Patch(ctx, obj, patch, opts...)
++					},
++				}).
++				Build()
++
++			if err := UpdatePartialPreemptionFloors(ctx, cl, tc.jobPodSets, wl); err != nil {
++				t.Fatalf("UpdatePartialPreemptionFloors() error: %v", err)
++			}
++			if patches != tc.wantPatches {
++				t.Errorf("Patch count = %d, want %d", patches, tc.wantPatches)
++			}
++			gotWl := &kueue.Workload{}
++			if err := cl.Get(ctx, client.ObjectKeyFromObject(wl), gotWl); err != nil {
++				t.Fatalf("Get() error: %v", err)
++			}
++			if diff := cmp.Diff(tc.wantFloors, extractFloors(gotWl)); diff != "" {
++				t.Errorf("Workload floors mismatch (-want +got):\n%s", diff)
++			}
++		})
++	}
++}
++
++type partialPreemptionMockJob struct {
++	*mocks.MockGenericJob
++}
++
++func (partialPreemptionMockJob) PodsToReclaim(context.Context, client.Client, *kueue.Workload, map[kueue.PodSetReference]int32) ([]*corev1.Pod, error) {
++	return nil, nil
++}
++
++func TestFloorOnlyDifferenceKeepsWorkloadEquivalentAndSyncsInPlace(t *testing.T) {
++	features.SetFeatureGatesDuringTest(t, map[featuregate.Feature]bool{
++		features.ElasticJobsViaWorkloadSlices: true,
++		features.ReclaimablePods:              true,
++		features.PartialPreemption:            true,
++		features.PartialPreemptionExtensions:  true,
++	})
++	ctx, _ := utiltesting.ContextWithLog(t)
++	gvk := batchv1.SchemeGroupVersion.WithKind("Job")
++	now := time.Now().Truncate(time.Second)
++
++	t.Run("elastic slice reconciles floor change in place without creating a new slice", func(t *testing.T) {
++		jobObj := testingjob.MakeJob("job", "ns").
++			UID("job-uid").
++			Queue("lq").
++			Suspend(false).
++			SetAnnotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
++			SetAnnotation(constants.PartialPreemptionAnnotation, "true").
++			Obj()
++
++		admittedWl := utiltestingapi.MakeWorkload("wl-1", "ns").
++			Annotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
++			Annotation(constants.PartialPreemptionAnnotation, "true").
++			ControllerReference(gvk, jobObj.Name, string(jobObj.UID)).
++			PodSets(
++				podSetWithFloor("head", 1, nil, ""),
++				podSetWithFloor("workers", 4, ptr.To[int32](1), ""),
++			).
++			ReserveQuotaAt(utiltestingapi.MakeAdmission("cq").PodSets(
++				utiltestingapi.MakePodSetAssignment("head").Count(1).Assignment(corev1.ResourceCPU, "default", "1").Obj(),
++				utiltestingapi.MakePodSetAssignment("workers").Count(4).Assignment(corev1.ResourceCPU, "default", "4").Obj(),
++			).Obj(), now).
++			AdmittedAt(true, now).
++			Obj()
++
++		desiredPodSets := []kueue.PodSet{
++			podSetWithFloor("head", 1, nil, ""),
++			podSetWithFloor("workers", 4, ptr.To[int32](3), ""),
++		}
++
++		mgj := mocks.NewMockGenericJob(gomock.NewController(t))
++		mgj.EXPECT().Object().Return(jobObj).AnyTimes()
++		mgj.EXPECT().GVK().Return(gvk).AnyTimes()
++		mgj.EXPECT().PodSets(gomock.Any(), gomock.Any()).Return(desiredPodSets, nil).AnyTimes()
++		mgj.EXPECT().IsSuspended().Return(false).AnyTimes()
++		mgj.EXPECT().IsActive().Return(true).AnyTimes()
++		mgj.EXPECT().Finished(gomock.Any()).Return("", false, false).AnyTimes()
++		job := partialPreemptionMockJob{mgj}
++
++		cl := utiltesting.NewClientBuilder().
++			WithObjects(&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "ns"}}, jobObj, admittedWl).
++			WithIndex(&kueue.Workload{}, indexer.OwnerReferenceIndexKey(gvk), indexer.WorkloadOwnerIndexFunc(gvk)).
++			Build()
++
++		eq, err := EquivalentToWorkload(ctx, cl, job, admittedWl)
++		if err != nil {
++			t.Fatalf("EquivalentToWorkload() error: %v", err)
++		}
++		if !eq {
++			t.Fatal("EquivalentToWorkload() = false for floor-only difference, want true")
++		}
++
++		r := NewReconciler(cl, events.NewFakeRecorder(10))
++		if _, err := r.ReconcileGenericJob(ctx, ctrl.Request{NamespacedName: types.NamespacedName{Namespace: "ns", Name: "job"}}, job); err != nil {
++			t.Fatalf("ReconcileGenericJob() error: %v", err)
++		}
++
++		wlList := &kueue.WorkloadList{}
++		if err := cl.List(ctx, wlList, client.InNamespace("ns")); err != nil {
++			t.Fatalf("List() error: %v", err)
++		}
++		if len(wlList.Items) != 1 || wlList.Items[0].Name != admittedWl.Name {
++			t.Fatalf("expected only existing Workload %q after floor change, got %d items", admittedWl.Name, len(wlList.Items))
++		}
++		wantFloors := map[kueue.PodSetReference]*int32{
++			"head":    nil,
++			"workers": ptr.To[int32](3),
++		}
++		if diff := cmp.Diff(wantFloors, extractFloors(&wlList.Items[0])); diff != "" {
++			t.Errorf("synced Workload floors mismatch (-want +got):\n%s", diff)
++		}
++	})
++
++	t.Run("non-elastic matching workload stays equivalent and syncs floors via job.PodSets", func(t *testing.T) {
++		jobObj := testingjob.MakeJob("job", "ns").
++			UID("job-uid").
++			Queue("lq").
++			Suspend(false).
++			SetAnnotation(constants.PartialPreemptionAnnotation, "true").
++			Obj()
++
++		admittedWl := utiltestingapi.MakeWorkload("wl-match", "ns").
++			Annotation(constants.PartialPreemptionAnnotation, "true").
++			ControllerReference(gvk, jobObj.Name, string(jobObj.UID)).
++			PodSets(podSetWithFloor("workers", 4, nil, "")).
++			ReserveQuotaAt(utiltestingapi.MakeAdmission("cq").PodSets(
++				utiltestingapi.MakePodSetAssignment("workers").Count(4).Assignment(corev1.ResourceCPU, "default", "4").Obj(),
++			).Obj(), now).
++			AdmittedAt(true, now).
++			Obj()
++
++		desiredPodSets := []kueue.PodSet{podSetWithFloor("workers", 4, ptr.To[int32](2), "")}
++
++		mgj := mocks.NewMockGenericJob(gomock.NewController(t))
++		mgj.EXPECT().Object().Return(jobObj).AnyTimes()
++		mgj.EXPECT().GVK().Return(gvk).AnyTimes()
++		mgj.EXPECT().PodSets(gomock.Any(), gomock.Any()).Return(desiredPodSets, nil).AnyTimes()
++		mgj.EXPECT().IsSuspended().Return(false).AnyTimes()
++		mgj.EXPECT().IsActive().Return(true).AnyTimes()
++		mgj.EXPECT().Finished(gomock.Any()).Return("", false, false).AnyTimes()
++		job := partialPreemptionMockJob{mgj}
++
++		cl := utiltesting.NewClientBuilder().
++			WithObjects(&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "ns"}}, jobObj, admittedWl).
++			WithIndex(&kueue.Workload{}, indexer.OwnerReferenceIndexKey(gvk), indexer.WorkloadOwnerIndexFunc(gvk)).
++			Build()
++
++		r := NewReconciler(cl, events.NewFakeRecorder(10))
++		if _, err := r.ReconcileGenericJob(ctx, ctrl.Request{NamespacedName: types.NamespacedName{Namespace: "ns", Name: "job"}}, job); err != nil {
++			t.Fatalf("ReconcileGenericJob() error: %v", err)
++		}
++
++		wlList := &kueue.WorkloadList{}
++		if err := cl.List(ctx, wlList, client.InNamespace("ns")); err != nil {
++			t.Fatalf("List() error: %v", err)
++		}
++		if len(wlList.Items) != 1 || wlList.Items[0].Name != admittedWl.Name {
++			t.Fatalf("expected only existing Workload %q after floor sync, got %d items", admittedWl.Name, len(wlList.Items))
++		}
++		if diff := cmp.Diff(map[kueue.PodSetReference]*int32{"workers": ptr.To[int32](2)}, extractFloors(&wlList.Items[0])); diff != "" {
++			t.Errorf("synced matching Workload floors mismatch (-want +got):\n%s", diff)
++		}
++	})
++
++	t.Run("elastic slice scale-up syncs floors onto both pending replacement and retained active slice", func(t *testing.T) {
++		jobObj := testingjob.MakeJob("job", "ns").
++			UID("job-uid").
++			Queue("lq").
++			Suspend(false).
++			SetAnnotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
++			SetAnnotation(constants.PartialPreemptionAnnotation, "true").
++			Obj()
++
++		retained := utiltestingapi.MakeWorkload("wl-old", "ns").
++			Annotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
++			Annotation(constants.PartialPreemptionAnnotation, "true").
++			ControllerReference(gvk, jobObj.Name, string(jobObj.UID)).
++			PodSets(podSetWithFloor("workers", 4, ptr.To[int32](1), "")).
++			ReserveQuotaAt(utiltestingapi.MakeAdmission("cq").PodSets(
++				utiltestingapi.MakePodSetAssignment("workers").Count(4).Assignment(corev1.ResourceCPU, "default", "4").Obj(),
++			).Obj(), now).
++			AdmittedAt(true, now).
++			Obj()
++		replacement := utiltestingapi.MakeWorkload("wl-new", "ns").
++			Annotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
++			Annotation(constants.PartialPreemptionAnnotation, "true").
++			Annotation(workloadslicing.WorkloadSliceReplacementFor, "ns/wl-old").
++			ControllerReference(gvk, jobObj.Name, string(jobObj.UID)).
++			PodSets(podSetWithFloor("workers", 8, ptr.To[int32](1), "")).
++			Obj()
++
++		desiredPodSets := []kueue.PodSet{podSetWithFloor("workers", 8, ptr.To[int32](6), "")}
++
++		mgj := mocks.NewMockGenericJob(gomock.NewController(t))
++		mgj.EXPECT().Object().Return(jobObj).AnyTimes()
++		mgj.EXPECT().GVK().Return(gvk).AnyTimes()
++		mgj.EXPECT().PodSets(gomock.Any(), gomock.Any()).Return(desiredPodSets, nil).Times(1)
++		mgj.EXPECT().IsSuspended().Return(false).AnyTimes()
++		mgj.EXPECT().IsActive().Return(true).AnyTimes()
++		mgj.EXPECT().Finished(gomock.Any()).Return("", false, false).AnyTimes()
++		job := partialPreemptionMockJob{mgj}
++
++		cl := utiltesting.NewClientBuilder().
++			WithObjects(&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "ns"}}, jobObj, retained, replacement).
++			WithIndex(&kueue.Workload{}, indexer.OwnerReferenceIndexKey(gvk), indexer.WorkloadOwnerIndexFunc(gvk)).
++			Build()
++
++		r := NewReconciler(cl, events.NewFakeRecorder(10))
++		if _, err := r.ReconcileGenericJob(ctx, ctrl.Request{NamespacedName: types.NamespacedName{Namespace: "ns", Name: "job"}}, job); err != nil {
++			t.Fatalf("ReconcileGenericJob() error: %v", err)
++		}
++
++		gotNew := &kueue.Workload{}
++		if err := cl.Get(ctx, client.ObjectKeyFromObject(replacement), gotNew); err != nil {
++			t.Fatalf("Get(replacement) error: %v", err)
++		}
++		if diff := cmp.Diff(map[kueue.PodSetReference]*int32{"workers": ptr.To[int32](6)}, extractFloors(gotNew)); diff != "" {
++			t.Errorf("replacement floors mismatch (-want +got):\n%s", diff)
++		}
++
++		gotOld := &kueue.Workload{}
++		if err := cl.Get(ctx, client.ObjectKeyFromObject(retained), gotOld); err != nil {
++			t.Fatalf("Get(retained) error: %v", err)
++		}
++		// Retained slice has count 4, so floor 6 caps at its count 4.
++		if diff := cmp.Diff(map[kueue.PodSetReference]*int32{"workers": ptr.To[int32](4)}, extractFloors(gotOld)); diff != "" {
++			t.Errorf("retained floors mismatch (-want +got):\n%s", diff)
++		}
++	})
++
++	t.Run("no sync without partial-preemption opt-in annotation", func(t *testing.T) {
++		jobObj := testingjob.MakeJob("job", "ns").
++			UID("job-uid").
++			Queue("lq").
++			Suspend(false).
++			Obj()
++
++		admittedWl := utiltestingapi.MakeWorkload("wl-no-opt-in", "ns").
++			ControllerReference(gvk, jobObj.Name, string(jobObj.UID)).
++			PodSets(podSetWithFloor("workers", 4, nil, "")).
++			ReserveQuotaAt(utiltestingapi.MakeAdmission("cq").PodSets(
++				utiltestingapi.MakePodSetAssignment("workers").Count(4).Assignment(corev1.ResourceCPU, "default", "4").Obj(),
++			).Obj(), now).
++			AdmittedAt(true, now).
++			Obj()
++
++		desiredPodSets := []kueue.PodSet{podSetWithFloor("workers", 4, ptr.To[int32](2), "")}
++
++		mgj := mocks.NewMockGenericJob(gomock.NewController(t))
++		mgj.EXPECT().Object().Return(jobObj).AnyTimes()
++		mgj.EXPECT().GVK().Return(gvk).AnyTimes()
++		// Only EquivalentToWorkload may call PodSets; syncPartialPreemptionFloors must return early.
++		mgj.EXPECT().PodSets(gomock.Any(), gomock.Any()).Return(desiredPodSets, nil).Times(1)
++		mgj.EXPECT().IsSuspended().Return(false).AnyTimes()
++		mgj.EXPECT().IsActive().Return(true).AnyTimes()
++		mgj.EXPECT().Finished(gomock.Any()).Return("", false, false).AnyTimes()
++		job := partialPreemptionMockJob{mgj}
++
++		var patches int
++		cl := utiltesting.NewClientBuilder().
++			WithObjects(&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "ns"}}, jobObj, admittedWl).
++			WithIndex(&kueue.Workload{}, indexer.OwnerReferenceIndexKey(gvk), indexer.WorkloadOwnerIndexFunc(gvk)).
++			WithInterceptorFuncs(interceptor.Funcs{
++				Patch: func(ctx context.Context, c client.WithWatch, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
++					patches++
++					return c.Patch(ctx, obj, patch, opts...)
++				},
++			}).
++			Build()
++
++		r := NewReconciler(cl, events.NewFakeRecorder(10))
++		if _, err := r.ReconcileGenericJob(ctx, ctrl.Request{NamespacedName: types.NamespacedName{Namespace: "ns", Name: "job"}}, job); err != nil {
++			t.Fatalf("ReconcileGenericJob() error: %v", err)
++		}
++		if patches != 0 {
++			t.Errorf("Patch count = %d, want 0", patches)
++		}
++		got := &kueue.Workload{}
++		if err := cl.Get(ctx, client.ObjectKeyFromObject(admittedWl), got); err != nil {
++			t.Fatalf("Get() error: %v", err)
++		}
++		if diff := cmp.Diff(map[kueue.PodSetReference]*int32{"workers": nil}, extractFloors(got)); diff != "" {
++			t.Errorf("Workload floors mismatch (-want +got):\n%s", diff)
++		}
++	})
++
++	t.Run("no sync for job that does not implement JobWithPartialPreemption", func(t *testing.T) {
++		jobObj := testingjob.MakeJob("job", "ns").
++			UID("job-uid").
++			Queue("lq").
++			Suspend(false).
++			SetAnnotation(constants.PartialPreemptionAnnotation, "true").
++			Obj()
++
++		admittedWl := utiltestingapi.MakeWorkload("wl-no-iface", "ns").
++			Annotation(constants.PartialPreemptionAnnotation, "true").
++			ControllerReference(gvk, jobObj.Name, string(jobObj.UID)).
++			PodSets(podSetWithFloor("workers", 4, nil, "")).
++			ReserveQuotaAt(utiltestingapi.MakeAdmission("cq").PodSets(
++				utiltestingapi.MakePodSetAssignment("workers").Count(4).Assignment(corev1.ResourceCPU, "default", "4").Obj(),
++			).Obj(), now).
++			AdmittedAt(true, now).
++			Obj()
++
++		desiredPodSets := []kueue.PodSet{podSetWithFloor("workers", 4, ptr.To[int32](2), "")}
++
++		mgj := mocks.NewMockGenericJob(gomock.NewController(t))
++		mgj.EXPECT().Object().Return(jobObj).AnyTimes()
++		mgj.EXPECT().GVK().Return(gvk).AnyTimes()
++		// Only EquivalentToWorkload may call PodSets; syncPartialPreemptionFloors must return early.
++		mgj.EXPECT().PodSets(gomock.Any(), gomock.Any()).Return(desiredPodSets, nil).Times(1)
++		mgj.EXPECT().IsSuspended().Return(false).AnyTimes()
++		mgj.EXPECT().IsActive().Return(true).AnyTimes()
++		mgj.EXPECT().Finished(gomock.Any()).Return("", false, false).AnyTimes()
++
++		var patches int
++		cl := utiltesting.NewClientBuilder().
++			WithObjects(&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "ns"}}, jobObj, admittedWl).
++			WithIndex(&kueue.Workload{}, indexer.OwnerReferenceIndexKey(gvk), indexer.WorkloadOwnerIndexFunc(gvk)).
++			WithInterceptorFuncs(interceptor.Funcs{
++				Patch: func(ctx context.Context, c client.WithWatch, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
++					patches++
++					return c.Patch(ctx, obj, patch, opts...)
++				},
++			}).
++			Build()
++
++		r := NewReconciler(cl, events.NewFakeRecorder(10))
++		if _, err := r.ReconcileGenericJob(ctx, ctrl.Request{NamespacedName: types.NamespacedName{Namespace: "ns", Name: "job"}}, mgj); err != nil {
++			t.Fatalf("ReconcileGenericJob() error: %v", err)
++		}
++		if patches != 0 {
++			t.Errorf("Patch count = %d, want 0", patches)
++		}
++		got := &kueue.Workload{}
++		if err := cl.Get(ctx, client.ObjectKeyFromObject(admittedWl), got); err != nil {
++			t.Fatalf("Get() error: %v", err)
++		}
++		if diff := cmp.Diff(map[kueue.PodSetReference]*int32{"workers": nil}, extractFloors(got)); diff != "" {
++			t.Errorf("Workload floors mismatch (-want +got):\n%s", diff)
++		}
++	})
++}
+diff --git a/pkg/controller/jobs/raycluster/partial_preemption_floors_test.go b/pkg/controller/jobs/raycluster/partial_preemption_floors_test.go
+new file mode 100644
+index 0000000..81fbecd
+--- /dev/null
++++ b/pkg/controller/jobs/raycluster/partial_preemption_floors_test.go
+@@ -0,0 +1,261 @@
++/*
++Copyright The Kubernetes Authors.
++
++Licensed under the Apache License, Version 2.0 (the "License");
++you may not use this file except in compliance with the License.
++You may obtain a copy of the License at
++
++    http://www.apache.org/licenses/LICENSE-2.0
++
++Unless required by applicable law or agreed to in writing, software
++distributed under the License is distributed on an "AS IS" BASIS,
++WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++See the License for the specific language governing permissions and
++limitations under the License.
++*/
++
++package raycluster
++
++import (
++	"testing"
++
++	"github.com/google/go-cmp/cmp"
++	rayv1 "github.com/ray-project/kuberay/ray-operator/apis/ray/v1"
++	"k8s.io/component-base/featuregate"
++	"k8s.io/utils/ptr"
++
++	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
++	"sigs.k8s.io/kueue/pkg/constants"
++	"sigs.k8s.io/kueue/pkg/features"
++	testingraycluster "sigs.k8s.io/kueue/pkg/util/testingjobs/raycluster"
++)
++
++func TestBuildPodSetsDerivedPartialPreemptionFloors(t *testing.T) {
++	cases := map[string]struct {
++		partialPreemption bool
++		extensions        bool
++		wholeReplicaSteps bool
++		optedIn           bool
++		opts              []BuildPodSetsOption
++		replicas          int32
++		minReplicas       *int32
++		maxReplicas       *int32
++		numOfHosts        int32
++		explicitFloor     string
++		wantMinRetained   *int32
++	}{
++		"single-host derives floor from minReplicas": {
++			partialPreemption: true,
++			extensions:        true,
++			wholeReplicaSteps: true,
++			optedIn:           true,
++			opts:              []BuildPodSetsOption{WithWholeReplicaShrink()},
++			replicas:          5,
++			minReplicas:       ptr.To[int32](2),
++			maxReplicas:       ptr.To[int32](5),
++			numOfHosts:        1,
++			wantMinRetained:   ptr.To[int32](2),
++		},
++		"single-host treats nil minReplicas as zero": {
++			partialPreemption: true,
++			extensions:        true,
++			wholeReplicaSteps: true,
++			optedIn:           true,
++			opts:              []BuildPodSetsOption{WithWholeReplicaShrink()},
++			replicas:          4,
++			minReplicas:       nil,
++			maxReplicas:       ptr.To[int32](4),
++			numOfHosts:        1,
++			wantMinRetained:   ptr.To[int32](0),
++		},
++		"multi-host derives floor in whole replicas": {
++			partialPreemption: true,
++			extensions:        true,
++			wholeReplicaSteps: true,
++			optedIn:           true,
++			opts:              []BuildPodSetsOption{WithWholeReplicaShrink()},
++			replicas:          4,
++			minReplicas:       ptr.To[int32](2),
++			maxReplicas:       ptr.To[int32](4),
++			numOfHosts:        3,
++			wantMinRetained:   ptr.To[int32](6),
++		},
++		"multi-host without WithWholeReplicaShrink leaves floor unset": {
++			partialPreemption: true,
++			extensions:        true,
++			wholeReplicaSteps: true,
++			optedIn:           true,
++			replicas:          4,
++			minReplicas:       ptr.To[int32](2),
++			maxReplicas:       ptr.To[int32](4),
++			numOfHosts:        2,
++		},
++		"multi-host without whole-replica step gates leaves floor unset": {
++			partialPreemption: true,
++			extensions:        true,
++			wholeReplicaSteps: false,
++			optedIn:           true,
++			opts:              []BuildPodSetsOption{WithWholeReplicaShrink()},
++			replicas:          4,
++			minReplicas:       ptr.To[int32](2),
++			maxReplicas:       ptr.To[int32](4),
++			numOfHosts:        2,
++		},
++		"explicit annotation wins over minReplicas": {
++			partialPreemption: true,
++			extensions:        true,
++			wholeReplicaSteps: true,
++			optedIn:           true,
++			opts:              []BuildPodSetsOption{WithWholeReplicaShrink()},
++			replicas:          5,
++			minReplicas:       ptr.To[int32](3),
++			maxReplicas:       ptr.To[int32](5),
++			numOfHosts:        1,
++			explicitFloor:     "1",
++			wantMinRetained:   ptr.To[int32](1),
++		},
++		"explicit zero annotation wins over positive minReplicas": {
++			partialPreemption: true,
++			extensions:        true,
++			wholeReplicaSteps: true,
++			optedIn:           true,
++			opts:              []BuildPodSetsOption{WithWholeReplicaShrink()},
++			replicas:          5,
++			minReplicas:       ptr.To[int32](3),
++			maxReplicas:       ptr.To[int32](5),
++			numOfHosts:        1,
++			explicitFloor:     "0",
++			wantMinRetained:   ptr.To[int32](0),
++		},
++		"malformed explicit annotation does not fall back to derived floor": {
++			partialPreemption: true,
++			extensions:        true,
++			wholeReplicaSteps: true,
++			optedIn:           true,
++			opts:              []BuildPodSetsOption{WithWholeReplicaShrink()},
++			replicas:          5,
++			minReplicas:       ptr.To[int32](2),
++			maxReplicas:       ptr.To[int32](5),
++			numOfHosts:        1,
++			explicitFloor:     "bad",
++		},
++		"single-host caps derived floor at effectiveWorkerCount": {
++			partialPreemption: true,
++			extensions:        true,
++			wholeReplicaSteps: true,
++			optedIn:           true,
++			opts:              []BuildPodSetsOption{WithWholeReplicaShrink()},
++			replicas:          6,
++			minReplicas:       ptr.To[int32](5),
++			maxReplicas:       ptr.To[int32](3),
++			numOfHosts:        1,
++			wantMinRetained:   ptr.To[int32](3),
++		},
++		"multi-host caps derived floor at effectiveWorkerCount in whole replicas": {
++			partialPreemption: true,
++			extensions:        true,
++			wholeReplicaSteps: true,
++			optedIn:           true,
++			opts:              []BuildPodSetsOption{WithWholeReplicaShrink()},
++			replicas:          6,
++			minReplicas:       ptr.To[int32](5),
++			maxReplicas:       ptr.To[int32](3),
++			numOfHosts:        2,
++			wantMinRetained:   ptr.To[int32](6),
++		},
++		"not opted in gets no derived floor": {
++			partialPreemption: true,
++			extensions:        true,
++			wholeReplicaSteps: true,
++			optedIn:           false,
++			opts:              []BuildPodSetsOption{WithWholeReplicaShrink()},
++			replicas:          5,
++			minReplicas:       ptr.To[int32](2),
++			maxReplicas:       ptr.To[int32](5),
++			numOfHosts:        1,
++		},
++		"extensions gate off leaves single-host without annotation unchanged": {
++			partialPreemption: true,
++			extensions:        false,
++			wholeReplicaSteps: true,
++			optedIn:           true,
++			opts:              []BuildPodSetsOption{WithWholeReplicaShrink()},
++			replicas:          5,
++			minReplicas:       ptr.To[int32](2),
++			maxReplicas:       ptr.To[int32](5),
++			numOfHosts:        1,
++		},
++		"both partial preemption gates off leaves floor unset": {
++			partialPreemption: false,
++			extensions:        false,
++			wholeReplicaSteps: true,
++			optedIn:           true,
++			opts:              []BuildPodSetsOption{WithWholeReplicaShrink()},
++			replicas:          5,
++			minReplicas:       ptr.To[int32](2),
++			maxReplicas:       ptr.To[int32](5),
++			numOfHosts:        1,
++		},
++	}
++
++	for name, tc := range cases {
++		t.Run(name, func(t *testing.T) {
++			features.SetFeatureGatesDuringTest(t, map[featuregate.Feature]bool{
++				features.TopologyAwareScheduling:                               false,
++				features.ElasticJobsViaWorkloadSlices:                          true,
++				features.ReclaimablePods:                                       true,
++				features.PartialPreemption:                                     tc.partialPreemption,
++				features.PartialPreemptionExtensions:                           tc.extensions,
++				features.ElasticJobsViaWorkloadSlicesWholeReplicaSteps:         tc.wholeReplicaSteps,
++				features.ElasticJobsViaWorkloadSlicesWithPartialReplicaScaleUp: tc.wholeReplicaSteps,
++			})
++
++			builder := testingraycluster.MakeCluster("rc", "ns").
++				WithNumOfHosts("workers-group-0", tc.numOfHosts)
++			if tc.optedIn {
++				builder = builder.SetAnnotation(constants.PartialPreemptionAnnotation, "true")
++			}
++			if tc.explicitFloor != "" {
++				builder = builder.NodeAnnotation(rayv1.WorkerNode, constants.PodSetPartialPreemptionMinRetainedCountAnnotation, tc.explicitFloor)
++			}
++			rc := builder.Obj()
++			rc.Spec.WorkerGroupSpecs[0].Replicas = ptr.To(tc.replicas)
++			rc.Spec.WorkerGroupSpecs[0].MinReplicas = tc.minReplicas
++			rc.Spec.WorkerGroupSpecs[0].MaxReplicas = tc.maxReplicas
++
++			podSets, err := BuildPodSets(&rc.Spec, rc.Annotations, tc.opts...)
++			if err != nil {
++				t.Fatalf("BuildPodSets() error: %v", err)
++			}
++			if podSets[0].PartialPreemption != nil {
++				t.Errorf("head PodSet PartialPreemption = %+v, want nil", podSets[0].PartialPreemption)
++			}
++			var got *int32
++			if podSets[1].PartialPreemption != nil {
++				got = podSets[1].PartialPreemption.MinRetainedCount
++			}
++			if diff := cmp.Diff(tc.wantMinRetained, got); diff != "" {
++				t.Errorf("worker MinRetainedCount mismatch (-want +got):\n%s", diff)
++			}
++		})
++	}
++}
++
++func TestDerivedWorkerPartialPreemptionCapKeepsMultiHostMultiple(t *testing.T) {
++	features.SetFeatureGatesDuringTest(t, map[featuregate.Feature]bool{
++		features.ElasticJobsViaWorkloadSlices: true,
++		features.ReclaimablePods:              true,
++		features.PartialPreemption:            true,
++		features.PartialPreemptionExtensions:  true,
++	})
++	wgs := &rayv1.WorkerGroupSpec{
++		GroupName:   "workers",
++		MinReplicas: ptr.To[int32](4),
++		NumOfHosts:  3,
++	}
++	got := derivedWorkerPartialPreemption(wgs, map[string]string{constants.PartialPreemptionAnnotation: "true"}, 7)
++	want := &kueue.PodSetPartialPreemption{MinRetainedCount: ptr.To[int32](6)}
++	if diff := cmp.Diff(want, got); diff != "" {
++		t.Errorf("derivedWorkerPartialPreemption() mismatch (-want +got):\n%s", diff)
++	}
++}
+diff --git a/pkg/webhooks/workload_partial_preemption_floors_test.go b/pkg/webhooks/workload_partial_preemption_floors_test.go
+new file mode 100644
+index 0000000..4cd6701
+--- /dev/null
++++ b/pkg/webhooks/workload_partial_preemption_floors_test.go
+@@ -0,0 +1,258 @@
++/*
++Copyright The Kubernetes Authors.
++
++Licensed under the Apache License, Version 2.0 (the "License");
++you may not use this file except in compliance with the License.
++You may obtain a copy of the License at
++
++    http://www.apache.org/licenses/LICENSE-2.0
++
++Unless required by applicable law or agreed to in writing, software
++distributed under the License is distributed on an "AS IS" BASIS,
++WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++See the License for the specific language governing permissions and
++limitations under the License.
++*/
++
++package webhooks
++
++import (
++	"testing"
++	"time"
++
++	"github.com/google/go-cmp/cmp"
++	"github.com/google/go-cmp/cmp/cmpopts"
++	corev1 "k8s.io/api/core/v1"
++	"k8s.io/apimachinery/pkg/api/resource"
++	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
++	"k8s.io/apimachinery/pkg/util/validation/field"
++	"k8s.io/component-base/featuregate"
++	"k8s.io/utils/ptr"
++
++	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
++	"sigs.k8s.io/kueue/pkg/constants"
++	"sigs.k8s.io/kueue/pkg/features"
++	utiltestingapi "sigs.k8s.io/kueue/pkg/util/testing/v1beta2"
++)
++
++func admittedWorkloadWithFloor(specCount, admittedCount int32, floor, retained *int32, now time.Time) *kueue.Workload {
++	ps := *utiltestingapi.MakePodSet("workers", int(specCount)).
++		Request(corev1.ResourceCPU, "1").
++		Obj()
++	if floor != nil {
++		ps.PartialPreemption = &kueue.PodSetPartialPreemption{MinRetainedCount: ptr.To(*floor)}
++	}
++	psa := utiltestingapi.MakePodSetAssignment("workers").
++		Assignment(corev1.ResourceCPU, "default", "1").
++		Count(admittedCount).
++		Obj()
++	psa.ResourceUsage[corev1.ResourceCPU] = *resource.NewMilliQuantity(int64(admittedCount)*1000, resource.DecimalSI)
++	if retained != nil {
++		psa.PartialPreemption = &kueue.PodSetPartialPreemptionStatus{RetainedCount: ptr.To(*retained)}
++	}
++	return utiltestingapi.MakeWorkload("wl", "ns").
++		Annotation(constants.PartialPreemptionAnnotation, "true").
++		PodSets(ps).
++		ReserveQuotaAt(utiltestingapi.MakeAdmission("cq").PodSets(psa).Obj(), now).
++		Obj()
++}
++
++func TestValidateWorkloadUpdatePartialPreemptionFloorSpec(t *testing.T) {
++	podSetPath := field.NewPath("spec", "podSets").Child("0")
++	now := time.Now().Truncate(time.Second)
++
++	cases := map[string]struct {
++		partialPreemption bool
++		extensions        bool
++		oldFloor          *int32
++		newFloor          *int32
++		mutateOther       func(*kueue.Workload)
++		wantErr           field.ErrorList
++	}{
++		"both gates on: set floor on floorless workload": {
++			partialPreemption: true,
++			extensions:        true,
++			oldFloor:          nil,
++			newFloor:          ptr.To[int32](2),
++		},
++		"both gates on: raise floor": {
++			partialPreemption: true,
++			extensions:        true,
++			oldFloor:          ptr.To[int32](1),
++			newFloor:          ptr.To[int32](3),
++		},
++		"both gates on: lower floor": {
++			partialPreemption: true,
++			extensions:        true,
++			oldFloor:          ptr.To[int32](3),
++			newFloor:          ptr.To[int32](0),
++		},
++		"both gates on: clear floor": {
++			partialPreemption: true,
++			extensions:        true,
++			oldFloor:          ptr.To[int32](2),
++			newFloor:          nil,
++		},
++		"extensions gate off: rejects floor change": {
++			partialPreemption: true,
++			extensions:        false,
++			oldFloor:          ptr.To[int32](1),
++			newFloor:          ptr.To[int32](3),
++			wantErr:           field.ErrorList{field.Invalid(podSetPath, nil, "")},
++		},
++		"both gates off: rejects floor change": {
++			partialPreemption: false,
++			extensions:        false,
++			oldFloor:          nil,
++			newFloor:          ptr.To[int32](2),
++			wantErr:           field.ErrorList{field.Invalid(podSetPath, nil, "")},
++		},
++		"both gates on: other PodSet field change is still rejected": {
++			partialPreemption: true,
++			extensions:        true,
++			oldFloor:          ptr.To[int32](1),
++			newFloor:          ptr.To[int32](3),
++			mutateOther: func(wl *kueue.Workload) {
++				wl.Spec.PodSets[0].Template.Spec.Containers[0].Image = "changed:latest"
++			},
++			wantErr: field.ErrorList{field.Invalid(podSetPath, nil, "")},
++		},
++		"both gates on: count scale-up alongside floor change is still rejected": {
++			partialPreemption: true,
++			extensions:        true,
++			oldFloor:          ptr.To[int32](1),
++			newFloor:          ptr.To[int32](3),
++			mutateOther: func(wl *kueue.Workload) {
++				wl.Spec.PodSets[0].Count = 8
++			},
++			wantErr: field.ErrorList{field.Invalid(podSetPath, nil, "")},
++		},
++	}
++
++	for name, tc := range cases {
++		t.Run(name, func(t *testing.T) {
++			features.SetFeatureGatesDuringTest(t, map[featuregate.Feature]bool{
++				features.ElasticJobsViaWorkloadSlices: true,
++				features.ReclaimablePods:              true,
++				features.PartialPreemption:            tc.partialPreemption,
++				features.PartialPreemptionExtensions:  tc.extensions,
++			})
++
++			oldWL := admittedWorkloadWithFloor(6, 6, tc.oldFloor, nil, now)
++			newWL := admittedWorkloadWithFloor(6, 6, tc.newFloor, nil, now)
++			if tc.mutateOther != nil {
++				tc.mutateOther(newWL)
++			}
++
++			gotErr := ValidateWorkloadUpdate(newWL, oldWL)
++			if diff := cmp.Diff(tc.wantErr, gotErr, cmpopts.IgnoreFields(field.Error{}, "BadValue", "Detail")); diff != "" {
++				t.Errorf("ValidateWorkloadUpdate() mismatch (-want +got):\n%s", diff)
++			}
++		})
++	}
++}
++
++func TestValidateWorkloadUpdateRetainedCountAgainstRaisedFloor(t *testing.T) {
++	admissionPath := field.NewPath("status", "admission")
++	retainedPath := admissionPath.Child("podSetAssignments").Index(0).Child("partialPreemption", "retainedCount")
++	now := time.Now().Truncate(time.Second)
++
++	cases := map[string]struct {
++		extensions  bool
++		oldFloor    int32
++		newFloor    int32
++		oldCount    int32
++		newCount    int32
++		oldRetained *int32
++		newRetained *int32
++		addCond     bool
++		wantErr     field.ErrorList
++	}{
++		"both gates on: raising floor above existing retainedCount is accepted": {
++			extensions:  true,
++			oldFloor:    1,
++			newFloor:    4,
++			oldCount:    2,
++			newCount:    2,
++			oldRetained: ptr.To[int32](2),
++			newRetained: ptr.To[int32](2),
++		},
++		"both gates on: status write keeping retainedCount below raised floor is accepted": {
++			extensions:  true,
++			oldFloor:    4,
++			newFloor:    4,
++			oldCount:    2,
++			newCount:    2,
++			oldRetained: ptr.To[int32](2),
++			newRetained: ptr.To[int32](2),
++			addCond:     true,
++		},
++		"both gates on: quota release keeping retainedCount below raised floor is accepted": {
++			extensions:  true,
++			oldFloor:    4,
++			newFloor:    4,
++			oldCount:    6,
++			newCount:    2,
++			oldRetained: ptr.To[int32](2),
++			newRetained: ptr.To[int32](2),
++		},
++		"both gates on: new target below floor is rejected": {
++			extensions:  true,
++			oldFloor:    4,
++			newFloor:    4,
++			oldCount:    6,
++			newCount:    6,
++			oldRetained: nil,
++			newRetained: ptr.To[int32](2),
++			wantErr:     field.ErrorList{field.Invalid(retainedPath, nil, ""), field.Invalid(admissionPath, nil, "")},
++		},
++		"both gates on: lowering existing target below floor is rejected": {
++			extensions:  true,
++			oldFloor:    4,
++			newFloor:    4,
++			oldCount:    6,
++			newCount:    6,
++			oldRetained: ptr.To[int32](3),
++			newRetained: ptr.To[int32](2),
++			wantErr:     field.ErrorList{field.Invalid(retainedPath, nil, ""), field.Invalid(admissionPath, nil, "")},
++		},
++		"extensions gate off: keeping retainedCount below floor is rejected": {
++			extensions:  false,
++			oldFloor:    4,
++			newFloor:    4,
++			oldCount:    2,
++			newCount:    2,
++			oldRetained: ptr.To[int32](2),
++			newRetained: ptr.To[int32](2),
++			addCond:     true,
++			wantErr:     field.ErrorList{field.Invalid(retainedPath, nil, "")},
++		},
++	}
++
++	for name, tc := range cases {
++		t.Run(name, func(t *testing.T) {
++			features.SetFeatureGatesDuringTest(t, map[featuregate.Feature]bool{
++				features.ElasticJobsViaWorkloadSlices: true,
++				features.ReclaimablePods:              true,
++				features.PartialPreemption:            true,
++				features.PartialPreemptionExtensions:  tc.extensions,
++			})
++
++			oldWL := admittedWorkloadWithFloor(6, tc.oldCount, ptr.To(tc.oldFloor), tc.oldRetained, now)
++			newWL := admittedWorkloadWithFloor(6, tc.newCount, ptr.To(tc.newFloor), tc.newRetained, now)
++			if tc.addCond {
++				newWL.Status.Conditions = append(newWL.Status.Conditions, metav1.Condition{
++					Type:               kueue.WorkloadPodsReady,
++					Status:             metav1.ConditionTrue,
++					Reason:             kueue.WorkloadStarted,
++					LastTransitionTime: metav1.NewTime(now),
++				})
++			}
++
++			gotErr := ValidateWorkloadUpdate(newWL, oldWL)
++			if diff := cmp.Diff(tc.wantErr, gotErr, cmpopts.IgnoreFields(field.Error{}, "BadValue", "Detail")); diff != "" {
++				t.Errorf("ValidateWorkloadUpdate() mismatch (-want +got):\n%s", diff)
++			}
++		})
++	}
++}
+diff --git a/test/integration/singlecluster/controller/jobs/raycluster/partial_preemption_floors_test.go b/test/integration/singlecluster/controller/jobs/raycluster/partial_preemption_floors_test.go
+new file mode 100644
+index 0000000..e76a295
+--- /dev/null
++++ b/test/integration/singlecluster/controller/jobs/raycluster/partial_preemption_floors_test.go
+@@ -0,0 +1,150 @@
++/*
++Copyright The Kubernetes Authors.
++
++Licensed under the Apache License, Version 2.0 (the "License");
++you may not use this file except in compliance with the License.
++You may obtain a copy of the License at
++
++    http://www.apache.org/licenses/LICENSE-2.0
++
++Unless required by applicable law or agreed to in writing, software
++distributed under the License is distributed on an "AS IS" BASIS,
++WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++See the License for the specific language governing permissions and
++limitations under the License.
++*/
++
++package raycluster
++
++import (
++	"github.com/onsi/ginkgo/v2"
++	"github.com/onsi/gomega"
++	rayv1 "github.com/ray-project/kuberay/ray-operator/apis/ray/v1"
++	corev1 "k8s.io/api/core/v1"
++	"k8s.io/component-base/featuregate"
++	"k8s.io/utils/ptr"
++	"sigs.k8s.io/controller-runtime/pkg/client"
++
++	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
++	"sigs.k8s.io/kueue/pkg/constants"
++	"sigs.k8s.io/kueue/pkg/features"
++	utiltestingapi "sigs.k8s.io/kueue/pkg/util/testing/v1beta2"
++	testingraycluster "sigs.k8s.io/kueue/pkg/util/testingjobs/raycluster"
++	"sigs.k8s.io/kueue/pkg/workloadslicing"
++	"sigs.k8s.io/kueue/test/util/behavioral"
++)
++
++var _ = ginkgo.Describe("RayCluster partial preemption floors", ginkgo.Label("job:ray", "area:jobs"), func() {
++	const (
++		headPodSetIdx                       = 0
++		workersPodSet kueue.PodSetReference = workersGroupName
++	)
++
++	var (
++		ns             *corev1.Namespace
++		resourceFlavor *kueue.ResourceFlavor
++		clusterQueue   *kueue.ClusterQueue
++		localQueue     *kueue.LocalQueue
++	)
++
++	expectWorkerFloor := func(wlKey client.ObjectKey, want int32) {
++		ginkgo.GinkgoHelper()
++		gomega.Eventually(func(g gomega.Gomega) {
++			wl := &kueue.Workload{}
++			g.Expect(k8sClient.Get(ctx, wlKey, wl)).Should(gomega.Succeed())
++			g.Expect(wl.Spec.PodSets[headPodSetIdx].PartialPreemption).Should(gomega.BeNil())
++			g.Expect(wl.Spec.PodSets[workersPodSetIdx].PartialPreemption).ShouldNot(gomega.BeNil())
++			g.Expect(wl.Spec.PodSets[workersPodSetIdx].PartialPreemption.MinRetainedCount).Should(gomega.Equal(ptr.To(want)))
++		}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
++	}
++
++	ginkgo.BeforeEach(func() {
++		features.SetFeatureGatesDuringTest(ginkgo.GinkgoTB(), map[featuregate.Feature]bool{
++			features.ElasticJobsViaWorkloadSlices: true,
++			features.ReclaimablePods:              true,
++			features.PartialPreemption:            true,
++			features.PartialPreemptionExtensions:  true,
++		})
++		ginkgo.DeferCleanup(fwk.StopManager, ctx)
++		fwk.StartManager(ctx, cfg, managerAndSchedulerSetup())
++
++		ns = behavioral.CreateNamespaceFromPrefixWithLog(ctx, k8sClient, "ray-pp-floors-")
++
++		resourceFlavor = utiltestingapi.MakeResourceFlavor("default").Obj()
++		behavioral.MustCreate(ctx, k8sClient, resourceFlavor)
++
++		clusterQueue = utiltestingapi.MakeClusterQueue("default").
++			ResourceGroup(*utiltestingapi.MakeFlavorQuotas(resourceFlavor.Name).
++				Resource(corev1.ResourcePods, "10").
++				Resource(corev1.ResourceCPU, "100").
++				Obj()).
++			Obj()
++		behavioral.MustCreate(ctx, k8sClient, clusterQueue)
++
++		localQueue = utiltestingapi.MakeLocalQueue("default", ns.Name).ClusterQueue(clusterQueue.Name).Obj()
++		behavioral.MustCreate(ctx, k8sClient, localQueue)
++	})
++
++	ginkgo.AfterEach(func() {
++		gomega.Expect(behavioral.DeleteNamespace(ctx, k8sClient, ns)).To(gomega.Succeed())
++		behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, clusterQueue, true)
++		behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, localQueue, true)
++		behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, resourceFlavor, true)
++	})
++
++	ginkgo.It("derives floors from minReplicas, updates them in place, and restores cleared floors", func() {
++		rc := testingraycluster.MakeCluster("elastic-ray", ns.Name).
++			SetAnnotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
++			SetAnnotation(constants.PartialPreemptionAnnotation, "true").
++			Queue(localQueue.Name).
++			RequestWorkerGroup(corev1.ResourceCPU, "1").
++			FirstWorkerGroupReplicas(4, 1, 6).
++			Obj()
++
++		var wlKey client.ObjectKey
++		var wlUID string
++		ginkgo.By("admitting an opted-in RayCluster without floor annotations and checking derived floor", func() {
++			behavioral.MustCreate(ctx, k8sClient, rc)
++			wl := &behavioral.ExpectWorkloadsInNamespace(ctx, k8sClient, ns.Name, 1)[0]
++			wlKey = client.ObjectKeyFromObject(wl)
++			wlUID = string(wl.UID)
++			behavioral.ExpectPodSetAdmittedCount(ctx, k8sClient, wl, workersPodSet, 4)
++			expectWorkerFloor(wlKey, 1)
++		})
++
++		ginkgo.By("raising and lowering minReplicas updates the admitted Workload floor in place without creating another Workload", func() {
++			for _, minRep := range []int32{3, 2} {
++				gomega.Eventually(func(g gomega.Gomega) {
++					fresh := &rayv1.RayCluster{}
++					g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(rc), fresh)).Should(gomega.Succeed())
++					fresh.Spec.WorkerGroupSpecs[0].MinReplicas = ptr.To(minRep)
++					g.Expect(k8sClient.Update(ctx, fresh)).Should(gomega.Succeed())
++				}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
++
++				expectWorkerFloor(wlKey, minRep)
++
++				workloads := behavioral.ExpectWorkloadsInNamespace(ctx, k8sClient, ns.Name, 1)
++				gomega.Expect(workloads[0].Name).Should(gomega.Equal(wlKey.Name))
++				gomega.Expect(string(workloads[0].UID)).Should(gomega.Equal(wlUID))
++			}
++		})
++
++		ginkgo.By("clearing floors on the admitted Workload restores them on the next reconcile", func() {
++			gomega.Eventually(func(g gomega.Gomega) {
++				fresh := &kueue.Workload{}
++				g.Expect(k8sClient.Get(ctx, wlKey, fresh)).Should(gomega.Succeed())
++				for i := range fresh.Spec.PodSets {
++					fresh.Spec.PodSets[i].PartialPreemption = nil
++				}
++				g.Expect(k8sClient.Update(ctx, fresh)).Should(gomega.Succeed())
++				g.Expect(fresh.Spec.PodSets[workersPodSetIdx].PartialPreemption).Should(gomega.BeNil())
++			}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
++
++			expectWorkerFloor(wlKey, 2)
++
++			workloads := behavioral.ExpectWorkloadsInNamespace(ctx, k8sClient, ns.Name, 1)
++			gomega.Expect(workloads[0].Name).Should(gomega.Equal(wlKey.Name))
++			gomega.Expect(string(workloads[0].UID)).Should(gomega.Equal(wlUID))
++		})
++	})
++})
+diff --git a/test/integration/singlecluster/webhook/core/workload_partial_preemption_floors_test.go b/test/integration/singlecluster/webhook/core/workload_partial_preemption_floors_test.go
+new file mode 100644
+index 0000000..ad1c9af
+--- /dev/null
++++ b/test/integration/singlecluster/webhook/core/workload_partial_preemption_floors_test.go
+@@ -0,0 +1,172 @@
++/*
++Copyright The Kubernetes Authors.
++
++Licensed under the Apache License, Version 2.0 (the "License");
++you may not use this file except in compliance with the License.
++You may obtain a copy of the License at
++
++    http://www.apache.org/licenses/LICENSE-2.0
++
++Unless required by applicable law or agreed to in writing, software
++distributed under the License is distributed on an "AS IS" BASIS,
++WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++See the License for the specific language governing permissions and
++limitations under the License.
++*/
++
++package core
++
++import (
++	"time"
++
++	"github.com/onsi/ginkgo/v2"
++	"github.com/onsi/gomega"
++	corev1 "k8s.io/api/core/v1"
++	apimeta "k8s.io/apimachinery/pkg/api/meta"
++	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
++	"k8s.io/component-base/featuregate"
++	"k8s.io/utils/ptr"
++	"sigs.k8s.io/controller-runtime/pkg/client"
++
++	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
++	"sigs.k8s.io/kueue/pkg/constants"
++	"sigs.k8s.io/kueue/pkg/features"
++	utiltestingapi "sigs.k8s.io/kueue/pkg/util/testing/v1beta2"
++	"sigs.k8s.io/kueue/pkg/workloadslicing"
++	"sigs.k8s.io/kueue/test/util/behavioral"
++	"sigs.k8s.io/kueue/test/util/behavioral/integration"
++)
++
++var _ = ginkgo.Describe("Workload webhook partial preemption floors", func() {
++	var ns *corev1.Namespace
++
++	ginkgo.BeforeEach(func() {
++		fwk.StartManagerForSpec(ctx, cfg, managerSetup)
++		ns = behavioral.CreateNamespaceFromPrefixWithLog(ctx, k8sClient, "core-pp-floors-")
++	})
++
++	ginkgo.AfterEach(func() {
++		gomega.Expect(behavioral.DeleteNamespace(ctx, k8sClient, ns)).To(gomega.Succeed())
++	})
++
++	createReservedWorkload := func(name string, floor int32) *kueue.Workload {
++		ginkgo.GinkgoHelper()
++		ps := *utiltestingapi.MakePodSet("workers", 6).
++			Request(corev1.ResourceCPU, "1").
++			Obj()
++		ps.PartialPreemption = &kueue.PodSetPartialPreemption{MinRetainedCount: ptr.To(floor)}
++		wl := utiltestingapi.MakeWorkload(name, ns.Name).
++			Annotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
++			Annotation(constants.PartialPreemptionAnnotation, "true").
++			PodSets(ps).
++			Obj()
++		behavioral.MustCreate(ctx, k8sClient, wl)
++		integration.SetQuotaReservation(ctx, k8sClient, client.ObjectKeyFromObject(wl),
++			utiltestingapi.MakeAdmission("cq").
++				PodSets(utiltestingapi.MakePodSetAssignment("workers").
++					Assignment(corev1.ResourceCPU, "default", "6").
++					Count(6).
++					Obj()).
++				Obj())
++		integration.SyncAdmittedConditionForWorkloads(ctx, k8sClient, wl)
++		return wl
++	}
++
++	ginkgo.It("accepts floor updates and unchanged retainedCount below a raised floor while rejecting new or lowered targets below the floor", func() {
++		features.SetFeatureGatesDuringTest(ginkgo.GinkgoTB(), map[featuregate.Feature]bool{
++			features.ElasticJobsViaWorkloadSlices: true,
++			features.ReclaimablePods:              true,
++			features.PartialPreemption:            true,
++			features.PartialPreemptionExtensions:  true,
++		})
++
++		wl := createReservedWorkload("pp-floors-enabled", 1)
++		wlKey := client.ObjectKeyFromObject(wl)
++
++		ginkgo.By("raising and lowering spec.podSets[0].partialPreemption.minRetainedCount")
++		for _, want := range []int32{3, 2} {
++			gomega.Eventually(func(g gomega.Gomega) {
++				fresh := &kueue.Workload{}
++				g.Expect(k8sClient.Get(ctx, wlKey, fresh)).To(gomega.Succeed())
++				fresh.Spec.PodSets[0].PartialPreemption = &kueue.PodSetPartialPreemption{MinRetainedCount: ptr.To(want)}
++				g.Expect(k8sClient.Update(ctx, fresh)).To(gomega.Succeed())
++				g.Expect(fresh.Spec.PodSets[0].PartialPreemption.MinRetainedCount).To(gomega.Equal(ptr.To(want)))
++			}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
++		}
++
++		ginkgo.By("rejecting a new retainedCount below the floor")
++		gomega.Eventually(func(g gomega.Gomega) {
++			fresh := &kueue.Workload{}
++			g.Expect(k8sClient.Get(ctx, wlKey, fresh)).To(gomega.Succeed())
++			fresh.Status.Admission.PodSetAssignments[0].PartialPreemption = &kueue.PodSetPartialPreemptionStatus{
++				RetainedCount: ptr.To[int32](1),
++			}
++			g.Expect(k8sClient.Status().Update(ctx, fresh)).Should(
++				integration.BeForbiddenErrorWithMessage("should be greater than or equal to minRetainedCount (2)"))
++		}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
++
++		ginkgo.By("recording a valid retainedCount at the current floor")
++		gomega.Eventually(func(g gomega.Gomega) {
++			fresh := &kueue.Workload{}
++			g.Expect(k8sClient.Get(ctx, wlKey, fresh)).To(gomega.Succeed())
++			fresh.Status.Admission.PodSetAssignments[0].PartialPreemption = &kueue.PodSetPartialPreemptionStatus{
++				RetainedCount: ptr.To[int32](2),
++			}
++			g.Expect(k8sClient.Status().Update(ctx, fresh)).To(gomega.Succeed())
++		}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
++
++		ginkgo.By("raising the floor above the stored retainedCount")
++		gomega.Eventually(func(g gomega.Gomega) {
++			fresh := &kueue.Workload{}
++			g.Expect(k8sClient.Get(ctx, wlKey, fresh)).To(gomega.Succeed())
++			fresh.Spec.PodSets[0].PartialPreemption = &kueue.PodSetPartialPreemption{MinRetainedCount: ptr.To[int32](4)}
++			g.Expect(k8sClient.Update(ctx, fresh)).To(gomega.Succeed())
++		}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
++
++		ginkgo.By("accepting a status update that keeps the stored retainedCount below the raised floor")
++		gomega.Eventually(func(g gomega.Gomega) {
++			fresh := &kueue.Workload{}
++			g.Expect(k8sClient.Get(ctx, wlKey, fresh)).To(gomega.Succeed())
++			apimeta.SetStatusCondition(&fresh.Status.Conditions, metav1.Condition{
++				Type:               kueue.WorkloadPodsReady,
++				Status:             metav1.ConditionTrue,
++				Reason:             kueue.WorkloadStarted,
++				Message:            "pods ready",
++				LastTransitionTime: metav1.NewTime(time.Now()),
++			})
++			g.Expect(k8sClient.Status().Update(ctx, fresh)).To(gomega.Succeed())
++		}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
++
++		ginkgo.By("rejecting lowering the stored retainedCount further below the raised floor")
++		gomega.Eventually(func(g gomega.Gomega) {
++			fresh := &kueue.Workload{}
++			g.Expect(k8sClient.Get(ctx, wlKey, fresh)).To(gomega.Succeed())
++			fresh.Status.Admission.PodSetAssignments[0].PartialPreemption = &kueue.PodSetPartialPreemptionStatus{
++				RetainedCount: ptr.To[int32](1),
++			}
++			g.Expect(k8sClient.Status().Update(ctx, fresh)).Should(
++				integration.BeForbiddenErrorWithMessage("should be greater than or equal to minRetainedCount (4)"))
++		}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
++	})
++
++	ginkgo.It("rejects floor changes when PartialPreemptionExtensions is off", func() {
++		features.SetFeatureGatesDuringTest(ginkgo.GinkgoTB(), map[featuregate.Feature]bool{
++			features.ElasticJobsViaWorkloadSlices: true,
++			features.ReclaimablePods:              true,
++			features.PartialPreemption:            true,
++			features.PartialPreemptionExtensions:  false,
++		})
++
++		wl := createReservedWorkload("pp-floors-disabled", 1)
++		wlKey := client.ObjectKeyFromObject(wl)
++
++		ginkgo.By("attempting to change spec.podSets[0].partialPreemption.minRetainedCount")
++		gomega.Eventually(func(g gomega.Gomega) {
++			fresh := &kueue.Workload{}
++			g.Expect(k8sClient.Get(ctx, wlKey, fresh)).To(gomega.Succeed())
++			fresh.Spec.PodSets[0].PartialPreemption = &kueue.PodSetPartialPreemption{MinRetainedCount: ptr.To[int32](3)}
++			g.Expect(k8sClient.Update(ctx, fresh)).Should(
++				integration.BeForbiddenErrorWithMessage("field is immutable"))
++		}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
++	})
++})

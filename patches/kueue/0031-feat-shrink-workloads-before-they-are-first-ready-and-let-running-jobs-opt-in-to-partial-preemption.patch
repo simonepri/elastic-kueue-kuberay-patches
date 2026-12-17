@@ -1,0 +1,1080 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Simone Primarosa <simone.primarosa@gmail.com>
+Date: Thu, 17 Dec 2026 12:00:00 +0100
+Subject: [PATCH] feat: shrink workloads before they are first ready and let running jobs opt in to partial preemption
+
+Upstream partial preemption skips a Workload that has not reached PodsReady since admission, so a job still waiting for its nodes or pods is evicted whole by a preemptor it could have shrunk for. Upstream also treats the kueue.x-k8s.io/partial-preemption opt-in as immutable on a running job, so a job created before partial preemption was enabled can never opt in.
+
+Behind PartialPreemptionExtensions, PartialPreemptionPodSets no longer requires PodsReady. Evicted and MultiKueue worker Workloads stay excluded, and the waitForPodsReady start timeout still runs from admission, so a shrunk job whose kept pods never become ready is still evicted. Job update validation accepts adding the opt-in to a running job and still rejects removing it; the next reconcile copies it onto the Workload.
+---
+diff --git a/pkg/controller/jobframework/partial_preemption_opt_in.go b/pkg/controller/jobframework/partial_preemption_opt_in.go
+new file mode 100644
+index 0000000..97a246e
+--- /dev/null
++++ b/pkg/controller/jobframework/partial_preemption_opt_in.go
+@@ -0,0 +1,29 @@
++/*
++Copyright The Kubernetes Authors.
++
++Licensed under the Apache License, Version 2.0 (the "License");
++you may not use this file except in compliance with the License.
++You may obtain a copy of the License at
++
++    http://www.apache.org/licenses/LICENSE-2.0
++
++Unless required by applicable law or agreed to in writing, software
++distributed under the License is distributed on an "AS IS" BASIS,
++WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++See the License for the specific language governing permissions and
++limitations under the License.
++*/
++
++package jobframework
++
++import "sigs.k8s.io/kueue/pkg/features"
++
++// allowPartialPreemptionOptIn reports whether updating the partial-preemption opt-in
++// from oldEnabled to newEnabled is allowed under PartialPreemptionExtensions. Adding
++// the opt-in to a running job is safe because the job is evicted whole only until the
++// next reconcile copies the annotation onto the Workload; removing it stays rejected.
++func allowPartialPreemptionOptIn(oldEnabled, newEnabled bool) bool {
++	return features.Enabled(features.PartialPreemption) &&
++		features.Enabled(features.PartialPreemptionExtensions) &&
++		!oldEnabled && newEnabled
++}
+diff --git a/pkg/controller/jobframework/validation.go b/pkg/controller/jobframework/validation.go
+index 9043d9c..c32fbd3 100644
+--- a/pkg/controller/jobframework/validation.go
++++ b/pkg/controller/jobframework/validation.go
+@@ -305,7 +305,7 @@ func validateUpdateForPartialPreemptionAnnotation(oldJob, newJob GenericJob) fie
+ 		oldJob.Object().GetAnnotations()[kueueconstants.PartialPreemptionAnnotation] == "true"
+ 	newEnabled := features.Enabled(features.PartialPreemption) &&
+ 		newJob.Object().GetAnnotations()[kueueconstants.PartialPreemptionAnnotation] == "true"
+-	if oldEnabled != newEnabled {
++	if oldEnabled != newEnabled && !allowPartialPreemptionOptIn(oldEnabled, newEnabled) {
+ 		return field.ErrorList{field.Invalid(partialPreemptionAnnotationPath, newEnabled, apivalidation.FieldImmutableErrorMsg)}
+ 	}
+ 	return nil
+diff --git a/pkg/workload/partial_preemption_extensions.go b/pkg/workload/partial_preemption_extensions.go
+index edde349..aaf2709 100644
+--- a/pkg/workload/partial_preemption_extensions.go
++++ b/pkg/workload/partial_preemption_extensions.go
+@@ -32,9 +32,12 @@ import (
+ const PartialPreemptionTimeout = 5 * time.Minute
+ 
+ // PartialPreemptionPodSets returns the PodSets of wl that can be shrunk under partial
+-// preemption, in Spec.PodSets order. When PartialPreemptionExtensions is disabled, it
+-// delegates to upstream PartialPreemptionPodSet (single non-TAS PodSet only). When
+-// enabled, multiple shrinkable PodSets and TAS PodSets are allowed.
++// preemption, in Spec.PodSets order, delegating to upstream PartialPreemptionPodSet
++// when PartialPreemptionExtensions is disabled. With extensions enabled, multiple
++// PodSets, TAS PodSets, and Workloads not yet PodsReady since admission stay shrinkable
++// because Ray readiness judges a shrunk job by its retained pods and the
++// waitForPodsReady start timeout still runs from admission; evicted and MultiKueue
++// Workloads remain excluded.
+ func PartialPreemptionPodSets(wl *kueue.Workload, requests []PodSetResources) []kueue.PodSetReference {
+ 	if wl == nil {
+ 		return nil
+@@ -46,7 +49,7 @@ func PartialPreemptionPodSets(wl *kueue.Workload, requests []PodSetResources) []
+ 		}
+ 		return []kueue.PodSetReference{ps}
+ 	}
+-	if !IsPartialPreemptionJob(wl) || IsEvicted(wl) || isMultiKueueWorker(wl) || !hasReachedPodsReady(wl) {
++	if !IsPartialPreemptionJob(wl) || IsEvicted(wl) || isMultiKueueWorker(wl) {
+ 		return nil
+ 	}
+ 
+diff --git a/pkg/controller/jobframework/partial_preemption_opt_in_test.go b/pkg/controller/jobframework/partial_preemption_opt_in_test.go
+new file mode 100644
+index 0000000..cb7414f
+--- /dev/null
++++ b/pkg/controller/jobframework/partial_preemption_opt_in_test.go
+@@ -0,0 +1,111 @@
++/*
++Copyright The Kubernetes Authors.
++
++Licensed under the Apache License, Version 2.0 (the "License");
++you may not use this file except in compliance with the License.
++You may obtain a copy of the License at
++
++    http://www.apache.org/licenses/LICENSE-2.0
++
++Unless required by applicable law or agreed to in writing, software
++distributed under the License is distributed on an "AS IS" BASIS,
++WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++See the License for the specific language governing permissions and
++limitations under the License.
++*/
++
++package jobframework
++
++import (
++	"fmt"
++	"testing"
++
++	"github.com/google/go-cmp/cmp"
++	"github.com/google/go-cmp/cmp/cmpopts"
++	apivalidation "k8s.io/apimachinery/pkg/api/validation"
++	"k8s.io/apimachinery/pkg/util/validation/field"
++	"k8s.io/component-base/featuregate"
++	"k8s.io/utils/ptr"
++	"sigs.k8s.io/controller-runtime/pkg/client"
++
++	kueueconstants "sigs.k8s.io/kueue/pkg/constants"
++	"sigs.k8s.io/kueue/pkg/features"
++	utiltestingjob "sigs.k8s.io/kueue/pkg/util/testingjobs/job"
++)
++
++type partialPreemptionOptInTestJob struct {
++	GenericJob
++	obj client.Object
++}
++
++func (j partialPreemptionOptInTestJob) Object() client.Object {
++	return j.obj
++}
++
++func TestValidateUpdateForPartialPreemptionAnnotation(t *testing.T) {
++	immutableErr := func(val bool) field.ErrorList {
++		return field.ErrorList{
++			field.Invalid(partialPreemptionAnnotationPath, val, apivalidation.FieldImmutableErrorMsg),
++		}
++	}
++
++	makeJob := func(ppVal *string) GenericJob {
++		b := utiltestingjob.MakeJob("test-job", "ns1")
++		if ppVal != nil {
++			b = b.SetAnnotation(kueueconstants.PartialPreemptionAnnotation, *ppVal)
++		}
++		return partialPreemptionOptInTestJob{obj: b.Obj()}
++	}
++
++	type transition struct {
++		name   string
++		oldVal *string
++		newVal *string
++	}
++	transitions := []transition{
++		{name: "absent->true", oldVal: nil, newVal: ptr.To("true")},
++		{name: "false->true", oldVal: ptr.To("false"), newVal: ptr.To("true")},
++		{name: "true->absent", oldVal: ptr.To("true"), newVal: nil},
++		{name: "true->false", oldVal: ptr.To("true"), newVal: ptr.To("false")},
++		{name: "true->true", oldVal: ptr.To("true"), newVal: ptr.To("true")},
++		{name: "absent->absent", oldVal: nil, newVal: nil},
++	}
++
++	// PartialPreemptionExtensions depends on PartialPreemption, so (false, true)
++	// is rejected by feature-gate dependency validation.
++	gateCombos := []struct {
++		partialPreemption bool
++		extensions        bool
++	}{
++		{partialPreemption: false, extensions: false},
++		{partialPreemption: true, extensions: false},
++		{partialPreemption: true, extensions: true},
++	}
++
++	for _, gates := range gateCombos {
++		for _, tr := range transitions {
++			name := fmt.Sprintf("PP=%t/Ext=%t/%s", gates.partialPreemption, gates.extensions, tr.name)
++			t.Run(name, func(t *testing.T) {
++				features.SetFeatureGatesDuringTest(t, map[featuregate.Feature]bool{
++					features.PartialPreemption:           gates.partialPreemption,
++					features.PartialPreemptionExtensions: gates.extensions,
++				})
++
++				oldEnabled := gates.partialPreemption && ptr.Deref(tr.oldVal, "") == "true"
++				newEnabled := gates.partialPreemption && ptr.Deref(tr.newVal, "") == "true"
++				var wantErr field.ErrorList
++				if oldEnabled != newEnabled {
++					allowedOptIn := gates.partialPreemption && gates.extensions && !oldEnabled && newEnabled
++					if !allowedOptIn {
++						wantErr = immutableErr(newEnabled)
++					}
++				}
++
++				gotErr := validateUpdateForPartialPreemptionAnnotation(makeJob(tr.oldVal), makeJob(tr.newVal))
++				if diff := cmp.Diff(wantErr, gotErr, cmpopts.IgnoreFields(field.Error{}, "Origin")); diff != "" {
++					t.Errorf("validateUpdateForPartialPreemptionAnnotation() mismatch (-want +got):\n%s", diff)
++				}
++			})
++		}
++	}
++}
+diff --git a/pkg/controller/jobs/raycluster/pods_ready_shrunk_test.go b/pkg/controller/jobs/raycluster/pods_ready_shrunk_test.go
+index ef4986d..ac4e6a1 100644
+--- a/pkg/controller/jobs/raycluster/pods_ready_shrunk_test.go
++++ b/pkg/controller/jobs/raycluster/pods_ready_shrunk_test.go
+@@ -250,3 +250,122 @@ func TestRayClusterPodsReadyWhileShrunk(t *testing.T) {
+ 		})
+ 	}
+ }
++
++func TestRayClusterPodsReadyShrunkBeforeFirstReady(t *testing.T) {
++	const workers kueue.PodSetReference = "workers-group-0"
++	now := time.Now().Truncate(time.Second)
++
++	makePod := func(name string, podSet kueue.PodSetReference, ready, gated bool) *corev1.Pod {
++		b := testingpod.MakePod(name, "ns").
++			Annotation(kueue.WorkloadAnnotation, "wl").
++			Annotation(kueue.WorkloadSliceNameAnnotation, "wl").
++			Label(constants.PodSetLabel, string(podSet))
++		if gated {
++			return b.Gate(kueue.ElasticJobSchedulingGate).StatusPhase(corev1.PodPending).Obj()
++		}
++		if ready {
++			return b.StatusPhase(corev1.PodRunning).
++				StatusConditions(corev1.PodCondition{Type: corev1.PodReady, Status: corev1.ConditionTrue}).
++				Obj()
++		}
++		return b.StatusPhase(corev1.PodRunning).
++			StatusConditions(corev1.PodCondition{Type: corev1.PodReady, Status: corev1.ConditionFalse}).
++			Obj()
++	}
++
++	makeShrunkNotYetReadyWorkload := func(admittedWorkers, retained int32) *kueue.Workload {
++		wl := utiltestingapi.MakeWorkload("wl", "ns").
++			Annotation(constants.PartialPreemptionAnnotation, "true").
++			PodSets(
++				*utiltestingapi.MakePodSet(headGroupPodSetName, 1).Obj(),
++				*utiltestingapi.MakePodSet(workers, 4).PartialPreemptionMinRetainedCount(1).Obj(),
++			).
++			ReserveQuotaAt(utiltestingapi.MakeAdmission("cq").PodSets(
++				utiltestingapi.MakePodSetAssignment(headGroupPodSetName).Count(1).Obj(),
++				utiltestingapi.MakePodSetAssignment(workers).Count(admittedWorkers).PartialPreemptionRetainedCount(retained).Obj(),
++			).Obj(), now).
++			AdmittedAt(true, now).
++			Obj()
++		wl.Status.Conditions = append(wl.Status.Conditions,
++			metav1.Condition{
++				Type:               kueue.WorkloadPodsReady,
++				Status:             metav1.ConditionFalse,
++				Reason:             kueue.WorkloadWaitForStart,
++				LastTransitionTime: metav1.NewTime(now),
++			},
++			metav1.Condition{
++				Type:               kueue.WorkloadPartiallyPreempted,
++				Status:             metav1.ConditionTrue,
++				Reason:             kueue.InClusterQueueReason,
++				LastTransitionTime: metav1.NewTime(now),
++			},
++		)
++		return wl
++	}
++
++	for _, tc := range []struct {
++		name            string
++		extensions      bool
++		admittedWorkers int32
++		wantAfterReady  bool
++	}{
++		{
++			name:            "gate on: shrunk before first ready becomes ready once retained pods are ready",
++			extensions:      true,
++			admittedWorkers: 2,
++			wantAfterReady:  true,
++		},
++		{
++			name:            "gate on: shrink in flight before first ready becomes ready once retained pods are ready",
++			extensions:      true,
++			admittedWorkers: 4,
++			wantAfterReady:  true,
++		},
++		{
++			name:            "gate off: shrunk before first ready stays not ready when cluster status is unset",
++			extensions:      false,
++			admittedWorkers: 2,
++			wantAfterReady:  false,
++		},
++	} {
++		t.Run(tc.name, func(t *testing.T) {
++			enablePartialPreemptionExtensions(t, tc.extensions)
++			features.SetFeatureGateDuringTest(t, features.RayClusterHeadPodReady, false)
++			ctx, _ := utiltesting.ContextWithLog(t)
++
++			rc := (*RayCluster)(testingraycluster.MakeCluster("rc", "ns").Obj())
++			wl := makeShrunkNotYetReadyWorkload(tc.admittedWorkers, 2)
++
++			head := makePod("head", headGroupPodSetName, false, false)
++			w0 := makePod("w0", workers, true, false)
++			w1 := makePod("w1", workers, false, false)
++			w2 := makePod("w2-gated", workers, false, true)
++			w3 := makePod("w3-gated", workers, false, true)
++
++			cl := utiltesting.NewClientBuilder().
++				WithIndex(&corev1.Pod{}, indexer.WorkloadSliceNameKey, indexer.IndexPodWorkloadSliceName).
++				WithObjects(head, w0, w1, w2, w3).
++				Build()
++
++			if got := rc.PodsReady(ctx, cl, jobframework.WithWorkload(wl)); got {
++				t.Fatal("PodsReady() = true while head and a retained worker are not ready, want false")
++			}
++
++			head.Status.Conditions = []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionTrue}}
++			if err := cl.Status().Update(ctx, head); err != nil {
++				t.Fatalf("updating head status: %v", err)
++			}
++			if got := rc.PodsReady(ctx, cl, jobframework.WithWorkload(wl)); got {
++				t.Fatal("PodsReady() = true while a retained worker is still not ready, want false")
++			}
++
++			w1.Status.Conditions = []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionTrue}}
++			if err := cl.Status().Update(ctx, w1); err != nil {
++				t.Fatalf("updating retained worker status: %v", err)
++			}
++			if got := rc.PodsReady(ctx, cl, jobframework.WithWorkload(wl)); got != tc.wantAfterReady {
++				t.Errorf("PodsReady() after retained pods became ready = %v, want %v", got, tc.wantAfterReady)
++			}
++		})
++	}
++}
+diff --git a/pkg/controller/jobs/rayjob/pods_ready_shrunk_test.go b/pkg/controller/jobs/rayjob/pods_ready_shrunk_test.go
+index d443712..c777ac0 100644
+--- a/pkg/controller/jobs/rayjob/pods_ready_shrunk_test.go
++++ b/pkg/controller/jobs/rayjob/pods_ready_shrunk_test.go
+@@ -24,6 +24,7 @@ import (
+ 	rayv1 "github.com/ray-project/kuberay/ray-operator/apis/ray/v1"
+ 	rayutils "github.com/ray-project/kuberay/ray-operator/controllers/ray/utils"
+ 	corev1 "k8s.io/api/core/v1"
++	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+ 	"k8s.io/apimachinery/pkg/util/validation/field"
+ 	"k8s.io/component-base/featuregate"
+ 
+@@ -203,6 +204,126 @@ func TestRayJobPodsReadyWhileShrunk(t *testing.T) {
+ 	}
+ }
+ 
++func TestRayJobPodsReadyShrunkBeforeFirstReady(t *testing.T) {
++	const workers kueue.PodSetReference = "workers-group-0"
++	now := time.Now().Truncate(time.Second)
++
++	makePod := func(name string, podSet kueue.PodSetReference, ready, gated bool) *corev1.Pod {
++		b := testingpod.MakePod(name, "ns").
++			Annotation(kueue.WorkloadAnnotation, "wl").
++			Annotation(kueue.WorkloadSliceNameAnnotation, "wl").
++			Label(constants.PodSetLabel, string(podSet))
++		if gated {
++			return b.Gate(kueue.ElasticJobSchedulingGate).StatusPhase(corev1.PodPending).Obj()
++		}
++		if ready {
++			return b.StatusPhase(corev1.PodRunning).
++				StatusConditions(corev1.PodCondition{Type: corev1.PodReady, Status: corev1.ConditionTrue}).
++				Obj()
++		}
++		return b.StatusPhase(corev1.PodRunning).
++			StatusConditions(corev1.PodCondition{Type: corev1.PodReady, Status: corev1.ConditionFalse}).
++			Obj()
++	}
++
++	makeShrunkNotYetReadyWorkload := func(admittedWorkers, retained int32) *kueue.Workload {
++		wl := utiltestingapi.MakeWorkload("wl", "ns").
++			Annotation(constants.PartialPreemptionAnnotation, "true").
++			PodSets(
++				*utiltestingapi.MakePodSet(headGroupPodSetName, 1).Obj(),
++				*utiltestingapi.MakePodSet(workers, 4).PartialPreemptionMinRetainedCount(1).Obj(),
++				*utiltestingapi.MakePodSet(submitterJobPodSetName, 1).Obj(),
++			).
++			ReserveQuotaAt(utiltestingapi.MakeAdmission("cq").PodSets(
++				utiltestingapi.MakePodSetAssignment(headGroupPodSetName).Count(1).Obj(),
++				utiltestingapi.MakePodSetAssignment(workers).Count(admittedWorkers).PartialPreemptionRetainedCount(retained).Obj(),
++				utiltestingapi.MakePodSetAssignment(submitterJobPodSetName).Count(1).Obj(),
++			).Obj(), now).
++			AdmittedAt(true, now).
++			Obj()
++		wl.Status.Conditions = append(wl.Status.Conditions,
++			metav1.Condition{
++				Type:               kueue.WorkloadPodsReady,
++				Status:             metav1.ConditionFalse,
++				Reason:             kueue.WorkloadWaitForStart,
++				LastTransitionTime: metav1.NewTime(now),
++			},
++			metav1.Condition{
++				Type:               kueue.WorkloadPartiallyPreempted,
++				Status:             metav1.ConditionTrue,
++				Reason:             kueue.InClusterQueueReason,
++				LastTransitionTime: metav1.NewTime(now),
++			},
++		)
++		return wl
++	}
++
++	for _, tc := range []struct {
++		name            string
++		extensions      bool
++		admittedWorkers int32
++		wantAfterReady  bool
++	}{
++		{
++			name:            "gate on: shrunk before first ready becomes ready once retained pods are ready",
++			extensions:      true,
++			admittedWorkers: 2,
++			wantAfterReady:  true,
++		},
++		{
++			name:            "gate on: shrink in flight before first ready becomes ready once retained pods are ready",
++			extensions:      true,
++			admittedWorkers: 4,
++			wantAfterReady:  true,
++		},
++		{
++			name:            "gate off: shrunk before first ready stays not ready when cluster status is unset",
++			extensions:      false,
++			admittedWorkers: 2,
++			wantAfterReady:  false,
++		},
++	} {
++		t.Run(tc.name, func(t *testing.T) {
++			enablePartialPreemptionExtensions(t, tc.extensions)
++			ctx, _ := utiltesting.ContextWithLog(t)
++
++			rj := (*RayJob)(testingrayjob.MakeJob("rj", "ns").Obj())
++			wl := makeShrunkNotYetReadyWorkload(tc.admittedWorkers, 2)
++
++			head := makePod("head", headGroupPodSetName, false, false)
++			w0 := makePod("w0", workers, true, false)
++			w1 := makePod("w1", workers, false, false)
++			w2 := makePod("w2-gated", workers, false, true)
++			w3 := makePod("w3-gated", workers, false, true)
++
++			cl := utiltesting.NewClientBuilder().
++				WithIndex(&corev1.Pod{}, indexer.WorkloadSliceNameKey, indexer.IndexPodWorkloadSliceName).
++				WithObjects(head, w0, w1, w2, w3).
++				Build()
++
++			if got := rj.PodsReady(ctx, cl, jobframework.WithWorkload(wl)); got {
++				t.Fatal("PodsReady() = true while head and a retained worker are not ready, want false")
++			}
++
++			head.Status.Conditions = []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionTrue}}
++			if err := cl.Status().Update(ctx, head); err != nil {
++				t.Fatalf("updating head status: %v", err)
++			}
++			if got := rj.PodsReady(ctx, cl, jobframework.WithWorkload(wl)); got {
++				t.Fatal("PodsReady() = true while a retained worker is still not ready, want false")
++			}
++
++			w1.Status.Conditions = []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionTrue}}
++			if err := cl.Status().Update(ctx, w1); err != nil {
++				t.Fatalf("updating retained worker status: %v", err)
++			}
++			if got := rj.PodsReady(ctx, cl, jobframework.WithWorkload(wl)); got != tc.wantAfterReady {
++				t.Errorf("PodsReady() after retained pods became ready = %v, want %v", got, tc.wantAfterReady)
++			}
++		})
++	}
++}
++
+ func TestRayJobPodsToReclaimMultiHost(t *testing.T) {
+ 	const workers kueue.PodSetReference = "workers-group-0"
+ 	now := time.Now().Truncate(time.Second)
+diff --git a/pkg/workload/partial_preemption_extensions_test.go b/pkg/workload/partial_preemption_extensions_test.go
+index 1e170f9..b2b105b 100644
+--- a/pkg/workload/partial_preemption_extensions_test.go
++++ b/pkg/workload/partial_preemption_extensions_test.go
+@@ -216,9 +216,9 @@ func TestPartialPreemptionPodSets(t *testing.T) {
+ 			},
+ 			want: nil,
+ 		},
+-		"gate on: PodsReady false WaitForStart rejected": {
++		"gate off: PodsReady false WaitForStart rejected": {
+ 			partialPreemption: true,
+-			extensions:        true,
++			extensions:        false,
+ 			wl: func() *kueue.Workload {
+ 				wl := makeWorkload(true, makePodSet("workers", 4, ptr.To[int32](0)))
+ 				wl.Status.Conditions = []metav1.Condition{
+@@ -241,6 +241,31 @@ func TestPartialPreemptionPodSets(t *testing.T) {
+ 			},
+ 			want: nil,
+ 		},
++		"gate on: PodsReady false WaitForStart allowed": {
++			partialPreemption: true,
++			extensions:        true,
++			wl: func() *kueue.Workload {
++				wl := makeWorkload(true, makePodSet("workers", 4, ptr.To[int32](0)))
++				wl.Status.Conditions = []metav1.Condition{
++					{
++						Type:               kueue.WorkloadAdmitted,
++						Status:             metav1.ConditionTrue,
++						LastTransitionTime: metav1.NewTime(now),
++					},
++					{
++						Type:               kueue.WorkloadPodsReady,
++						Status:             metav1.ConditionFalse,
++						Reason:             kueue.WorkloadWaitForStart,
++						LastTransitionTime: metav1.NewTime(now),
++					},
++				}
++				return wl
++			}(),
++			requests: []PodSetResources{
++				{Name: "workers", Count: 4},
++			},
++			want: []kueue.PodSetReference{"workers"},
++		},
+ 		"gate on: PodsReady false WaitForRecovery allowed": {
+ 			partialPreemption: true,
+ 			extensions:        true,
+@@ -266,9 +291,9 @@ func TestPartialPreemptionPodSets(t *testing.T) {
+ 			},
+ 			want: []kueue.PodSetReference{"workers"},
+ 		},
+-		"gate on: stale PodsReady true from prior admission rejected": {
++		"gate off: stale PodsReady true from prior admission rejected": {
+ 			partialPreemption:       true,
+-			extensions:              true,
++			extensions:              false,
+ 			ignorePreviousAdmission: true,
+ 			wl: func() *kueue.Workload {
+ 				wl := makeWorkload(true, makePodSet("workers", 4, ptr.To[int32](0)))
+@@ -292,6 +317,32 @@ func TestPartialPreemptionPodSets(t *testing.T) {
+ 			},
+ 			want: nil,
+ 		},
++		"gate on: stale PodsReady true from prior admission allowed": {
++			partialPreemption:       true,
++			extensions:              true,
++			ignorePreviousAdmission: true,
++			wl: func() *kueue.Workload {
++				wl := makeWorkload(true, makePodSet("workers", 4, ptr.To[int32](0)))
++				wl.Status.Conditions = []metav1.Condition{
++					{
++						Type:               kueue.WorkloadAdmitted,
++						Status:             metav1.ConditionTrue,
++						LastTransitionTime: metav1.NewTime(now),
++					},
++					{
++						Type:               kueue.WorkloadPodsReady,
++						Status:             metav1.ConditionTrue,
++						Reason:             kueue.WorkloadStarted,
++						LastTransitionTime: metav1.NewTime(now.Add(-time.Minute)),
++					},
++				}
++				return wl
++			}(),
++			requests: []PodSetResources{
++				{Name: "workers", Count: 4},
++			},
++			want: []kueue.PodSetReference{"workers"},
++		},
+ 	}
+ 
+ 	for name, tc := range cases {
+diff --git a/test/integration/singlecluster/controller/jobs/raycluster/partial_preemption_opt_in_test.go b/test/integration/singlecluster/controller/jobs/raycluster/partial_preemption_opt_in_test.go
+new file mode 100644
+index 0000000..5cf1558
+--- /dev/null
++++ b/test/integration/singlecluster/controller/jobs/raycluster/partial_preemption_opt_in_test.go
+@@ -0,0 +1,121 @@
++/*
++Copyright The Kubernetes Authors.
++
++Licensed under the Apache License, Version 2.0 (the "License");
++you may not use this file except in compliance with the License.
++You may obtain a copy of the License at
++
++    http://www.apache.org/licenses/LICENSE-2.0
++
++Unless required by applicable law or agreed to in writing, software
++distributed under the License is distributed on an "AS IS" BASIS,
++WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++See the License for the specific language governing permissions and
++limitations under the License.
++*/
++
++package raycluster
++
++import (
++	"github.com/onsi/ginkgo/v2"
++	"github.com/onsi/gomega"
++	rayv1 "github.com/ray-project/kuberay/ray-operator/apis/ray/v1"
++	corev1 "k8s.io/api/core/v1"
++	"k8s.io/component-base/featuregate"
++	"sigs.k8s.io/controller-runtime/pkg/client"
++
++	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
++	"sigs.k8s.io/kueue/pkg/constants"
++	"sigs.k8s.io/kueue/pkg/features"
++	utiltestingapi "sigs.k8s.io/kueue/pkg/util/testing/v1beta2"
++	testingraycluster "sigs.k8s.io/kueue/pkg/util/testingjobs/raycluster"
++	"sigs.k8s.io/kueue/pkg/workload"
++	"sigs.k8s.io/kueue/pkg/workloadslicing"
++	"sigs.k8s.io/kueue/test/util/behavioral"
++)
++
++var _ = ginkgo.Describe("RayCluster partial preemption opt-in propagation", ginkgo.Label("job:ray", "area:jobs"), func() {
++	var (
++		ns             *corev1.Namespace
++		resourceFlavor *kueue.ResourceFlavor
++		clusterQueue   *kueue.ClusterQueue
++		localQueue     *kueue.LocalQueue
++	)
++
++	ginkgo.BeforeEach(func() {
++		features.SetFeatureGatesDuringTest(ginkgo.GinkgoTB(), map[featuregate.Feature]bool{
++			features.ElasticJobsViaWorkloadSlices: true,
++			features.ReclaimablePods:              true,
++			features.PartialPreemption:            true,
++			features.PartialPreemptionExtensions:  true,
++		})
++		fwk.StartManagerForSpec(ctx, cfg, managerAndSchedulerSetup())
++
++		ns = behavioral.CreateNamespaceFromPrefixWithLog(ctx, k8sClient, "ray-pp-opt-in-")
++
++		resourceFlavor = utiltestingapi.MakeResourceFlavor("opt-in-flavor").Obj()
++		behavioral.MustCreate(ctx, k8sClient, resourceFlavor)
++
++		clusterQueue = utiltestingapi.MakeClusterQueue("opt-in-cq").
++			ResourceGroup(*utiltestingapi.MakeFlavorQuotas(resourceFlavor.Name).
++				Resource(corev1.ResourcePods, "10").
++				Resource(corev1.ResourceCPU, "100").
++				Obj()).
++			Obj()
++		behavioral.MustCreate(ctx, k8sClient, clusterQueue)
++
++		localQueue = utiltestingapi.MakeLocalQueue("opt-in-lq", ns.Name).ClusterQueue(clusterQueue.Name).Obj()
++		behavioral.MustCreate(ctx, k8sClient, localQueue)
++	})
++
++	ginkgo.AfterEach(func() {
++		gomega.Expect(behavioral.DeleteNamespace(ctx, k8sClient, ns)).To(gomega.Succeed())
++		behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, clusterQueue, true)
++		behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, localQueue, true)
++		behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, resourceFlavor, true)
++	})
++
++	ginkgo.It("copies the opt-in annotation onto the same admitted Workload without evicting it", func() {
++		rc := testingraycluster.MakeCluster("elastic-rc", ns.Name).
++			SetAnnotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
++			NodeAnnotation(rayv1.WorkerNode, constants.PodSetPartialPreemptionMinRetainedCountAnnotation, "1").
++			Queue(localQueue.Name).
++			RequestWorkerGroup(corev1.ResourceCPU, "1").
++			FirstWorkerGroupReplicas(4, 1, 4).
++			Obj()
++
++		var wl *kueue.Workload
++		ginkgo.By("admitting the elastic RayCluster without the partial-preemption opt-in", func() {
++			behavioral.MustCreate(ctx, k8sClient, rc)
++			wl = &behavioral.ExpectWorkloadsInNamespace(ctx, k8sClient, ns.Name, 1)[0]
++			behavioral.ExpectWorkloadsToBeAdmitted(ctx, k8sClient, wl)
++			gomega.Expect(wl.GetAnnotations()).ShouldNot(gomega.HaveKey(constants.PartialPreemptionAnnotation))
++		})
++		origUID := wl.UID
++
++		ginkgo.By("adding kueue.x-k8s.io/partial-preemption=true to the running RayCluster", func() {
++			gomega.Eventually(func(g gomega.Gomega) {
++				fresh := &rayv1.RayCluster{}
++				g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(rc), fresh)).Should(gomega.Succeed())
++				if fresh.Annotations == nil {
++					fresh.Annotations = make(map[string]string)
++				}
++				fresh.Annotations[constants.PartialPreemptionAnnotation] = "true"
++				g.Expect(k8sClient.Update(ctx, fresh)).Should(gomega.Succeed())
++			}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
++		})
++
++		ginkgo.By("verifying the same Workload gains the annotation, stays admitted, and is not evicted", func() {
++			gomega.Eventually(func(g gomega.Gomega) {
++				wls := &kueue.WorkloadList{}
++				g.Expect(k8sClient.List(ctx, wls, client.InNamespace(ns.Name))).Should(gomega.Succeed())
++				g.Expect(wls.Items).Should(gomega.HaveLen(1))
++				got := &wls.Items[0]
++				g.Expect(got.UID).Should(gomega.Equal(origUID))
++				g.Expect(got.GetAnnotations()).Should(gomega.HaveKeyWithValue(constants.PartialPreemptionAnnotation, "true"))
++				g.Expect(workload.IsAdmitted(got)).Should(gomega.BeTrue())
++				g.Expect(workload.IsEvicted(got)).Should(gomega.BeFalse())
++			}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
++		})
++	})
++})
+diff --git a/test/integration/singlecluster/scheduler/podsready/partial_preemption_not_ready_test.go b/test/integration/singlecluster/scheduler/podsready/partial_preemption_not_ready_test.go
+new file mode 100644
+index 0000000..21aad0b
+--- /dev/null
++++ b/test/integration/singlecluster/scheduler/podsready/partial_preemption_not_ready_test.go
+@@ -0,0 +1,226 @@
++/*
++Copyright The Kubernetes Authors.
++
++Licensed under the Apache License, Version 2.0 (the "License");
++you may not use this file except in compliance with the License.
++You may obtain a copy of the License at
++
++    http://www.apache.org/licenses/LICENSE-2.0
++
++Unless required by applicable law or agreed to in writing, software
++distributed under the License is distributed on an "AS IS" BASIS,
++WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++See the License for the specific language governing permissions and
++limitations under the License.
++*/
++
++package podsready
++
++import (
++	"time"
++
++	"github.com/onsi/ginkgo/v2"
++	"github.com/onsi/gomega"
++	corev1 "k8s.io/api/core/v1"
++	apimeta "k8s.io/apimachinery/pkg/api/meta"
++	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
++	"k8s.io/component-base/featuregate"
++	"sigs.k8s.io/controller-runtime/pkg/client"
++
++	config "sigs.k8s.io/kueue/apis/config/v1beta2"
++	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
++	apiconstants "sigs.k8s.io/kueue/pkg/constants"
++	"sigs.k8s.io/kueue/pkg/features"
++	utiltestingapi "sigs.k8s.io/kueue/pkg/util/testing/v1beta2"
++	"sigs.k8s.io/kueue/pkg/workload"
++	workloadpatching "sigs.k8s.io/kueue/pkg/workload/patching"
++	"sigs.k8s.io/kueue/test/util/behavioral"
++)
++
++var _ = ginkgo.Describe("Partial preemption of not-yet-ready workloads with WaitForPodsReady", func() {
++	var (
++		podsReadyTimeout time.Duration
++		extensionsGate   bool
++
++		defaultFlavor *kueue.ResourceFlavor
++		ns            *corev1.Namespace
++		cq            *kueue.ClusterQueue
++		lq            *kueue.LocalQueue
++	)
++
++	// markNotYetReady stamps PodsReady=False (WaitForStart) on wl, matching what a job
++	// controller records on admission when waitForPodsReady is enabled.
++	markNotYetReady := func(wl *kueue.Workload) {
++		ginkgo.GinkgoHelper()
++		gomega.Eventually(func(g gomega.Gomega) {
++			fresh := &kueue.Workload{}
++			g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(wl), fresh)).Should(gomega.Succeed())
++			g.Expect(workloadpatching.PatchAdmissionStatus(ctx, k8sClient, fresh, behavioral.RealClock, func(w *kueue.Workload) (bool, error) {
++				return apimeta.SetStatusCondition(&w.Status.Conditions, metav1.Condition{
++					Type:    kueue.WorkloadPodsReady,
++					Status:  metav1.ConditionFalse,
++					Reason:  kueue.WorkloadWaitForStart,
++					Message: "Waiting for pods to start",
++				}), nil
++			}, workloadpatching.WithLooseOnApply())).Should(gomega.Succeed())
++		}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
++	}
++
++	ginkgo.BeforeEach(func() {
++		podsReadyTimeout = behavioral.LongTimeout
++		extensionsGate = true
++	})
++
++	ginkgo.JustBeforeEach(func() {
++		features.SetFeatureGatesDuringTest(ginkgo.GinkgoTB(), map[featuregate.Feature]bool{
++			features.PartialPreemption:            true,
++			features.ElasticJobsViaWorkloadSlices: true,
++			features.ReclaimablePods:              true,
++			features.PartialPreemptionExtensions:  extensionsGate,
++		})
++
++		configuration := &config.Configuration{
++			WaitForPodsReady: &config.WaitForPodsReady{
++				BlockAdmission: new(false),
++				Timeout:        metav1.Duration{Duration: podsReadyTimeout},
++			},
++		}
++		fwk.StartManagerForSpec(ctx, cfg, managerAndSchedulerSetup(configuration))
++
++		defaultFlavor = utiltestingapi.MakeResourceFlavor("pp-not-ready-flavor").Obj()
++		behavioral.MustCreate(ctx, k8sClient, defaultFlavor)
++
++		ns = behavioral.CreateNamespaceFromPrefixWithLog(ctx, k8sClient, "pp-not-ready-")
++
++		cq = utiltestingapi.MakeClusterQueue("pp-not-ready-cq").
++			ResourceGroup(*utiltestingapi.MakeFlavorQuotas(defaultFlavor.Name).Resource(corev1.ResourceCPU, "5").Obj()).
++			Preemption(kueue.ClusterQueuePreemption{
++				WithinClusterQueue: kueue.PreemptionPolicyLowerPriority,
++			}).
++			Obj()
++		behavioral.MustCreate(ctx, k8sClient, cq)
++
++		lq = utiltestingapi.MakeLocalQueue("pp-not-ready-lq", ns.Name).ClusterQueue(cq.Name).Obj()
++		behavioral.MustCreate(ctx, k8sClient, lq)
++		behavioral.ExpectClusterQueuesToBeActive(ctx, k8sClient, cq)
++	})
++
++	ginkgo.AfterEach(func() {
++		gomega.Expect(behavioral.DeleteWorkloadsInNamespace(ctx, k8sClient, ns)).To(gomega.Succeed())
++		behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, lq, true)
++		behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, cq, true)
++		gomega.Expect(behavioral.DeleteNamespace(ctx, k8sClient, ns)).To(gomega.Succeed())
++		behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, defaultFlavor, true)
++	})
++
++	makeVictim := func(name string) *kueue.Workload {
++		return utiltestingapi.MakeWorkload(name, ns.Name).
++			Annotation(apiconstants.PartialPreemptionAnnotation, "true").
++			Priority(1).
++			Queue(kueue.LocalQueueName(lq.Name)).
++			PodSets(
++				*utiltestingapi.MakePodSet("head", 1).Request(corev1.ResourceCPU, "1").Obj(),
++				*utiltestingapi.MakePodSet("workers", 4).PartialPreemptionMinRetainedCount(1).Request(corev1.ResourceCPU, "1").Obj(),
++			).
++			Obj()
++	}
++
++	makePreemptor := func(name string) *kueue.Workload {
++		return utiltestingapi.MakeWorkload(name, ns.Name).
++			Priority(10).
++			Queue(kueue.LocalQueueName(lq.Name)).
++			PodSets(*utiltestingapi.MakePodSet("main", 2).Request(corev1.ResourceCPU, "1").Obj()).
++			Obj()
++	}
++
++	ginkgo.Context("With PartialPreemptionExtensions enabled", func() {
++		ginkgo.It("should shrink a not-yet-ready opted-in workload instead of evicting it", func() {
++			victim := makeVictim("victim-shrink")
++			behavioral.MustCreate(ctx, k8sClient, victim)
++			behavioral.ExpectWorkloadsToBeAdmitted(ctx, k8sClient, victim)
++			markNotYetReady(victim)
++
++			preemptor := makePreemptor("preemptor-shrink")
++			behavioral.MustCreate(ctx, k8sClient, preemptor)
++
++			gomega.Eventually(func(g gomega.Gomega) {
++				got := &kueue.Workload{}
++				g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(victim), got)).Should(gomega.Succeed())
++				g.Expect(workload.IsEvicted(got)).Should(gomega.BeFalse())
++				g.Expect(apimeta.IsStatusConditionTrue(got.Status.Conditions, kueue.WorkloadPartiallyPreempted)).Should(gomega.BeTrue())
++				retained, found := workload.PreemptionRetainedCount(got, "workers")
++				g.Expect(found).Should(gomega.BeTrue())
++				g.Expect(retained).Should(gomega.Equal(int32(2)))
++			}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
++
++			behavioral.ExpectWorkloadsToBePending(ctx, k8sClient, preemptor)
++		})
++	})
++
++	ginkgo.Context("With PartialPreemptionExtensions disabled", func() {
++		ginkgo.BeforeEach(func() {
++			extensionsGate = false
++		})
++
++		ginkgo.It("should evict a not-yet-ready opted-in workload whole", func() {
++			victim := makeVictim("victim-evict")
++			behavioral.MustCreate(ctx, k8sClient, victim)
++			behavioral.ExpectWorkloadsToBeAdmitted(ctx, k8sClient, victim)
++			markNotYetReady(victim)
++
++			preemptor := makePreemptor("preemptor-evict")
++			behavioral.MustCreate(ctx, k8sClient, preemptor)
++
++			gomega.Eventually(func(g gomega.Gomega) {
++				got := &kueue.Workload{}
++				g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(victim), got)).Should(gomega.Succeed())
++				g.Expect(workload.IsEvicted(got)).Should(gomega.BeTrue())
++				evictedCond := apimeta.FindStatusCondition(got.Status.Conditions, kueue.WorkloadEvicted)
++				g.Expect(evictedCond).ShouldNot(gomega.BeNil())
++				g.Expect(evictedCond.Reason).Should(gomega.Equal(kueue.WorkloadEvictedByPreemption))
++				_, found := workload.PreemptionRetainedCount(got, "workers")
++				g.Expect(found).Should(gomega.BeFalse())
++			}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
++		})
++	})
++
++	ginkgo.Context("With PartialPreemptionExtensions enabled and a short WaitForPodsReady timeout", func() {
++		ginkgo.BeforeEach(func() {
++			// Leaves time for admission and partial preemption before the start timeout expires.
++			podsReadyTimeout = 4 * time.Second
++		})
++
++		ginkgo.It("should still evict a shrunk workload when its retained pods never become ready", func() {
++			victim := makeVictim("victim-timeout")
++			behavioral.MustCreate(ctx, k8sClient, victim)
++			behavioral.ExpectWorkloadsToBeAdmitted(ctx, k8sClient, victim)
++			markNotYetReady(victim)
++
++			preemptor := makePreemptor("preemptor-timeout")
++			behavioral.MustCreate(ctx, k8sClient, preemptor)
++
++			ginkgo.By("verifying the victim is shrunk before the WaitForPodsReady timeout fires")
++			gomega.Eventually(func(g gomega.Gomega) {
++				got := &kueue.Workload{}
++				g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(victim), got)).Should(gomega.Succeed())
++				g.Expect(workload.IsEvicted(got)).Should(gomega.BeFalse())
++				retained, found := workload.PreemptionRetainedCount(got, "workers")
++				g.Expect(found).Should(gomega.BeTrue())
++				g.Expect(retained).Should(gomega.Equal(int32(2)))
++			}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
++
++			ginkgo.By("releasing the reclaimed workers while leaving the retained pods not ready")
++			gomega.Eventually(func(g gomega.Gomega) {
++				got := &kueue.Workload{}
++				g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(victim), got)).Should(gomega.Succeed())
++				g.Expect(workload.UpdateReclaimablePods(ctx, k8sClient, got, []kueue.ReclaimablePod{
++					{Name: "workers", Count: 2},
++				})).Should(gomega.Succeed())
++			}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
++			behavioral.ExpectWorkloadsToBeAdmitted(ctx, k8sClient, preemptor)
++
++			ginkgo.By("waiting for the WaitForPodsReady start timeout to evict the shrunk victim")
++			behavioral.AwaitWorkloadEvictionByPodsReadyTimeout(ctx, k8sClient, client.ObjectKeyFromObject(victim), 0)
++		})
++	})
++})
+diff --git a/test/integration/singlecluster/webhook/jobs/raycluster_partial_preemption_opt_in_webhook_test.go b/test/integration/singlecluster/webhook/jobs/raycluster_partial_preemption_opt_in_webhook_test.go
+new file mode 100644
+index 0000000..fb2a458
+--- /dev/null
++++ b/test/integration/singlecluster/webhook/jobs/raycluster_partial_preemption_opt_in_webhook_test.go
+@@ -0,0 +1,153 @@
++/*
++Copyright The Kubernetes Authors.
++
++Licensed under the Apache License, Version 2.0 (the "License");
++you may not use this file except in compliance with the License.
++You may obtain a copy of the License at
++
++    http://www.apache.org/licenses/LICENSE-2.0
++
++Unless required by applicable law or agreed to in writing, software
++distributed under the License is distributed on an "AS IS" BASIS,
++WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++See the License for the specific language governing permissions and
++limitations under the License.
++*/
++
++package jobs
++
++import (
++	"github.com/onsi/ginkgo/v2"
++	"github.com/onsi/gomega"
++	rayv1 "github.com/ray-project/kuberay/ray-operator/apis/ray/v1"
++	corev1 "k8s.io/api/core/v1"
++	apivalidation "k8s.io/apimachinery/pkg/api/validation"
++	"k8s.io/component-base/featuregate"
++	"sigs.k8s.io/controller-runtime/pkg/client"
++
++	"sigs.k8s.io/kueue/pkg/constants"
++	"sigs.k8s.io/kueue/pkg/controller/jobs/raycluster"
++	"sigs.k8s.io/kueue/pkg/features"
++	utiltesting "sigs.k8s.io/kueue/pkg/util/testing"
++	testingraycluster "sigs.k8s.io/kueue/pkg/util/testingjobs/raycluster"
++	"sigs.k8s.io/kueue/pkg/workloadslicing"
++	"sigs.k8s.io/kueue/test/util/behavioral"
++)
++
++var _ = ginkgo.Describe("RayCluster partial preemption opt-in webhook", func() {
++	var (
++		ns             *corev1.Namespace
++		extensionsGate bool
++	)
++
++	ginkgo.BeforeEach(func() {
++		extensionsGate = true
++	})
++
++	ginkgo.JustBeforeEach(func() {
++		features.SetFeatureGatesDuringTest(ginkgo.GinkgoTB(), map[featuregate.Feature]bool{
++			features.ElasticJobsViaWorkloadSlices: true,
++			features.ReclaimablePods:              true,
++			features.PartialPreemption:            true,
++			features.PartialPreemptionExtensions:  extensionsGate,
++		})
++		fwk.StartManagerForSpec(ctx, cfg, managerSetup(raycluster.SetupRayClusterWebhook))
++		ns = behavioral.CreateNamespaceFromPrefixWithLog(ctx, k8sClient, "raycluster-pp-opt-in-")
++	})
++
++	ginkgo.AfterEach(func() {
++		gomega.Expect(behavioral.DeleteNamespace(ctx, k8sClient, ns)).To(gomega.Succeed())
++	})
++
++	makeElasticCluster := func(name string, ppVal *string) *rayv1.RayCluster {
++		b := testingraycluster.MakeCluster(name, ns.Name).
++			Queue("queue-name").
++			SetAnnotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue)
++		if ppVal != nil {
++			b = b.SetAnnotation(constants.PartialPreemptionAnnotation, *ppVal)
++		}
++		return b.Obj()
++	}
++
++	expectImmutableErr := func(err error) {
++		ginkgo.GinkgoHelper()
++		gomega.Expect(err).Should(gomega.HaveOccurred())
++		gomega.Expect(err).Should(utiltesting.BeForbiddenError())
++		gomega.Expect(err.Error()).Should(gomega.ContainSubstring(constants.PartialPreemptionAnnotation))
++		gomega.Expect(err.Error()).Should(gomega.ContainSubstring(apivalidation.FieldImmutableErrorMsg))
++	}
++
++	ginkgo.Context("With PartialPreemptionExtensions enabled", func() {
++		ginkgo.It("accepts adding the opt-in from absent to true", func() {
++			rc := makeElasticCluster("add-from-absent", nil)
++			behavioral.MustCreate(ctx, k8sClient, rc)
++
++			updated := &rayv1.RayCluster{}
++			gomega.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(rc), updated)).Should(gomega.Succeed())
++			if updated.Annotations == nil {
++				updated.Annotations = make(map[string]string)
++			}
++			updated.Annotations[constants.PartialPreemptionAnnotation] = "true"
++			gomega.Expect(k8sClient.Update(ctx, updated)).Should(gomega.Succeed())
++		})
++
++		ginkgo.It("accepts adding the opt-in from false to true", func() {
++			rc := makeElasticCluster("add-from-false", new("false"))
++			behavioral.MustCreate(ctx, k8sClient, rc)
++
++			updated := &rayv1.RayCluster{}
++			gomega.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(rc), updated)).Should(gomega.Succeed())
++			updated.Annotations[constants.PartialPreemptionAnnotation] = "true"
++			gomega.Expect(k8sClient.Update(ctx, updated)).Should(gomega.Succeed())
++		})
++
++		ginkgo.It("rejects removing the opt-in", func() {
++			rc := makeElasticCluster("remove-opt-in", new("true"))
++			behavioral.MustCreate(ctx, k8sClient, rc)
++
++			updated := &rayv1.RayCluster{}
++			gomega.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(rc), updated)).Should(gomega.Succeed())
++			delete(updated.Annotations, constants.PartialPreemptionAnnotation)
++			expectImmutableErr(k8sClient.Update(ctx, updated))
++		})
++
++		ginkgo.It("rejects changing the opt-in from true to false", func() {
++			rc := makeElasticCluster("disable-opt-in", new("true"))
++			behavioral.MustCreate(ctx, k8sClient, rc)
++
++			updated := &rayv1.RayCluster{}
++			gomega.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(rc), updated)).Should(gomega.Succeed())
++			updated.Annotations[constants.PartialPreemptionAnnotation] = "false"
++			expectImmutableErr(k8sClient.Update(ctx, updated))
++		})
++	})
++
++	ginkgo.Context("With PartialPreemptionExtensions disabled", func() {
++		ginkgo.BeforeEach(func() {
++			extensionsGate = false
++		})
++
++		ginkgo.It("rejects adding the opt-in from absent to true", func() {
++			rc := makeElasticCluster("reject-add-from-absent", nil)
++			behavioral.MustCreate(ctx, k8sClient, rc)
++
++			updated := &rayv1.RayCluster{}
++			gomega.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(rc), updated)).Should(gomega.Succeed())
++			if updated.Annotations == nil {
++				updated.Annotations = make(map[string]string)
++			}
++			updated.Annotations[constants.PartialPreemptionAnnotation] = "true"
++			expectImmutableErr(k8sClient.Update(ctx, updated))
++		})
++
++		ginkgo.It("rejects adding the opt-in from false to true", func() {
++			rc := makeElasticCluster("reject-add-from-false", new("false"))
++			behavioral.MustCreate(ctx, k8sClient, rc)
++
++			updated := &rayv1.RayCluster{}
++			gomega.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(rc), updated)).Should(gomega.Succeed())
++			updated.Annotations[constants.PartialPreemptionAnnotation] = "true"
++			expectImmutableErr(k8sClient.Update(ctx, updated))
++		})
++	})
++})

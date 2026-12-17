@@ -1,0 +1,43 @@
+apiVersion: ray.io/v1
+kind: RayCluster
+metadata:
+  name: switchover-raycluster
+  labels:
+    kueue.x-k8s.io/queue-name: reclaim-borrower-local-queue
+    kueue.x-k8s.io/priority-class: reclaim-priority-low
+  # Created elastic but without the partial-preemption opt-in or a floor annotation, like a
+  # workload that exists before partial preemption is turned on.
+  annotations:
+    kueue.x-k8s.io/elastic-job: "true"
+    kueue.x-k8s.io/elastic-job-scale-up-strategy: partial
+spec:
+  rayVersion: "2.61.0"
+  headGroupSpec:
+    rayStartParams:
+      dashboard-host: "0.0.0.0"
+    template:
+      spec:
+        containers:
+          - name: ray-head
+            image: kind.local/ray:latest
+            imagePullPolicy: IfNotPresent
+            resources:
+              requests:
+                cpu: "100m"
+                memory: "256Mi"
+  workerGroupSpecs:
+    - groupName: workers
+      rayStartParams: {}
+      replicas: 3
+      minReplicas: 2
+      maxReplicas: 3
+      template:
+        spec:
+          containers:
+            - name: ray-worker
+              image: kind.local/ray:latest
+              imagePullPolicy: IfNotPresent
+              resources:
+                requests:
+                  cpu: "100m"
+                  memory: "256Mi"

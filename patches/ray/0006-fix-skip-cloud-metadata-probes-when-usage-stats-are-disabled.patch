@@ -10,14 +10,15 @@ RAY_USAGE_STATS_ENABLED=0, and the result is discarded. Clusters that block pod
 access to instance metadata see denied connections and security alerts.
 
 The module now collects the cluster config only after confirming usage reporting
-is enabled. Behavior with usage stats enabled is unchanged.
+is enabled, and runs that collection in an executor so the blocking metadata
+requests stay off the dashboard event loop.
 
 Upstream status: proposed in ray-project/ray#69309.
 diff --git a/python/ray/dashboard/modules/usage_stats/usage_stats_head.py b/python/ray/dashboard/modules/usage_stats/usage_stats_head.py
-index c0d819e..b2aa416 100644
+index c0d819e..333e099 100644
 --- a/python/ray/dashboard/modules/usage_stats/usage_stats_head.py
 +++ b/python/ray/dashboard/modules/usage_stats/usage_stats_head.py
-@@ -219,15 +219,17 @@ class UsageStatsHead(dashboard_utils.DashboardHeadModule):
+@@ -219,15 +219,21 @@ class UsageStatsHead(dashboard_utils.DashboardHeadModule):
          await self._report_usage_async()
  
      async def run(self):
@@ -31,9 +32,13 @@ index c0d819e..b2aa416 100644
          else:
              logger.info("Usage reporting is enabled.")
 +            # Collecting the cluster config can query cloud instance metadata
-+            # endpoints, so only collect it when usage reporting is enabled.
-+            self.cluster_config_to_report = ray_usage_lib.get_cluster_config_to_report(
-+                os.path.expanduser("~/ray_bootstrap_config.yaml")
++            # endpoints, so only collect it when usage reporting is enabled, and
++            # off the event loop because those requests block.
++            loop = get_or_create_event_loop()
++            self.cluster_config_to_report = await loop.run_in_executor(
++                None,
++                ray_usage_lib.get_cluster_config_to_report,
++                os.path.expanduser("~/ray_bootstrap_config.yaml"),
 +            )
              # Wait for 1 minutes to send the first report
              # so autoscaler has the chance to set DEBUG_AUTOSCALING_STATUS.

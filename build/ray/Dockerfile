@@ -5,6 +5,8 @@ ARG RAY_OS_IMAGE
 FROM ${RAY_OS_IMAGE} AS os
 RUN if getent passwd ubuntu >/dev/null; then userdel -r ubuntu; fi
 
+FROM scratch AS wheels
+
 FROM ray-base AS wheel-download
 ARG TARGETARCH
 ARG RAY_UPSTREAM
@@ -40,8 +42,6 @@ WHEEL
 
 FROM scratch AS upstream-wheel
 COPY --from=wheel-download /tmp/ray-wheel/*.whl /opt/artifacts/
-
-FROM scratch AS wheels
 
 FROM ray-runtime AS image
 ARG RAY_LOCAL_VERSION

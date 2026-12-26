@@ -36,6 +36,7 @@ if [[ "$RAY_VARIANT" == -cu130 ]]; then
 fi
 
 export RAY_USAGE_STATS_ENABLED=0
+ray get-auth-token --generate >/dev/null
 ray start --head --num-cpus=1
 ray status
 ray stop

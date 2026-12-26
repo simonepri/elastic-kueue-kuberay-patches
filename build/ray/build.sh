@@ -36,7 +36,7 @@ fi
 "$root/build/ray/patch.sh"
 git -C "$src" sparse-checkout add \
   /docker/base-deps/Dockerfile /ci/docker/ray-image.Dockerfile \
-  '/python/requirements_compiled_py*.txt' /python/deplocks/base_deps/
+  /python/requirements_compiled.txt '/python/requirements_compiled_py*.txt' /python/deplocks/base_deps/
 RAY_UPSTREAM_COMMIT="$(git -C "$src" rev-parse HEAD)"
 if [[ "$RAY_UPSTREAM_COMMIT" != "$(git -C "$src" rev-parse "refs/tags/ray-$RAY_UPSTREAM^{commit}")" ]]; then
   echo "third_party/ray is not at ray-$RAY_UPSTREAM; recreate the sparse checkout" >&2

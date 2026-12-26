@@ -78,8 +78,8 @@ target "wheel" {
     ray-base = "target:base-deps"
   }
   args = {
-    RAY_UPSTREAM       = RAY_UPSTREAM
-    RAY_LOCAL_VERSION  = RAY_LOCAL_VERSION
+    RAY_UPSTREAM      = RAY_UPSTREAM
+    RAY_LOCAL_VERSION = RAY_LOCAL_VERSION
     RAY_WHEEL_BASE_URL = RAY_WHEEL_BASE_URL
     RAY_PYTHON_TAG     = RAY_PYTHON_TAG
   }
@@ -90,7 +90,7 @@ target "runtime" {
   context    = "third_party/ray"
   dockerfile = "ci/docker/ray-image.Dockerfile"
   contexts = {
-    ray-base     = "target:base-deps"
+    ray-base      = "target:base-deps"
     patched-wheel = "target:wheel"
   }
   args = {

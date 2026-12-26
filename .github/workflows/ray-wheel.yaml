@@ -1,4 +1,4 @@
-# Compile the patched Ray binaries on pull requests without publishing a release or image.
+# Compile the patched Ray wheels and smoke-test the images on pull requests.
 name: Ray Wheel
 
 on:
@@ -8,6 +8,7 @@ on:
       - 'build/ray/**'
       - 'mise.toml'
       - 'patches/ray/**'
+      - 'tests/checks/smoke-ray-image.sh'
 
 permissions:
   contents: read
@@ -76,3 +77,69 @@ jobs:
         with:
           path: ${{ env.CACHE_DIR }}/bootstrap
           key: ray-bootstrap-v2-${{ matrix.arch }}-${{ steps.ray.outputs.upstream }}-${{ hashFiles('build/ray/bootstrap-bazel.sh') }}
+
+      - name: Upload Patched Wheel
+        uses: actions/upload-artifact@v7
+        with:
+          name: ray-wheel-${{ matrix.arch }}
+          path: |
+            dist/ray/*.whl
+            dist/ray/*.whl.sha256
+          if-no-files-found: error
+
+  smoke:
+    name: Smoke Ray Image (${{ matrix.image }})
+    needs: build
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - image: plain-amd64
+            arch: x86_64
+            runner: ubuntu-24.04
+            variant: ''
+          - image: plain-arm64
+            arch: aarch64
+            runner: ubuntu-24.04-arm
+            variant: ''
+          - image: cu130-amd64
+            arch: x86_64
+            runner: ubuntu-24.04
+            variant: '-cu130'
+    env:
+      RAY_VARIANT: ${{ matrix.variant }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Free Disk Space for the CUDA Image
+        if: matrix.variant == '-cu130'
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache /usr/local/share/boost
+          df -h /
+
+      - uses: docker/setup-buildx-action@v4
+
+      - name: Install Mise
+        uses: jdx/mise-action@v5
+        with:
+          install: false
+
+      - name: Download Patched Wheel
+        uses: actions/download-artifact@v8
+        with:
+          name: ray-wheel-${{ matrix.arch }}
+          path: dist/ray
+
+      - name: Build Ray Image
+        env:
+          RAY_WHEEL_DIR: dist/ray
+        run: mise run build:ray
+
+      - name: Verify Ray Image
+        run: |
+          version="$(mise env --json | jq -r '.RAY_UPSTREAM + "+p" + .RAY_PATCH_VERSION')"
+          docker run --rm -i --shm-size=1g \
+            --env "EXPECTED_RAY_VERSION=$version" --env RAY_VARIANT \
+            "$(cat .ray-image.txt)" bash -seuo pipefail < tests/checks/smoke-ray-image.sh

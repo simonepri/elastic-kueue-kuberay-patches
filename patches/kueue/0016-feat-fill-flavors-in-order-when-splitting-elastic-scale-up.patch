@@ -27,7 +27,7 @@ therefore records no scan progress.
 ---
 diff --git a/pkg/constants/ray.go b/pkg/constants/ray.go
 new file mode 100644
-index 0000000..43a00e9
+index 000000000..43a00e997
 --- /dev/null
 +++ b/pkg/constants/ray.go
 @@ -0,0 +1,24 @@
@@ -56,7 +56,7 @@ index 0000000..43a00e9
 +	RaySubmitterPodSetName = "submitter"
 +)
 diff --git a/pkg/controller/elasticjobs/elastic_job_ungater.go b/pkg/controller/elasticjobs/elastic_job_ungater.go
-index d90d0a0..2b46fec 100644
+index d90d0a02b..2b46fecbb 100644
 --- a/pkg/controller/elasticjobs/elastic_job_ungater.go
 +++ b/pkg/controller/elasticjobs/elastic_job_ungater.go
 @@ -393,7 +393,7 @@ func (r *elasticJobUngater) podsToUngate(ctx context.Context, wl *kueue.Workload
@@ -69,7 +69,7 @@ index d90d0a0..2b46fec 100644
  		return nil, nil, nil, err
  	}
 diff --git a/pkg/controller/elasticjobs/ungate_split_entries.go b/pkg/controller/elasticjobs/ungate_split_entries.go
-index 45ae673..f7e66ec 100644
+index 45ae67394..f7e66ecd2 100644
 --- a/pkg/controller/elasticjobs/ungate_split_entries.go
 +++ b/pkg/controller/elasticjobs/ungate_split_entries.go
 @@ -73,10 +73,12 @@ func (r *elasticJobUngater) ungateSplitGroups(
@@ -112,7 +112,7 @@ index 45ae673..f7e66ec 100644
  			if entry != base {
  				for _, p := range slices.SortedFunc(slices.Values(gated[entry]), byName) {
 diff --git a/pkg/controller/jobs/raycluster/raycluster_controller.go b/pkg/controller/jobs/raycluster/raycluster_controller.go
-index edfc2fe..afcc91c 100644
+index edfc2fec8..afcc91ca4 100644
 --- a/pkg/controller/jobs/raycluster/raycluster_controller.go
 +++ b/pkg/controller/jobs/raycluster/raycluster_controller.go
 @@ -32,6 +32,7 @@ import (
@@ -133,7 +133,7 @@ index edfc2fe..afcc91c 100644
  )
  
 diff --git a/pkg/scheduler/flavorassigner/flavor_split.go b/pkg/scheduler/flavorassigner/flavor_split.go
-index bc28229..5a5ae04 100644
+index bc28229bf..5a5ae04ee 100644
 --- a/pkg/scheduler/flavorassigner/flavor_split.go
 +++ b/pkg/scheduler/flavorassigner/flavor_split.go
 @@ -14,61 +14,309 @@ See the License for the specific language governing permissions and
@@ -487,7 +487,7 @@ index bc28229..5a5ae04 100644
 +		tr.PodSetGroupName != nil || tr.PodSetSliceRequiredTopology != nil)
  }
 diff --git a/pkg/scheduler/flavorassigner/flavorassigner.go b/pkg/scheduler/flavorassigner/flavorassigner.go
-index d6d7262..626f387 100644
+index 42676ccb3..4c66ff0da 100644
 --- a/pkg/scheduler/flavorassigner/flavorassigner.go
 +++ b/pkg/scheduler/flavorassigner/flavorassigner.go
 @@ -18,6 +18,7 @@ package flavorassigner
@@ -498,7 +498,7 @@ index d6d7262..626f387 100644
  	"fmt"
  	"maps"
  	"math"
-@@ -314,6 +315,26 @@ func (a *FlavorAssigner) AssignFlavors(
+@@ -313,6 +314,26 @@ func (a *FlavorAssigner) AssignFlavors(
  		}
  		quotaUsage := withShrinkingUsage(assignment.Usage.Quota.Assigned, unvisitedShrinkingUsage)
  
@@ -525,7 +525,7 @@ index d6d7262..626f387 100644
  		groupFlavors, groupStatus, consideredFlavors := a.assignGroupFlavors(ctx, log, &assignment, podSets, quotaUsage, assignedRequests)
  
  		// The quota check kept this total exactly. resourceUsage is a Quantity,
-@@ -1067,10 +1088,6 @@ func (a *FlavorAssigner) evaluateFlavorResources(
+@@ -1066,10 +1087,6 @@ func (a *FlavorAssigner) evaluateFlavorResources(
  			if mismatch != "" {
  				// Flavor mismatch. Skip further checks for this resource.
  				result.mode = worstGranularMode()
@@ -537,7 +537,7 @@ index d6d7262..626f387 100644
  				result.noFitReason = mostSevereReason(result.noFitReason, kueue.WorkloadQuotaReservedReasonNoMatchingFlavor)
  			}
 diff --git a/pkg/scheduler/scheduler.go b/pkg/scheduler/scheduler.go
-index d4aede0..6b1070f 100644
+index d4aede084..6b1070f9b 100644
 --- a/pkg/scheduler/scheduler.go
 +++ b/pkg/scheduler/scheduler.go
 @@ -1918,7 +1918,8 @@ func (s *Scheduler) computeAssignmentPlan(ctx context.Context, log logr.Logger,
@@ -551,7 +551,7 @@ index d4aede0..6b1070f 100644
  		// the counts Reduce returns.
  		var bestPartialPlan *assignment.Plan
 diff --git a/pkg/workloadslicing/flavor_split.go b/pkg/workloadslicing/flavor_split.go
-index 2cc0914..287ce9c 100644
+index 2cc0914c6..287ce9ce6 100644
 --- a/pkg/workloadslicing/flavor_split.go
 +++ b/pkg/workloadslicing/flavor_split.go
 @@ -349,13 +349,16 @@ func runningBaseline(replaced *kueue.Workload) workload.PodSetsCounts {
@@ -675,7 +675,7 @@ index 2cc0914..287ce9c 100644
 +	}
 +}
 diff --git a/pkg/workloadslicing/initial_min_counts.go b/pkg/workloadslicing/initial_min_counts.go
-index b882d8d..a46c07f 100644
+index b882d8ddf..a46c07f92 100644
 --- a/pkg/workloadslicing/initial_min_counts.go
 +++ b/pkg/workloadslicing/initial_min_counts.go
 @@ -39,6 +39,10 @@ func syncInitialMinCounts(wl *kueue.Workload, jobPodSets []kueue.PodSet) {
@@ -690,7 +690,7 @@ index b882d8d..a46c07f 100644
  		for _, jobPodSet := range jobPodSets {
  			if wl.Spec.PodSets[i].Name == jobPodSet.Name {
 diff --git a/pkg/workloadslicing/manager.go b/pkg/workloadslicing/manager.go
-index dd380b3..14427ef 100644
+index dd380b34a..14427efb0 100644
 --- a/pkg/workloadslicing/manager.go
 +++ b/pkg/workloadslicing/manager.go
 @@ -127,10 +127,8 @@ func (r *Manager) EnsureWorkloadSlices(
@@ -726,7 +726,7 @@ index dd380b3..14427ef 100644
  				if getErr := r.Client.Get(ctx, client.ObjectKeyFromObject(probe), probe); getErr != nil {
 diff --git a/pkg/controller/elasticjobs/ungate_split_steps_test.go b/pkg/controller/elasticjobs/ungate_split_steps_test.go
 new file mode 100644
-index 0000000..24ea21d
+index 000000000..24ea21d36
 --- /dev/null
 +++ b/pkg/controller/elasticjobs/ungate_split_steps_test.go
 @@ -0,0 +1,72 @@
@@ -803,7 +803,7 @@ index 0000000..24ea21d
 +	}
 +}
 diff --git a/pkg/scheduler/flavorassigner/flavor_split_test.go b/pkg/scheduler/flavorassigner/flavor_split_test.go
-index dd5ac5a..7b4dce2 100644
+index dd5ac5a98..7b4dce25a 100644
 --- a/pkg/scheduler/flavorassigner/flavor_split_test.go
 +++ b/pkg/scheduler/flavorassigner/flavor_split_test.go
 @@ -23,11 +23,11 @@ import (
@@ -883,7 +883,7 @@ index dd5ac5a..7b4dce2 100644
  	assigner := New(probe, snapshot.ClusterQueue("cq"), flavors, false, &testOracle{}, workload.NewInfo(log, replaced),
 diff --git a/pkg/scheduler/flavorassigner/greedy_split_test.go b/pkg/scheduler/flavorassigner/greedy_split_test.go
 new file mode 100644
-index 0000000..1089acd
+index 000000000..1089acd92
 --- /dev/null
 +++ b/pkg/scheduler/flavorassigner/greedy_split_test.go
 @@ -0,0 +1,321 @@
@@ -1210,7 +1210,7 @@ index 0000000..1089acd
 +}
 diff --git a/pkg/scheduler/greedy_split_scanstate_test.go b/pkg/scheduler/greedy_split_scanstate_test.go
 new file mode 100644
-index 0000000..11d06fb
+index 000000000..11d06fbed
 --- /dev/null
 +++ b/pkg/scheduler/greedy_split_scanstate_test.go
 @@ -0,0 +1,180 @@
@@ -1395,7 +1395,7 @@ index 0000000..11d06fb
 +	}
 +}
 diff --git a/pkg/workloadslicing/flavor_split_test.go b/pkg/workloadslicing/flavor_split_test.go
-index 0d15dde..b610ca5 100644
+index 0d15ddea1..b610ca57b 100644
 --- a/pkg/workloadslicing/flavor_split_test.go
 +++ b/pkg/workloadslicing/flavor_split_test.go
 @@ -343,6 +343,12 @@ func TestSplitGrowth(t *testing.T) {
@@ -1413,7 +1413,7 @@ index 0d15dde..b610ca5 100644
  				PodSets(*utiltestingapi.MakePodSet("workers", 12).PodIndexLabel(ptr.To("ray.io/worker-group-replica-index")).Request(corev1.ResourceCPU, "1").Obj()).Obj(),
 diff --git a/pkg/workloadslicing/greedy_split_test.go b/pkg/workloadslicing/greedy_split_test.go
 new file mode 100644
-index 0000000..e4879fc
+index 000000000..e4879fc61
 --- /dev/null
 +++ b/pkg/workloadslicing/greedy_split_test.go
 @@ -0,0 +1,142 @@
@@ -1561,7 +1561,7 @@ index 0000000..e4879fc
 +}
 diff --git a/test/integration/singlecluster/controller/jobs/rayjob/greedy_split_test.go b/test/integration/singlecluster/controller/jobs/rayjob/greedy_split_test.go
 new file mode 100644
-index 0000000..4df6149
+index 000000000..4df614916
 --- /dev/null
 +++ b/test/integration/singlecluster/controller/jobs/rayjob/greedy_split_test.go
 @@ -0,0 +1,83 @@
@@ -1650,7 +1650,7 @@ index 0000000..4df6149
 +})
 diff --git a/test/integration/singlecluster/scheduler/greedy_split_test.go b/test/integration/singlecluster/scheduler/greedy_split_test.go
 new file mode 100644
-index 0000000..6d2e18f
+index 000000000..6d2e18f31
 --- /dev/null
 +++ b/test/integration/singlecluster/scheduler/greedy_split_test.go
 @@ -0,0 +1,93 @@

@@ -9,7 +9,7 @@ Behind PartialPreemptionExtensions, PartialPreemptionPodSets no longer requires 
 ---
 diff --git a/pkg/controller/jobframework/partial_preemption_opt_in.go b/pkg/controller/jobframework/partial_preemption_opt_in.go
 new file mode 100644
-index 0000000..97a246e
+index 000000000..97a246e72
 --- /dev/null
 +++ b/pkg/controller/jobframework/partial_preemption_opt_in.go
 @@ -0,0 +1,29 @@
@@ -43,7 +43,7 @@ index 0000000..97a246e
 +		!oldEnabled && newEnabled
 +}
 diff --git a/pkg/controller/jobframework/validation.go b/pkg/controller/jobframework/validation.go
-index 9043d9c..c32fbd3 100644
+index 7c67958dd..c7259c10a 100644
 --- a/pkg/controller/jobframework/validation.go
 +++ b/pkg/controller/jobframework/validation.go
 @@ -305,7 +305,7 @@ func validateUpdateForPartialPreemptionAnnotation(oldJob, newJob GenericJob) fie
@@ -56,7 +56,7 @@ index 9043d9c..c32fbd3 100644
  	}
  	return nil
 diff --git a/pkg/workload/partial_preemption_extensions.go b/pkg/workload/partial_preemption_extensions.go
-index edde349..aaf2709 100644
+index edde34990..aaf270910 100644
 --- a/pkg/workload/partial_preemption_extensions.go
 +++ b/pkg/workload/partial_preemption_extensions.go
 @@ -32,9 +32,12 @@ import (
@@ -86,7 +86,7 @@ index edde349..aaf2709 100644
  
 diff --git a/pkg/controller/jobframework/partial_preemption_opt_in_test.go b/pkg/controller/jobframework/partial_preemption_opt_in_test.go
 new file mode 100644
-index 0000000..cb7414f
+index 000000000..cb7414fe6
 --- /dev/null
 +++ b/pkg/controller/jobframework/partial_preemption_opt_in_test.go
 @@ -0,0 +1,111 @@
@@ -202,7 +202,7 @@ index 0000000..cb7414f
 +	}
 +}
 diff --git a/pkg/controller/jobs/raycluster/pods_ready_shrunk_test.go b/pkg/controller/jobs/raycluster/pods_ready_shrunk_test.go
-index ef4986d..ac4e6a1 100644
+index ef4986d61..ac4e6a12a 100644
 --- a/pkg/controller/jobs/raycluster/pods_ready_shrunk_test.go
 +++ b/pkg/controller/jobs/raycluster/pods_ready_shrunk_test.go
 @@ -250,3 +250,122 @@ func TestRayClusterPodsReadyWhileShrunk(t *testing.T) {
@@ -329,7 +329,7 @@ index ef4986d..ac4e6a1 100644
 +	}
 +}
 diff --git a/pkg/controller/jobs/rayjob/pods_ready_shrunk_test.go b/pkg/controller/jobs/rayjob/pods_ready_shrunk_test.go
-index d443712..c777ac0 100644
+index d4437127b..c777ac05d 100644
 --- a/pkg/controller/jobs/rayjob/pods_ready_shrunk_test.go
 +++ b/pkg/controller/jobs/rayjob/pods_ready_shrunk_test.go
 @@ -24,6 +24,7 @@ import (
@@ -468,7 +468,7 @@ index d443712..c777ac0 100644
  	const workers kueue.PodSetReference = "workers-group-0"
  	now := time.Now().Truncate(time.Second)
 diff --git a/pkg/workload/partial_preemption_extensions_test.go b/pkg/workload/partial_preemption_extensions_test.go
-index 1e170f9..b2b105b 100644
+index 1e170f9ee..b2b105b2b 100644
 --- a/pkg/workload/partial_preemption_extensions_test.go
 +++ b/pkg/workload/partial_preemption_extensions_test.go
 @@ -216,9 +216,9 @@ func TestPartialPreemptionPodSets(t *testing.T) {
@@ -562,7 +562,7 @@ index 1e170f9..b2b105b 100644
  	for name, tc := range cases {
 diff --git a/test/integration/singlecluster/controller/jobs/raycluster/partial_preemption_opt_in_test.go b/test/integration/singlecluster/controller/jobs/raycluster/partial_preemption_opt_in_test.go
 new file mode 100644
-index 0000000..5cf1558
+index 000000000..5cf155810
 --- /dev/null
 +++ b/test/integration/singlecluster/controller/jobs/raycluster/partial_preemption_opt_in_test.go
 @@ -0,0 +1,121 @@
@@ -689,7 +689,7 @@ index 0000000..5cf1558
 +})
 diff --git a/test/integration/singlecluster/scheduler/podsready/partial_preemption_not_ready_test.go b/test/integration/singlecluster/scheduler/podsready/partial_preemption_not_ready_test.go
 new file mode 100644
-index 0000000..21aad0b
+index 000000000..21aad0b28
 --- /dev/null
 +++ b/test/integration/singlecluster/scheduler/podsready/partial_preemption_not_ready_test.go
 @@ -0,0 +1,226 @@
@@ -921,7 +921,7 @@ index 0000000..21aad0b
 +})
 diff --git a/test/integration/singlecluster/webhook/jobs/raycluster_partial_preemption_opt_in_webhook_test.go b/test/integration/singlecluster/webhook/jobs/raycluster_partial_preemption_opt_in_webhook_test.go
 new file mode 100644
-index 0000000..fb2a458
+index 000000000..fb2a45814
 --- /dev/null
 +++ b/test/integration/singlecluster/webhook/jobs/raycluster_partial_preemption_opt_in_webhook_test.go
 @@ -0,0 +1,153 @@

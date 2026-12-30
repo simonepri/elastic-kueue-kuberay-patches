@@ -8,10 +8,10 @@ After partial preemption shrinks an elastic job, the job still asks for its full
 Behind PartialPreemptionExtensions, the scheduler requeues such a probe as inadmissible while its predecessor's shrink is pending or its recorded preemptor still waits for quota, retries it after each admission and on a periodic recheck, and names probes after their predecessor's UID.
 ---
 diff --git a/pkg/cache/queue/cluster_queue.go b/pkg/cache/queue/cluster_queue.go
-index d9e62c1..29fefb6 100644
+index ababe616d..b0d74f885 100644
 --- a/pkg/cache/queue/cluster_queue.go
 +++ b/pkg/cache/queue/cluster_queue.go
-@@ -853,7 +853,7 @@ func (c *ClusterQueue) RequeueIfNotPresent(ctx context.Context, wInfo *workload.
+@@ -861,7 +861,7 @@ func (c *ClusterQueue) RequeueIfNotPresent(ctx context.Context, wInfo *workload.
  	log := ctrl.LoggerFrom(ctx)
  	var immediate bool
  	if c.queueingStrategy == kueue.StrictFIFO {
@@ -22,7 +22,7 @@ index d9e62c1..29fefb6 100644
  			reason == RequeueReasonSnapshotFailed ||
 diff --git a/pkg/cache/queue/regrowth_hold.go b/pkg/cache/queue/regrowth_hold.go
 new file mode 100644
-index 0000000..f0b1c74
+index 000000000..f0b1c741d
 --- /dev/null
 +++ b/pkg/cache/queue/regrowth_hold.go
 @@ -0,0 +1,21 @@
@@ -48,10 +48,10 @@ index 0000000..f0b1c74
 +// StrictFIFO queues too, so it does not block the workloads behind it while it waits.
 +const RequeueReasonRegrowthHeld RequeueReason = "RegrowthHeld"
 diff --git a/pkg/controller/jobframework/reconciler.go b/pkg/controller/jobframework/reconciler.go
-index 3b5b49a..91157d7 100644
+index 587b55773..e09644c44 100644
 --- a/pkg/controller/jobframework/reconciler.go
 +++ b/pkg/controller/jobframework/reconciler.go
-@@ -2517,14 +2517,16 @@ func prepareWorkloadSliceForScaleUp(ctx context.Context, c client.Client, job Ge
+@@ -2529,14 +2529,16 @@ func prepareWorkloadSliceForScaleUp(ctx context.Context, c client.Client, job Ge
  			// predecessor's live grant while it's still around (see getInitialAssignments).
  			// Capped at the new Count in case this PodSet shrank while another grew.
  			if prevPodSet != nil && prevPodSet.MinCount != nil {
@@ -72,7 +72,7 @@ index 3b5b49a..91157d7 100644
  	return extra, prevWl, nil
 diff --git a/pkg/controller/jobframework/scale_up_probe.go b/pkg/controller/jobframework/scale_up_probe.go
 new file mode 100644
-index 0000000..07d3eb6
+index 000000000..07d3eb688
 --- /dev/null
 +++ b/pkg/controller/jobframework/scale_up_probe.go
 @@ -0,0 +1,49 @@
@@ -127,7 +127,7 @@ index 0000000..07d3eb6
 +}
 diff --git a/pkg/scheduler/regrowth_hold.go b/pkg/scheduler/regrowth_hold.go
 new file mode 100644
-index 0000000..0d0b089
+index 000000000..0d0b08922
 --- /dev/null
 +++ b/pkg/scheduler/regrowth_hold.go
 @@ -0,0 +1,166 @@
@@ -298,7 +298,7 @@ index 0000000..0d0b089
 +	}
 +}
 diff --git a/pkg/scheduler/scheduler.go b/pkg/scheduler/scheduler.go
-index 0d2f69a..72fcd50 100644
+index 0d2f69aca..72fcd503c 100644
 --- a/pkg/scheduler/scheduler.go
 +++ b/pkg/scheduler/scheduler.go
 @@ -101,6 +101,9 @@ type Scheduler struct {
@@ -331,7 +331,7 @@ index 0d2f69a..72fcd50 100644
  		log.Error(err, "Failed to compute the initial assignment")
  		e.inadmissibleMsg = err.Error()
 diff --git a/pkg/workloadslicing/manager.go b/pkg/workloadslicing/manager.go
-index 14427ef..dd39a6f 100644
+index 14427efb0..dd39a6f6b 100644
 --- a/pkg/workloadslicing/manager.go
 +++ b/pkg/workloadslicing/manager.go
 @@ -89,6 +89,9 @@ func (r *Manager) EnsureWorkloadSlices(
@@ -346,7 +346,7 @@ index 14427ef..dd39a6f 100644
  	wlCounts := workload.ExtractPodSetCountsFromWorkload(wl)
 diff --git a/pkg/workloadslicing/regrowth_parity.go b/pkg/workloadslicing/regrowth_parity.go
 new file mode 100644
-index 0000000..b3670a6
+index 000000000..b3670a601
 --- /dev/null
 +++ b/pkg/workloadslicing/regrowth_parity.go
 @@ -0,0 +1,66 @@
@@ -418,7 +418,7 @@ index 0000000..b3670a6
 +}
 diff --git a/pkg/cache/queue/regrowth_hold_test.go b/pkg/cache/queue/regrowth_hold_test.go
 new file mode 100644
-index 0000000..0fa8345
+index 000000000..0fa8345d2
 --- /dev/null
 +++ b/pkg/cache/queue/regrowth_hold_test.go
 @@ -0,0 +1,66 @@
@@ -490,7 +490,7 @@ index 0000000..0fa8345
 +}
 diff --git a/pkg/controller/jobframework/scale_up_probe_test.go b/pkg/controller/jobframework/scale_up_probe_test.go
 new file mode 100644
-index 0000000..fc14736
+index 000000000..fc1473674
 --- /dev/null
 +++ b/pkg/controller/jobframework/scale_up_probe_test.go
 @@ -0,0 +1,256 @@
@@ -752,7 +752,7 @@ index 0000000..fc14736
 +}
 diff --git a/pkg/scheduler/regrowth_hold_test.go b/pkg/scheduler/regrowth_hold_test.go
 new file mode 100644
-index 0000000..6174aff
+index 000000000..6174aff39
 --- /dev/null
 +++ b/pkg/scheduler/regrowth_hold_test.go
 @@ -0,0 +1,633 @@
@@ -1391,7 +1391,7 @@ index 0000000..6174aff
 +}
 diff --git a/pkg/workloadslicing/regrowth_parity_test.go b/pkg/workloadslicing/regrowth_parity_test.go
 new file mode 100644
-index 0000000..e068e75
+index 000000000..e068e75f6
 --- /dev/null
 +++ b/pkg/workloadslicing/regrowth_parity_test.go
 @@ -0,0 +1,213 @@
@@ -1610,7 +1610,7 @@ index 0000000..e068e75
 +}
 diff --git a/test/integration/singlecluster/controller/jobs/raycluster/raycluster_controller_regrowth_hold_test.go b/test/integration/singlecluster/controller/jobs/raycluster/raycluster_controller_regrowth_hold_test.go
 new file mode 100644
-index 0000000..bfbceae
+index 000000000..bfbceae62
 --- /dev/null
 +++ b/test/integration/singlecluster/controller/jobs/raycluster/raycluster_controller_regrowth_hold_test.go
 @@ -0,0 +1,260 @@

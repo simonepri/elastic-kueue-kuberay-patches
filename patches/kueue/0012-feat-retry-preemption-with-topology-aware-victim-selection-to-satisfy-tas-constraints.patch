@@ -10,7 +10,7 @@ Introduce a topology-aware preemption retry mechanism that searches candidate pl
 ---
 diff --git a/pkg/cache/scheduler/snapshot_workload_usage.go b/pkg/cache/scheduler/snapshot_workload_usage.go
 new file mode 100644
-index 00000000..4c11a51d
+index 000000000..4c11a51dc
 --- /dev/null
 +++ b/pkg/cache/scheduler/snapshot_workload_usage.go
 @@ -0,0 +1,43 @@
@@ -59,7 +59,7 @@ index 00000000..4c11a51d
 +}
 diff --git a/pkg/cache/scheduler/tas_flavor_snapshot_fingerprint.go b/pkg/cache/scheduler/tas_flavor_snapshot_fingerprint.go
 new file mode 100644
-index 00000000..7a3fd978
+index 000000000..7a3fd978c
 --- /dev/null
 +++ b/pkg/cache/scheduler/tas_flavor_snapshot_fingerprint.go
 @@ -0,0 +1,86 @@
@@ -150,10 +150,10 @@ index 00000000..7a3fd978
 +	return sum
 +}
 diff --git a/pkg/features/kube_features.go b/pkg/features/kube_features.go
-index 706c586c..464d1229 100644
+index ebfd68cee..39bb0ec2d 100644
 --- a/pkg/features/kube_features.go
 +++ b/pkg/features/kube_features.go
-@@ -28,6 +28,9 @@ import (
+@@ -30,6 +30,9 @@ import (
  )
  
  const (
@@ -163,7 +163,7 @@ index 706c586c..464d1229 100644
  	// ElasticJobsViaWorkloadSlicesFlavorPlacement applies flavor placement to elastic pods.
  	ElasticJobsViaWorkloadSlicesFlavorPlacement featuregate.Feature = "ElasticJobsViaWorkloadSlicesFlavorPlacement"
  
-@@ -1156,6 +1159,7 @@ func init() {
+@@ -1157,6 +1160,7 @@ func init() {
  // older configs fail validation merely because they disabled TAS or failed-node
  // replacement.
  var defaultFeatureGateDependencies = map[featuregate.Feature][]featuregate.Feature{
@@ -180,7 +180,7 @@ index 706c586c..464d1229 100644
  	ElasticJobsViaWorkloadSlicesRayTemplateRestamp: {{Version: version.MustParse("0.21"), Default: false, PreRelease: featuregate.Alpha}},
  	ElasticJobsViaWorkloadSlicesWholeReplicaSteps:  {{Version: version.MustParse("0.21"), Default: false, PreRelease: featuregate.Alpha}},
 diff --git a/pkg/scheduler/assignment/native/native.go b/pkg/scheduler/assignment/native/native.go
-index b27b549d..a9908fd8 100644
+index b27b549d9..a9908fd86 100644
 --- a/pkg/scheduler/assignment/native/native.go
 +++ b/pkg/scheduler/assignment/native/native.go
 @@ -22,12 +22,14 @@ import (
@@ -257,7 +257,7 @@ index b27b549d..a9908fd8 100644
  	log := log.FromContext(ctx)
  	cq := p.snapshot.ClusterQueue(p.wl.ClusterQueue)
 diff --git a/pkg/scheduler/assignment/planner.go b/pkg/scheduler/assignment/planner.go
-index ee1efc87..dbbe462d 100644
+index ee1efc874..dbbe462da 100644
 --- a/pkg/scheduler/assignment/planner.go
 +++ b/pkg/scheduler/assignment/planner.go
 @@ -46,7 +46,8 @@ type Plan struct {
@@ -271,10 +271,10 @@ index ee1efc87..dbbe462d 100644
  
  func (p *Plan) CanFit() bool {
 diff --git a/pkg/scheduler/preemption/classical/candidate_generator.go b/pkg/scheduler/preemption/classical/candidate_generator.go
-index bf6f1d36..843f3cbc 100644
+index a7c56f0c5..0d19a8473 100644
 --- a/pkg/scheduler/preemption/classical/candidate_generator.go
 +++ b/pkg/scheduler/preemption/classical/candidate_generator.go
-@@ -51,6 +51,8 @@ type candidateIterator struct {
+@@ -56,6 +56,8 @@ type candidateIterator struct {
  	noCandidateFromOtherQueues        bool
  	noCandidateForHierarchicalReclaim bool
  	hierarchicalReclaimCtx            *HierarchicalPreemptionCtx
@@ -283,13 +283,22 @@ index bf6f1d36..843f3cbc 100644
  }
  
  func (c *candidateIterator) NoCandidateFromOtherQueues() bool {
-@@ -128,7 +130,42 @@ func newCandidateIterator(
- 	slices.SortFunc(hierarchyCandidates, func(a, b *candidateElem) int {
- 		return ordering(hierarchicalReclaimCtx.Log, enabledAfs, a.wl, b.wl, hierarchicalReclaimCtx.Cq.Name, clock.Now())
- 	})
-+	return assembleCandidateIterator(hierarchicalReclaimCtx, frsNeedPreemption, snapshot, sameQueueCandidates, hierarchyCandidates, priorityCandidates)
-+}
+@@ -136,27 +138,62 @@ func newCandidateIterator(
+ 	sameQueueCandidates := collectSameQueueCandidates(hierarchicalReclaimCtx)
+ 	hierarchyCandidates, priorityCandidates := collectCandidatesForHierarchicalReclaim(hierarchicalReclaimCtx)
  
+-	candidates := evictedFirst(
+-		sortCandidates(hierarchyCandidates),
+-		sortCandidates(priorityCandidates),
+-		sortCandidates(sameQueueCandidates),
+-	)
++	sortCandidates(hierarchyCandidates)
++	sortCandidates(priorityCandidates)
++	sortCandidates(sameQueueCandidates)
++	return assembleCandidateIterator(hierarchicalReclaimCtx, enabledAfs, frsNeedPreemption, snapshot,
++		sameQueueCandidates, hierarchyCandidates, priorityCandidates, sortCandidates)
++}
++
 +// NewReorderedCandidateIterators sorts the candidates once by ordering, and
 +// returns a function that builds iterators offering the candidates that keep
 +// accepts, with each group stably re-sorted by reorder. It neither reads nor
@@ -310,23 +319,47 @@ index bf6f1d36..843f3cbc 100644
 +			slices.SortStableFunc(candidates, func(a, b *candidateElem) int { return reorder(a.wl, b.wl) })
 +			return candidates
 +		}
-+		return assembleCandidateIterator(hierarchicalReclaimCtx, frsNeedPreemption, snapshot,
-+			resort(sorted.sameQueueCandidates), resort(sorted.hierarchyCandidates), resort(sorted.priorityCandidates))
++		// Filtering a reordered group keeps its order, so the borrowing
++		// subset needs no further sort.
++		keepOrder := func(candidates []*candidateElem) []*candidateElem { return candidates }
++		return assembleCandidateIterator(hierarchicalReclaimCtx, enabledAfs, frsNeedPreemption, snapshot,
++			resort(sorted.sameQueueCandidates), resort(sorted.hierarchyCandidates), resort(sorted.priorityCandidates), keepOrder)
 +	}
 +}
 +
 +// assembleCandidateIterator builds the iterator over the sorted candidate
-+// groups, offering evicted candidates first.
++// groups, offering evicted candidates first. sortBorrow orders the priority
++// candidates that may borrow.
 +func assembleCandidateIterator(
 +	hierarchicalReclaimCtx *HierarchicalPreemptionCtx,
++	enabledAfs bool,
 +	frsNeedPreemption sets.Set[resources.FlavorResource],
 +	snapshot *schdcache.Snapshot,
 +	sameQueueCandidates, hierarchyCandidates, priorityCandidates []*candidateElem,
++	sortBorrow func([]*candidateElem) []*candidateElem,
 +) *candidateIterator {
- 	evictedHierarchicalReclaimCandidates, nonEvictedHierarchicalReclaimCandidates := splitEvicted(hierarchyCandidates)
- 	evictedSTCandidates, nonEvictedSTCandidates := splitEvicted(priorityCandidates)
- 	evictedSameQueueCandidates, nonEvictedSameQueueCandidates := splitEvicted(sameQueueCandidates)
-@@ -147,6 +184,9 @@ func newCandidateIterator(
++	candidates := evictedFirst(hierarchyCandidates, priorityCandidates, sameQueueCandidates)
+ 	var borrowCandidates []*candidateElem
+ 	if enabledAfs {
+-		// Only priorityCandidates can be ReclaimWithoutBorrowing: same-CQ
+-		// candidates are WithinCQ and hierarchy candidates are
+-		// HiearchicalReclaim. The cache-backed iterator skips them before
+-		// comparing the heads of the per-ClusterQueue buckets, so do the same
+-		// here, otherwise an ineligible head hides the next eligible candidate
+-		// of its ClusterQueue during the merge. Most cycles have no such
+-		// candidate, so avoid building a second order unless one is present.
+ 		borrowPriorityCandidates := slices.DeleteFunc(slices.Clone(priorityCandidates), func(c *candidateElem) bool {
+ 			return c.preemptionVariant == ReclaimWithoutBorrowing
+ 		})
+ 		if len(borrowPriorityCandidates) != len(priorityCandidates) {
+ 			borrowCandidates = evictedFirst(
+ 				hierarchyCandidates,
+-				sortCandidates(borrowPriorityCandidates),
++				sortBorrow(borrowPriorityCandidates),
+ 				sameQueueCandidates,
+ 			)
+ 		}
+@@ -171,6 +208,9 @@ func newCandidateIterator(
  		noCandidateFromOtherQueues:        len(hierarchyCandidates) == 0 && len(priorityCandidates) == 0,
  		noCandidateForHierarchicalReclaim: len(hierarchyCandidates) == 0,
  		hierarchicalReclaimCtx:            hierarchicalReclaimCtx,
@@ -337,7 +370,7 @@ index bf6f1d36..843f3cbc 100644
  }
  
 diff --git a/pkg/scheduler/preemption/classical_strategy.go b/pkg/scheduler/preemption/classical_strategy.go
-index 902b8046..2917d461 100644
+index ef94301c4..d50c66d9a 100644
 --- a/pkg/scheduler/preemption/classical_strategy.go
 +++ b/pkg/scheduler/preemption/classical_strategy.go
 @@ -20,6 +20,7 @@ import (
@@ -380,8 +413,8 @@ index 902b8046..2917d461 100644
  	log := log.FromContext(ctx)
  	hierarchicalReclaimCtx := &classical.HierarchicalPreemptionCtx{
  		Log:               log,
-@@ -82,26 +108,62 @@ func classicalPreemptionStrategy(ctx context.Context, preemptor *Preemptor, pree
- 	default:
+@@ -84,26 +110,62 @@ func classicalPreemptionStrategy(ctx context.Context, preemptor *Preemptor, pree
+ 		// Even at nominal quota, same-queue preemption can make room to reclaim without borrowing.
  		attemptPossibleOpts = []preemptionAttemptOpts{{true}, {false}}
  	}
 +	return hierarchicalReclaimCtx, candidatesGenerator, attemptPossibleOpts
@@ -459,7 +492,7 @@ index 902b8046..2917d461 100644
  }
  
  func iterateOverCandidates(
-@@ -125,3 +187,14 @@ func iterateOverCandidates(
+@@ -127,3 +189,14 @@ func iterateOverCandidates(
  	}
  	return true
  }
@@ -475,7 +508,7 @@ index 902b8046..2917d461 100644
 +	return candidates
 +}
 diff --git a/pkg/scheduler/preemption/fair_strategy.go b/pkg/scheduler/preemption/fair_strategy.go
-index e3c33c4f..dcbc3f1e 100644
+index e3c33c4fc..dcbc3f1e5 100644
 --- a/pkg/scheduler/preemption/fair_strategy.go
 +++ b/pkg/scheduler/preemption/fair_strategy.go
 @@ -64,12 +64,43 @@ func fairPreemptionStrategy(
@@ -546,7 +579,7 @@ index e3c33c4f..dcbc3f1e 100644
  		targetsInPreemptorCQ := false
  
 diff --git a/pkg/scheduler/preemption/policy/ordering.go b/pkg/scheduler/preemption/policy/ordering.go
-index 7d1c8b35..0d511dd1 100644
+index 7d1c8b35f..0d511dd14 100644
 --- a/pkg/scheduler/preemption/policy/ordering.go
 +++ b/pkg/scheduler/preemption/policy/ordering.go
 @@ -40,6 +40,49 @@ import (
@@ -623,7 +656,7 @@ index 7d1c8b35..0d511dd1 100644
  }
  
 diff --git a/pkg/scheduler/preemption/preemption.go b/pkg/scheduler/preemption/preemption.go
-index 7ac9feb9..7587daf0 100644
+index 7ac9feb94..7587daf03 100644
 --- a/pkg/scheduler/preemption/preemption.go
 +++ b/pkg/scheduler/preemption/preemption.go
 @@ -78,6 +78,7 @@ type Preemptor struct {
@@ -681,7 +714,7 @@ index 7ac9feb9..7587daf0 100644
  func workloadQuotaFits(preemptionCtx *preemptionCtx, allowBorrowing bool) bool {
 diff --git a/pkg/scheduler/preemption/topology_retry.go b/pkg/scheduler/preemption/topology_retry.go
 new file mode 100644
-index 00000000..c8f9f02c
+index 000000000..c8f9f02c1
 --- /dev/null
 +++ b/pkg/scheduler/preemption/topology_retry.go
 @@ -0,0 +1,558 @@
@@ -1245,7 +1278,7 @@ index 00000000..c8f9f02c
 +}
 diff --git a/pkg/scheduler/preemption/topology_retry_failures.go b/pkg/scheduler/preemption/topology_retry_failures.go
 new file mode 100644
-index 00000000..5eb9f3a5
+index 000000000..5eb9f3a5a
 --- /dev/null
 +++ b/pkg/scheduler/preemption/topology_retry_failures.go
 @@ -0,0 +1,255 @@
@@ -1506,7 +1539,7 @@ index 00000000..5eb9f3a5
 +}
 diff --git a/pkg/scheduler/preemption/topology_retry_limits.go b/pkg/scheduler/preemption/topology_retry_limits.go
 new file mode 100644
-index 00000000..85d05e12
+index 000000000..85d05e127
 --- /dev/null
 +++ b/pkg/scheduler/preemption/topology_retry_limits.go
 @@ -0,0 +1,216 @@
@@ -1728,7 +1761,7 @@ index 00000000..85d05e12
 +}
 diff --git a/pkg/scheduler/preemption/topology_retry_stability.go b/pkg/scheduler/preemption/topology_retry_stability.go
 new file mode 100644
-index 00000000..be59dc10
+index 000000000..be59dc10f
 --- /dev/null
 +++ b/pkg/scheduler/preemption/topology_retry_stability.go
 @@ -0,0 +1,364 @@
@@ -2097,7 +2130,7 @@ index 00000000..be59dc10
 +	return false
 +}
 diff --git a/pkg/scheduler/scheduler.go b/pkg/scheduler/scheduler.go
-index 574a9977..d4aede08 100644
+index 574a99776..d4aede084 100644
 --- a/pkg/scheduler/scheduler.go
 +++ b/pkg/scheduler/scheduler.go
 @@ -1916,6 +1916,7 @@ func (s *Scheduler) computeAssignmentPlan(ctx context.Context, log logr.Logger,
@@ -2121,10 +2154,10 @@ index 574a9977..d4aede08 100644
  	if assignmentPlan.CanFit() {
  		assignmentPlan.PreemptionTargets = append(slicePreemptTargets, assignmentPlan.PreemptionTargets...)
 diff --git a/pkg/features/kube_features_test.go b/pkg/features/kube_features_test.go
-index 50cf7bc8..fded7dbd 100644
+index 51ed4915a..dc57674cf 100644
 --- a/pkg/features/kube_features_test.go
 +++ b/pkg/features/kube_features_test.go
-@@ -316,6 +316,17 @@ func TestFeatureGateDependencies(t *testing.T) {
+@@ -364,6 +364,17 @@ func TestFeatureGateDependencies(t *testing.T) {
  			wantEnabled: map[featuregate.Feature]bool{ElasticJobsViaWorkloadSlicesFlavorPlacement: true},
  		},
  
@@ -2144,7 +2177,7 @@ index 50cf7bc8..fded7dbd 100644
  		// ignoring the anchor. Now that the anchor defaults to enabled, the dependency
 diff --git a/pkg/scheduler/preemption/preemption_tas_bench_test.go b/pkg/scheduler/preemption/preemption_tas_bench_test.go
 new file mode 100644
-index 00000000..2ed96e84
+index 000000000..2ed96e848
 --- /dev/null
 +++ b/pkg/scheduler/preemption/preemption_tas_bench_test.go
 @@ -0,0 +1,162 @@
@@ -2312,7 +2345,7 @@ index 00000000..2ed96e84
 +}
 diff --git a/pkg/scheduler/preemption/preemption_tas_test.go b/pkg/scheduler/preemption/preemption_tas_test.go
 new file mode 100644
-index 00000000..c9d75979
+index 000000000..c9d759796
 --- /dev/null
 +++ b/pkg/scheduler/preemption/preemption_tas_test.go
 @@ -0,0 +1,257 @@
@@ -2575,7 +2608,7 @@ index 00000000..c9d75979
 +}
 diff --git a/pkg/scheduler/preemption/topology_retry_borrow_loop_test.go b/pkg/scheduler/preemption/topology_retry_borrow_loop_test.go
 new file mode 100644
-index 00000000..ae1066be
+index 000000000..ae1066be2
 --- /dev/null
 +++ b/pkg/scheduler/preemption/topology_retry_borrow_loop_test.go
 @@ -0,0 +1,255 @@
@@ -2836,7 +2869,7 @@ index 00000000..ae1066be
 +}
 diff --git a/pkg/scheduler/preemption/topology_retry_differential_test.go b/pkg/scheduler/preemption/topology_retry_differential_test.go
 new file mode 100644
-index 00000000..2f687019
+index 000000000..2f6870190
 --- /dev/null
 +++ b/pkg/scheduler/preemption/topology_retry_differential_test.go
 @@ -0,0 +1,316 @@
@@ -3158,7 +3191,7 @@ index 00000000..2f687019
 +}
 diff --git a/pkg/scheduler/preemption/topology_retry_limits_test.go b/pkg/scheduler/preemption/topology_retry_limits_test.go
 new file mode 100644
-index 00000000..edeac525
+index 000000000..edeac5259
 --- /dev/null
 +++ b/pkg/scheduler/preemption/topology_retry_limits_test.go
 @@ -0,0 +1,359 @@
@@ -3523,7 +3556,7 @@ index 00000000..edeac525
 +}
 diff --git a/pkg/scheduler/preemption/topology_retry_stability_bench_test.go b/pkg/scheduler/preemption/topology_retry_stability_bench_test.go
 new file mode 100644
-index 00000000..41eb4bc0
+index 000000000..41eb4bc0e
 --- /dev/null
 +++ b/pkg/scheduler/preemption/topology_retry_stability_bench_test.go
 @@ -0,0 +1,99 @@
@@ -3628,7 +3661,7 @@ index 00000000..41eb4bc0
 +}
 diff --git a/pkg/scheduler/preemption/topology_retry_stability_priority_test.go b/pkg/scheduler/preemption/topology_retry_stability_priority_test.go
 new file mode 100644
-index 00000000..5484b683
+index 000000000..5484b683c
 --- /dev/null
 +++ b/pkg/scheduler/preemption/topology_retry_stability_priority_test.go
 @@ -0,0 +1,183 @@
@@ -3817,7 +3850,7 @@ index 00000000..5484b683
 +}
 diff --git a/pkg/scheduler/preemption/topology_retry_stability_test.go b/pkg/scheduler/preemption/topology_retry_stability_test.go
 new file mode 100644
-index 00000000..7b013c02
+index 000000000..7b013c021
 --- /dev/null
 +++ b/pkg/scheduler/preemption/topology_retry_stability_test.go
 @@ -0,0 +1,299 @@
@@ -4122,7 +4155,7 @@ index 00000000..7b013c02
 +}
 diff --git a/pkg/scheduler/preemption/topology_retry_test.go b/pkg/scheduler/preemption/topology_retry_test.go
 new file mode 100644
-index 00000000..2dc8f8ec
+index 000000000..2dc8f8ec8
 --- /dev/null
 +++ b/pkg/scheduler/preemption/topology_retry_test.go
 @@ -0,0 +1,407 @@
@@ -4535,7 +4568,7 @@ index 00000000..2dc8f8ec
 +}
 diff --git a/pkg/scheduler/scheduler_tas_topology_retry_test.go b/pkg/scheduler/scheduler_tas_topology_retry_test.go
 new file mode 100644
-index 00000000..389813e3
+index 000000000..389813e3f
 --- /dev/null
 +++ b/pkg/scheduler/scheduler_tas_topology_retry_test.go
 @@ -0,0 +1,161 @@
@@ -4702,7 +4735,7 @@ index 00000000..389813e3
 +}
 diff --git a/test/integration/singlecluster/tas/tas_cohort_reclaim_loop_test.go b/test/integration/singlecluster/tas/tas_cohort_reclaim_loop_test.go
 new file mode 100644
-index 00000000..011d8de5
+index 000000000..011d8de59
 --- /dev/null
 +++ b/test/integration/singlecluster/tas/tas_cohort_reclaim_loop_test.go
 @@ -0,0 +1,223 @@
@@ -4931,7 +4964,7 @@ index 00000000..011d8de5
 +})
 diff --git a/test/integration/singlecluster/tas/tas_preemption_topology_test.go b/test/integration/singlecluster/tas/tas_preemption_topology_test.go
 new file mode 100644
-index 00000000..b6df9d53
+index 000000000..b6df9d537
 --- /dev/null
 +++ b/test/integration/singlecluster/tas/tas_preemption_topology_test.go
 @@ -0,0 +1,306 @@

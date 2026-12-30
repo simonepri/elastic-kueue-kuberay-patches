@@ -9,7 +9,7 @@ Defer flavor node selectors and tolerations from elastic job pod templates to in
 ---
 diff --git a/pkg/controller/elasticjobs/elastic_flavor_placement.go b/pkg/controller/elasticjobs/elastic_flavor_placement.go
 new file mode 100644
-index 00000000..4c3b2af2
+index 000000000..4c3b2af27
 --- /dev/null
 +++ b/pkg/controller/elasticjobs/elastic_flavor_placement.go
 @@ -0,0 +1,129 @@
@@ -143,7 +143,7 @@ index 00000000..4c3b2af2
 +	return true, nil
 +}
 diff --git a/pkg/controller/elasticjobs/elastic_job_ungater.go b/pkg/controller/elasticjobs/elastic_job_ungater.go
-index b2612c68..3555d5c3 100644
+index b2612c685..3555d5c37 100644
 --- a/pkg/controller/elasticjobs/elastic_job_ungater.go
 +++ b/pkg/controller/elasticjobs/elastic_job_ungater.go
 @@ -29,6 +29,7 @@ import (
@@ -207,10 +207,10 @@ index b2612c68..3555d5c3 100644
  					"pod", klog.KObj(p), "podSet", ps)
  				continue
 diff --git a/pkg/controller/jobframework/reconciler.go b/pkg/controller/jobframework/reconciler.go
-index cca73d8d..3f1d109a 100644
+index 88e87bb0b..0e69636c2 100644
 --- a/pkg/controller/jobframework/reconciler.go
 +++ b/pkg/controller/jobframework/reconciler.go
-@@ -2012,6 +2012,9 @@ func expectedRunningPodSets(ctx context.Context, c client.Client, wl *kueue.Work
+@@ -2024,6 +2024,9 @@ func expectedRunningPodSets(ctx context.Context, c client.Client, wl *kueue.Work
  	if err != nil {
  		return nil
  	}
@@ -220,7 +220,7 @@ index cca73d8d..3f1d109a 100644
  	infoMap := slices.ToRefMap(info, func(psi *podset.PodSetInfo) kueue.PodSetReference { return psi.Name })
  	runningPodSets := wl.Spec.DeepCopy().PodSets
  	canBePartiallyAdmitted := workload.CanBePartiallyAdmitted(wl)
-@@ -2139,6 +2142,20 @@ func (r *JobReconciler) startJob(ctx context.Context, job GenericJob, object cli
+@@ -2151,6 +2154,20 @@ func (r *JobReconciler) startJob(ctx context.Context, job GenericJob, object cli
  			return err
  		}
  	}
@@ -241,7 +241,7 @@ index cca73d8d..3f1d109a 100644
  	msg := fmt.Sprintf("Admitted by clusterQueue %v", wl.Status.Admission.ClusterQueue)
  
  	log := ctrl.LoggerFrom(ctx)
-@@ -2188,18 +2205,10 @@ func deferAdmissionCheckNodeSelectorsToPods(ctx context.Context, c client.Client
+@@ -2200,18 +2217,10 @@ func deferAdmissionCheckNodeSelectorsToPods(ctx context.Context, c client.Client
  	for i := range info {
  		infoByName[info[i].Name] = &info[i]
  	}
@@ -261,7 +261,7 @@ index cca73d8d..3f1d109a 100644
  	for _, check := range wl.Status.AdmissionChecks {
  		for _, update := range check.PodSetUpdates {
  			podSetInfo := infoByName[update.Name]
-@@ -2218,6 +2227,100 @@ func deferAdmissionCheckNodeSelectorsToPods(ctx context.Context, c client.Client
+@@ -2230,6 +2239,100 @@ func deferAdmissionCheckNodeSelectorsToPods(ctx context.Context, c client.Client
  	return nil
  }
  
@@ -362,7 +362,7 @@ index cca73d8d..3f1d109a 100644
  // stopJob will suspend the job, and also restore node affinity, reset job status if needed.
  // Returns whether any operation was done to stop the job or an error.
  func (r *JobReconciler) stopJob(ctx context.Context, job GenericJob, wl *kueue.Workload, stopReason StopReason, eventMsg string) error {
-@@ -2401,6 +2504,7 @@ func prepareWorkloadSlice(ctx context.Context, clnt client.Client, job GenericJo
+@@ -2413,6 +2516,7 @@ func prepareWorkloadSlice(ctx context.Context, clnt client.Client, job GenericJo
  	// associated Job object. This is particularly useful in contexts such as the
  	// MultiKueue workload controller, where the Job may not be immediately available.
  	metav1.SetMetaDataAnnotation(&wl.ObjectMeta, workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue)
@@ -370,7 +370,7 @@ index cca73d8d..3f1d109a 100644
  
  	// Lookup existing slice for a given job.
  	workloadSlices, err := workloadslicing.FindNotFinishedWorkloads(ctx, clnt, job.Object(), job.GVK())
-@@ -2422,6 +2526,9 @@ func prepareWorkloadSlice(ctx context.Context, clnt client.Client, job GenericJo
+@@ -2434,6 +2538,9 @@ func prepareWorkloadSlice(ctx context.Context, clnt client.Client, job GenericJo
  			originName = oldSlice.Name
  		}
  		metav1.SetMetaDataAnnotation(&wl.ObjectMeta, kueue.WorkloadSliceNameAnnotation, originName)
@@ -381,7 +381,7 @@ index cca73d8d..3f1d109a 100644
  	default:
  		// Any other slices length is invalid. I.E, we expect to have at most 1 "current/old" workload slice.
 diff --git a/pkg/controller/jobs/raycluster/elastic_template_restamp.go b/pkg/controller/jobs/raycluster/elastic_template_restamp.go
-index eda9a8ae..a36a9745 100644
+index eda9a8ae5..a36a97454 100644
 --- a/pkg/controller/jobs/raycluster/elastic_template_restamp.go
 +++ b/pkg/controller/jobs/raycluster/elastic_template_restamp.go
 @@ -105,7 +105,8 @@ func podsScheduledTracking() bool {
@@ -405,10 +405,10 @@ index eda9a8ae..a36a9745 100644
  		if _, found := template.Spec.NodeSelector[key]; !found {
  			if template.Spec.NodeSelector == nil {
 diff --git a/pkg/features/kube_features.go b/pkg/features/kube_features.go
-index c35cdef1..e914649f 100644
+index 6f4721bda..ebfd68cee 100644
 --- a/pkg/features/kube_features.go
 +++ b/pkg/features/kube_features.go
-@@ -28,6 +28,9 @@ import (
+@@ -30,6 +30,9 @@ import (
  )
  
  const (
@@ -418,7 +418,7 @@ index c35cdef1..e914649f 100644
  	// ElasticJobsViaWorkloadSlicesRayTemplateRestamp restores elastic Ray job template metadata on update.
  	ElasticJobsViaWorkloadSlicesRayTemplateRestamp featuregate.Feature = "ElasticJobsViaWorkloadSlicesRayTemplateRestamp"
  
-@@ -1152,6 +1155,7 @@ func init() {
+@@ -1154,6 +1157,7 @@ func init() {
  // older configs fail validation merely because they disabled TAS or failed-node
  // replacement.
  var defaultFeatureGateDependencies = map[featuregate.Feature][]featuregate.Feature{
@@ -426,7 +426,7 @@ index c35cdef1..e914649f 100644
  	ElasticJobsViaWorkloadSlicesRayTemplateRestamp:      {ElasticJobsViaWorkloadSlices},
  	ElasticJobsViaWorkloadSlicesWholeReplicaSteps:       {ElasticJobsViaWorkloadSlicesWithPartialReplicaScaleUp},
  	ElasticJobsViaWorkloadSlicesMinCountSync:            {ElasticJobsViaWorkloadSlices},
-@@ -1203,6 +1207,7 @@ var defaultFeatureGateDependencies = map[featuregate.Feature][]featuregate.Featu
+@@ -1205,6 +1209,7 @@ var defaultFeatureGateDependencies = map[featuregate.Feature][]featuregate.Featu
  // Entries are separated from each other with blank lines to avoid sweeping gofmt changes
  // when adding or removing one entry.
  var defaultVersionedFeatureGates = map[featuregate.Feature]featuregate.VersionedSpecs{
@@ -436,7 +436,7 @@ index c35cdef1..e914649f 100644
  	ElasticJobsViaWorkloadSlicesMinCountSync:       {{Version: version.MustParse("0.21"), Default: false, PreRelease: featuregate.Alpha}},
 diff --git a/pkg/workloadslicing/flavor_placement.go b/pkg/workloadslicing/flavor_placement.go
 new file mode 100644
-index 00000000..2d201365
+index 000000000..2d201365c
 --- /dev/null
 +++ b/pkg/workloadslicing/flavor_placement.go
 @@ -0,0 +1,41 @@
@@ -483,7 +483,7 @@ index 00000000..2d201365
 +}
 diff --git a/pkg/controller/concurrentadmission/controller_flavor_placement_test.go b/pkg/controller/concurrentadmission/controller_flavor_placement_test.go
 new file mode 100644
-index 00000000..b27e5976
+index 000000000..b27e59760
 --- /dev/null
 +++ b/pkg/controller/concurrentadmission/controller_flavor_placement_test.go
 @@ -0,0 +1,43 @@
@@ -532,7 +532,7 @@ index 00000000..b27e5976
 +}
 diff --git a/pkg/controller/elasticjobs/elastic_flavor_placement_test.go b/pkg/controller/elasticjobs/elastic_flavor_placement_test.go
 new file mode 100644
-index 00000000..43c4b656
+index 000000000..43c4b6563
 --- /dev/null
 +++ b/pkg/controller/elasticjobs/elastic_flavor_placement_test.go
 @@ -0,0 +1,196 @@
@@ -734,7 +734,7 @@ index 00000000..43c4b656
 +}
 diff --git a/pkg/controller/jobframework/reconciler_flavor_placement_test.go b/pkg/controller/jobframework/reconciler_flavor_placement_test.go
 new file mode 100644
-index 00000000..f1508660
+index 000000000..f1508660c
 --- /dev/null
 +++ b/pkg/controller/jobframework/reconciler_flavor_placement_test.go
 @@ -0,0 +1,197 @@
@@ -936,7 +936,7 @@ index 00000000..f1508660
 +	}
 +}
 diff --git a/pkg/controller/jobs/raycluster/elastic_template_restamp_test.go b/pkg/controller/jobs/raycluster/elastic_template_restamp_test.go
-index f5724095..23a1c1a8 100644
+index f57240954..23a1c1a88 100644
 --- a/pkg/controller/jobs/raycluster/elastic_template_restamp_test.go
 +++ b/pkg/controller/jobs/raycluster/elastic_template_restamp_test.go
 @@ -145,6 +145,19 @@ func TestRestampElasticTemplatesOnUpdate(t *testing.T) {
@@ -960,10 +960,10 @@ index f5724095..23a1c1a8 100644
  			cluster: with(original(true, false), func(c *rayv1.RayCluster) {
  				c.Spec.WorkerGroupSpecs[0].Template.Spec.NodeSelector = map[string]string{"example.com/class": "mine"}
 diff --git a/pkg/features/kube_features_test.go b/pkg/features/kube_features_test.go
-index d31ebba9..50cf7bc8 100644
+index e10fce151..51ed4915a 100644
 --- a/pkg/features/kube_features_test.go
 +++ b/pkg/features/kube_features_test.go
-@@ -305,6 +305,17 @@ func TestFeatureGateDependencies(t *testing.T) {
+@@ -353,6 +353,17 @@ func TestFeatureGateDependencies(t *testing.T) {
  			wantEnabled: map[featuregate.Feature]bool{ElasticJobsViaWorkloadSlicesRayTemplateRestamp: true},
  		},
  
@@ -983,7 +983,7 @@ index d31ebba9..50cf7bc8 100644
  		// ignoring the anchor. Now that the anchor defaults to enabled, the dependency
 diff --git a/pkg/workloadslicing/flavor_placement_gate_test.go b/pkg/workloadslicing/flavor_placement_gate_test.go
 new file mode 100644
-index 00000000..c0deb6fa
+index 000000000..c0deb6fa2
 --- /dev/null
 +++ b/pkg/workloadslicing/flavor_placement_gate_test.go
 @@ -0,0 +1,53 @@
@@ -1042,7 +1042,7 @@ index 00000000..c0deb6fa
 +}
 diff --git a/test/integration/singlecluster/controller/jobs/raycluster/raycluster_controller_elastic_flavor_test.go b/test/integration/singlecluster/controller/jobs/raycluster/raycluster_controller_elastic_flavor_test.go
 new file mode 100644
-index 00000000..45583187
+index 000000000..45583187a
 --- /dev/null
 +++ b/test/integration/singlecluster/controller/jobs/raycluster/raycluster_controller_elastic_flavor_test.go
 @@ -0,0 +1,213 @@
@@ -1260,7 +1260,7 @@ index 00000000..45583187
 +	})
 +})
 diff --git a/test/integration/singlecluster/controller/jobs/raycluster/reapply/raycluster_reapply_test.go b/test/integration/singlecluster/controller/jobs/raycluster/reapply/raycluster_reapply_test.go
-index c9fb48e6..afd59fe8 100644
+index c9fb48e6c..afd59fe8c 100644
 --- a/test/integration/singlecluster/controller/jobs/raycluster/reapply/raycluster_reapply_test.go
 +++ b/test/integration/singlecluster/controller/jobs/raycluster/reapply/raycluster_reapply_test.go
 @@ -42,7 +42,10 @@ import (

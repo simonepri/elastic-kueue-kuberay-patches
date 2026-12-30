@@ -9,7 +9,7 @@ Behind the default-off RestoreJobSetChildTemplates Alpha gate, restore the suspe
 ---
 diff --git a/pkg/controller/jobframework/pending_start.go b/pkg/controller/jobframework/pending_start.go
 new file mode 100644
-index 0000000..7a6b874
+index 000000000..7a6b87440
 --- /dev/null
 +++ b/pkg/controller/jobframework/pending_start.go
 @@ -0,0 +1,107 @@
@@ -121,7 +121,7 @@ index 0000000..7a6b874
 +	return nil
 +}
 diff --git a/pkg/controller/jobframework/reconciler.go b/pkg/controller/jobframework/reconciler.go
-index 1fa7882..3b5b49a 100644
+index 80d590eef..587b55773 100644
 --- a/pkg/controller/jobframework/reconciler.go
 +++ b/pkg/controller/jobframework/reconciler.go
 @@ -103,6 +103,7 @@ type JobReconciler struct {
@@ -148,9 +148,9 @@ index 1fa7882..3b5b49a 100644
 +			return result, err
 +		}
  		if err := r.startJob(ctx, job, job.Object(), wl); err != nil {
- 			if podset.IsPermanent(err) {
- 				log.Error(err, "Job cannot start because of a permanent error")
-@@ -3066,6 +3071,7 @@ func (r *genericReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
+ 			// A composable job may have partially started before returning an error.
+ 			// Finishing its Workload here would release quota while those members are still running.
+@@ -3109,6 +3114,7 @@ func (r *genericReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
  }
  
  func (r *genericReconciler) SetupWithManager(mgr ctrl.Manager) error {
@@ -160,7 +160,7 @@ index 1fa7882..3b5b49a 100644
  		For(r.newJob().Object()).Owns(&kueue.Workload{}).
 diff --git a/pkg/controller/jobs/jobset/deferred_restore.go b/pkg/controller/jobs/jobset/deferred_restore.go
 new file mode 100644
-index 0000000..41182b8
+index 000000000..41182b88a
 --- /dev/null
 +++ b/pkg/controller/jobs/jobset/deferred_restore.go
 @@ -0,0 +1,278 @@
@@ -443,7 +443,7 @@ index 0000000..41182b8
 +	return changed
 +}
 diff --git a/pkg/controller/jobs/jobset/jobset_controller.go b/pkg/controller/jobs/jobset/jobset_controller.go
-index 9f1b833..87c7d34 100644
+index 9f1b83345..87c7d3404 100644
 --- a/pkg/controller/jobs/jobset/jobset_controller.go
 +++ b/pkg/controller/jobs/jobset/jobset_controller.go
 @@ -71,7 +71,7 @@ func NewJob() jobframework.GenericJob {
@@ -476,10 +476,10 @@ index 9f1b833..87c7d34 100644
  }
  
 diff --git a/pkg/features/kube_features.go b/pkg/features/kube_features.go
-index 3ab14c8..558d004 100644
+index 0a9e3b75b..1d648012c 100644
 --- a/pkg/features/kube_features.go
 +++ b/pkg/features/kube_features.go
-@@ -1076,6 +1076,9 @@ const (
+@@ -1078,6 +1078,9 @@ const (
  	// workload tolerates downscaling.
  	PartialPreemption featuregate.Feature = "PartialPreemption"
  
@@ -489,7 +489,7 @@ index 3ab14c8..558d004 100644
  	// DeferJobTemplateRestore waits for stopped Jobs before restoring their templates.
  	DeferJobTemplateRestore featuregate.Feature = "DeferJobTemplateRestore"
  
-@@ -1244,6 +1247,10 @@ var defaultFeatureGateDependencies = map[featuregate.Feature][]featuregate.Featu
+@@ -1246,6 +1249,10 @@ var defaultFeatureGateDependencies = map[featuregate.Feature][]featuregate.Featu
  // Entries are separated from each other with blank lines to avoid sweeping gofmt changes
  // when adding or removing one entry.
  var defaultVersionedFeatureGates = map[featuregate.Feature]featuregate.VersionedSpecs{
@@ -502,7 +502,7 @@ index 3ab14c8..558d004 100644
  	},
 diff --git a/pkg/controller/jobs/jobset/deferred_restore_test.go b/pkg/controller/jobs/jobset/deferred_restore_test.go
 new file mode 100644
-index 0000000..133bbf9
+index 000000000..133bbf93d
 --- /dev/null
 +++ b/pkg/controller/jobs/jobset/deferred_restore_test.go
 @@ -0,0 +1,480 @@

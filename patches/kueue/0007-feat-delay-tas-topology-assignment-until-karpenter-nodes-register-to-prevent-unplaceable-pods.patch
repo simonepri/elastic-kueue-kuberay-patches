@@ -8,7 +8,7 @@ Kueue's Topology-Aware Scheduling (TAS) assigns topology domains to workloads du
 Introduce a delayed topology assignment mechanism that defers TAS domain binding for Karpenter-backed workloads until provisioned nodes register and publish their topology labels. Re-evaluate topology fit against actual registered node labels before ungating workload pods, avoiding scheduling deadlocks.
 ---
 diff --git a/pkg/cache/scheduler/admissioncheck.go b/pkg/cache/scheduler/admissioncheck.go
-index c8d840c1..edc5d382 100644
+index c8d840c12..edc5d382b 100644
 --- a/pkg/cache/scheduler/admissioncheck.go
 +++ b/pkg/cache/scheduler/admissioncheck.go
 @@ -17,6 +17,7 @@ limitations under the License.
@@ -22,7 +22,7 @@ index c8d840c1..edc5d382 100644
 +	KarpenterNodeClass bool
  }
 diff --git a/pkg/cache/scheduler/cache.go b/pkg/cache/scheduler/cache.go
-index b20c3757..fb2ca383 100644
+index b20c37577..fb2ca3839 100644
 --- a/pkg/cache/scheduler/cache.go
 +++ b/pkg/cache/scheduler/cache.go
 @@ -41,6 +41,7 @@ import (
@@ -46,7 +46,7 @@ index b20c3757..fb2ca383 100644
  	c.admissionChecks[kueue.AdmissionCheckReference(ac.Name)] = newAC
  
 diff --git a/pkg/cache/scheduler/clusterqueue_snapshot.go b/pkg/cache/scheduler/clusterqueue_snapshot.go
-index b7b8482e..bc8a7516 100644
+index b7b8482eb..bc8a75169 100644
 --- a/pkg/cache/scheduler/clusterqueue_snapshot.go
 +++ b/pkg/cache/scheduler/clusterqueue_snapshot.go
 @@ -90,8 +90,9 @@ type ClusterQueueSnapshot struct {
@@ -63,7 +63,7 @@ index b7b8482e..bc8a7516 100644
  // RGByResource returns the ResourceGroup which contains capacity
 diff --git a/pkg/cache/scheduler/karpenter.go b/pkg/cache/scheduler/karpenter.go
 new file mode 100644
-index 00000000..cc370ff4
+index 000000000..cc370ff48
 --- /dev/null
 +++ b/pkg/cache/scheduler/karpenter.go
 @@ -0,0 +1,51 @@
@@ -119,10 +119,10 @@ index 00000000..cc370ff4
 +	return c.flavorsForKarpenterACs.Has(rf)
 +}
 diff --git a/pkg/cache/scheduler/snapshot.go b/pkg/cache/scheduler/snapshot.go
-index dd95cf2b..b026d8bd 100644
+index adedd23aa..d02cd2a4c 100644
 --- a/pkg/cache/scheduler/snapshot.go
 +++ b/pkg/cache/scheduler/snapshot.go
-@@ -586,6 +586,7 @@ func (c *Cache) snapshotClusterQueue(
+@@ -596,6 +596,7 @@ func (c *Cache) snapshotClusterQueue(
  		TASFlavors:                    make(map[kueue.ResourceFlavorReference]*TASFlavorSnapshot),
  		tasOnly:                       cq.isTASOnly(),
  		flavorsForProvReqACs:          cq.flavorsWithProvReqAdmissionCheck(),
@@ -131,7 +131,7 @@ index dd95cf2b..b026d8bd 100644
  		draBackedResources:            c.draBackedResources,
  	}
 diff --git a/pkg/controller/admissionchecks/karpenter/controller.go b/pkg/controller/admissionchecks/karpenter/controller.go
-index c76ef06a..29d6d259 100644
+index c76ef06a1..29d6d2599 100644
 --- a/pkg/controller/admissionchecks/karpenter/controller.go
 +++ b/pkg/controller/admissionchecks/karpenter/controller.go
 @@ -304,7 +304,14 @@ func (c *Controller) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
@@ -262,7 +262,7 @@ index c76ef06a..29d6d259 100644
  			continue
  		}
 diff --git a/pkg/scheduler/flavorassigner/tas_flavorassigner.go b/pkg/scheduler/flavorassigner/tas_flavorassigner.go
-index e249dc1a..4c413a8b 100644
+index e249dc1a9..4c413a8b7 100644
 --- a/pkg/scheduler/flavorassigner/tas_flavorassigner.go
 +++ b/pkg/scheduler/flavorassigner/tas_flavorassigner.go
 @@ -102,9 +102,10 @@ func podSetTopologyRequest(psAssignment *PodSetAssignment,
@@ -280,7 +280,7 @@ index e249dc1a..4c413a8b 100644
  	}
 diff --git a/pkg/cache/scheduler/karpenter_test.go b/pkg/cache/scheduler/karpenter_test.go
 new file mode 100644
-index 00000000..cbcc5cbb
+index 000000000..cbcc5cbbd
 --- /dev/null
 +++ b/pkg/cache/scheduler/karpenter_test.go
 @@ -0,0 +1,93 @@
@@ -379,7 +379,7 @@ index 00000000..cbcc5cbb
 +}
 diff --git a/pkg/controller/admissionchecks/karpenter/topology_test.go b/pkg/controller/admissionchecks/karpenter/topology_test.go
 new file mode 100644
-index 00000000..40017717
+index 000000000..40017717d
 --- /dev/null
 +++ b/pkg/controller/admissionchecks/karpenter/topology_test.go
 @@ -0,0 +1,267 @@
@@ -652,7 +652,7 @@ index 00000000..40017717
 +}
 diff --git a/test/integration/singlecluster/tas/karpenter-crds.yaml b/test/integration/singlecluster/tas/karpenter-crds.yaml
 new file mode 100644
-index 00000000..a463f09d
+index 000000000..a463f09d6
 --- /dev/null
 +++ b/test/integration/singlecluster/tas/karpenter-crds.yaml
 @@ -0,0 +1,58 @@
@@ -715,7 +715,7 @@ index 00000000..a463f09d
 +              type: object
 +              x-kubernetes-preserve-unknown-fields: true
 diff --git a/test/integration/singlecluster/tas/suite_test.go b/test/integration/singlecluster/tas/suite_test.go
-index 8ada1b07..d2cbdb27 100644
+index 8ada1b078..d2cbdb27f 100644
 --- a/test/integration/singlecluster/tas/suite_test.go
 +++ b/test/integration/singlecluster/tas/suite_test.go
 @@ -70,6 +70,7 @@ var _ = ginkgo.BeforeSuite(func() {
@@ -728,7 +728,7 @@ index 8ada1b07..d2cbdb27 100644
  	cfg = fwk.Init()
 diff --git a/test/integration/singlecluster/tas/tas_karpenter_test.go b/test/integration/singlecluster/tas/tas_karpenter_test.go
 new file mode 100644
-index 00000000..62d2e7fb
+index 000000000..62d2e7fb8
 --- /dev/null
 +++ b/test/integration/singlecluster/tas/tas_karpenter_test.go
 @@ -0,0 +1,311 @@

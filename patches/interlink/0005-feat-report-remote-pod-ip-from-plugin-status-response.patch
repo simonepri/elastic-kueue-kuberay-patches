@@ -8,7 +8,7 @@ Pods offloaded to remote execution providers report the virtual kubelet host nod
 Extend types.PodStatus with optional podIP and podIPs fields and update checkPodsStatus to propagate the returned remote addresses directly onto in-cluster Status.PodIP and Status.PodIPs while preserving Status.HostIP at the node address. Align podIPs with Kubernetes validation by ordering the primary podIP first and deduplicating remaining addresses.
 ---
 diff --git a/pkg/interlink/types.go b/pkg/interlink/types.go
-index bbf9bfd..47a8759 100644
+index 1a20bd20..4edf1359 100644
 --- a/pkg/interlink/types.go
 +++ b/pkg/interlink/types.go
 @@ -52,6 +52,10 @@ type PodStatus struct {
@@ -23,10 +23,10 @@ index bbf9bfd..47a8759 100644
  	Containers []v1.ContainerStatus `json:"containers"`
  	// InitContainers holds the status of all init containers in the pod
 diff --git a/pkg/virtualkubelet/execute.go b/pkg/virtualkubelet/execute.go
-index 194ba45..0fffcba 100644
+index cc54cb0e..d2316e86 100644
 --- a/pkg/virtualkubelet/execute.go
 +++ b/pkg/virtualkubelet/execute.go
-@@ -1696,6 +1696,30 @@ func checkPodsStatus(ctx context.Context, p *Provider, pod *v1.Pod, token string
+@@ -1852,6 +1852,30 @@ func checkPodsStatus(ctx context.Context, p *Provider, pod *v1.Pod, token string
  			// path) do not observe a partially-updated pod status.
  			p.podsMu.Lock()
  
@@ -59,10 +59,10 @@ index 194ba45..0fffcba 100644
  				podWaitingForInitContainers, podInit, podInitErrored, failedReasonInit, counterOfTerminatedInitContainers = handleInitContainersUpdate(ctx, podRemoteStatus, podRefInCluster, nInitContainersInPod)
 diff --git a/pkg/virtualkubelet/execute_pod_ip_test.go b/pkg/virtualkubelet/execute_pod_ip_test.go
 new file mode 100644
-index 0000000..d41c662
+index 00000000..a6455fcb
 --- /dev/null
 +++ b/pkg/virtualkubelet/execute_pod_ip_test.go
-@@ -0,0 +1,71 @@
+@@ -0,0 +1,78 @@
 +package virtualkubelet
 +
 +import (
@@ -77,6 +77,8 @@ index 0000000..d41c662
 +	"github.com/stretchr/testify/assert"
 +	"github.com/stretchr/testify/require"
 +	v1 "k8s.io/api/core/v1"
++	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
++	k8sTypes "k8s.io/apimachinery/pkg/types"
 +)
 +
 +// TestCheckPodsStatusPodIP covers the pod IP the plugin reports: it replaces
@@ -97,8 +99,13 @@ index 0000000..d41c662
 +	}
 +	for _, tc := range cases {
 +		t.Run(tc.name, func(t *testing.T) {
-+			pod := statusTestPod("main")
-+			pod.Status.ContainerStatuses = []v1.ContainerStatus{waitingStatus("main")}
++			pod := &v1.Pod{
++				ObjectMeta: metav1.ObjectMeta{Name: "ip-pod", Namespace: testNamespace, UID: k8sTypes.UID("ip-uid")},
++				Spec:       v1.PodSpec{Containers: []v1.Container{{Name: "main", Image: "busybox"}}},
++			}
++			pod.Status.ContainerStatuses = []v1.ContainerStatus{
++				{Name: "main", State: v1.ContainerState{Waiting: &v1.ContainerStateWaiting{Reason: "ContainerCreating"}}},
++			}
 +			pod.Status.PodIP = "10.0.0.1"
 +			pod.Status.HostIP = "10.0.0.1"
 +			pod.Status.PodIPs = []v1.PodIP{{IP: "10.0.0.1"}}
@@ -109,7 +116,7 @@ index 0000000..d41c662
 +				PodUID:       string(pod.UID),
 +				PodIP:        tc.podIP,
 +				PodIPs:       tc.podIPs,
-+				Containers:   []v1.ContainerStatus{runningStatus("main")},
++				Containers:   []v1.ContainerStatus{{Name: "main", State: v1.ContainerState{Running: &v1.ContainerStateRunning{}}}},
 +			}}
 +			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 +				require.NoError(t, json.NewEncoder(w).Encode(remote))

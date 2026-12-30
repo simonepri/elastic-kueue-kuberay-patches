@@ -8,10 +8,10 @@ Initial pending elastic workloads can retain stale minimum counts when the job c
 Synchronize first-admission minimums with the job and cap readmission minimums at the current count. Upstream handles admitted and replacement scale-down. Enable this behavior with ElasticJobsViaWorkloadSlicesMinCountSync.
 ---
 diff --git a/pkg/features/kube_features.go b/pkg/features/kube_features.go
-index 2e751805..f68a2252 100644
+index 0f077b832..f5449247b 100644
 --- a/pkg/features/kube_features.go
 +++ b/pkg/features/kube_features.go
-@@ -28,6 +28,9 @@ import (
+@@ -30,6 +30,9 @@ import (
  )
  
  const (
@@ -21,7 +21,7 @@ index 2e751805..f68a2252 100644
  	// owner: @trasc
  	// kep: https://github.com/kubernetes-sigs/kueue/tree/main/keps/420-partial-admission
  	//
-@@ -1141,6 +1144,7 @@ func init() {
+@@ -1143,6 +1146,7 @@ func init() {
  // older configs fail validation merely because they disabled TAS or failed-node
  // replacement.
  var defaultFeatureGateDependencies = map[featuregate.Feature][]featuregate.Feature{
@@ -29,7 +29,7 @@ index 2e751805..f68a2252 100644
  	TASResidualPodAccounting:                            {TopologyAwareScheduling},
  	DQOLocalCapacityProvider:                            {DynamicQuotaOrchestration},
  	TASFailedNodeReplacement:                            {TopologyAwareScheduling},
-@@ -1189,6 +1193,7 @@ var defaultFeatureGateDependencies = map[featuregate.Feature][]featuregate.Featu
+@@ -1191,6 +1195,7 @@ var defaultFeatureGateDependencies = map[featuregate.Feature][]featuregate.Featu
  // Entries are separated from each other with blank lines to avoid sweeping gofmt changes
  // when adding or removing one entry.
  var defaultVersionedFeatureGates = map[featuregate.Feature]featuregate.VersionedSpecs{
@@ -39,7 +39,7 @@ index 2e751805..f68a2252 100644
  		{Version: version.MustParse("0.5"), Default: true, PreRelease: featuregate.Beta},
 diff --git a/pkg/workloadslicing/initial_min_counts.go b/pkg/workloadslicing/initial_min_counts.go
 new file mode 100644
-index 00000000..b882d8dd
+index 000000000..b882d8ddf
 --- /dev/null
 +++ b/pkg/workloadslicing/initial_min_counts.go
 @@ -0,0 +1,50 @@
@@ -94,7 +94,7 @@ index 00000000..b882d8dd
 +	}
 +}
 diff --git a/pkg/workloadslicing/manager.go b/pkg/workloadslicing/manager.go
-index 96571fed..e3cb6cb1 100644
+index 96571fed0..e3cb6cb1a 100644
 --- a/pkg/workloadslicing/manager.go
 +++ b/pkg/workloadslicing/manager.go
 @@ -84,7 +84,7 @@ func (r *Manager) EnsureWorkloadSlices(
@@ -122,10 +122,10 @@ index 96571fed..e3cb6cb1 100644
  			return nil, fmt.Errorf("failed to update workload's pod set counts: %w", err)
  		}
 diff --git a/pkg/features/kube_features_test.go b/pkg/features/kube_features_test.go
-index 1b3ca19a..1d3f3098 100644
+index 8a862d104..706de8e8e 100644
 --- a/pkg/features/kube_features_test.go
 +++ b/pkg/features/kube_features_test.go
-@@ -272,6 +272,17 @@ func TestFeatureGateDependencies(t *testing.T) {
+@@ -320,6 +320,17 @@ func TestFeatureGateDependencies(t *testing.T) {
  		wantEnabled map[featuregate.Feature]bool
  		wantErr     error
  	}{
@@ -144,10 +144,10 @@ index 1b3ca19a..1d3f3098 100644
  		// is enabled, so the registry has to reject the combination rather than silently
  		// ignoring the anchor. Now that the anchor defaults to enabled, the dependency
 diff --git a/pkg/webhooks/workload_webhook_test.go b/pkg/webhooks/workload_webhook_test.go
-index 68eceb7a..57ec887f 100644
+index 593ae2717..51786b1a6 100644
 --- a/pkg/webhooks/workload_webhook_test.go
 +++ b/pkg/webhooks/workload_webhook_test.go
-@@ -2056,6 +2056,7 @@ func TestValidateWorkloadUpdateScaleDownMinCount(t *testing.T) {
+@@ -2187,6 +2187,7 @@ func TestValidateWorkloadUpdateScaleDownMinCount(t *testing.T) {
  		newCount              int32
  		newMinCount           *int32
  		disablePartialScaleUp bool
@@ -155,7 +155,7 @@ index 68eceb7a..57ec887f 100644
  		nonElastic            bool
  		quotaReservedOnly     bool
  		changeTemplate        bool
-@@ -2071,6 +2072,20 @@ func TestValidateWorkloadUpdateScaleDownMinCount(t *testing.T) {
+@@ -2202,6 +2203,20 @@ func TestValidateWorkloadUpdateScaleDownMinCount(t *testing.T) {
  			newCount:    0,
  			newMinCount: new(int32(0)),
  		},
@@ -176,7 +176,7 @@ index 68eceb7a..57ec887f 100644
  		"reject changing the minimum without scaling down": {
  			oldMinCount:   new(int32(4)),
  			newCount:      4,
-@@ -2101,6 +2116,9 @@ func TestValidateWorkloadUpdateScaleDownMinCount(t *testing.T) {
+@@ -2232,6 +2247,9 @@ func TestValidateWorkloadUpdateScaleDownMinCount(t *testing.T) {
  			changeTemplate: true,
  			wantImmutable:  true,
  		},
@@ -186,7 +186,7 @@ index 68eceb7a..57ec887f 100644
  		"reject capping a stored minimum with partial scale-up disabled": {
  			oldMinCount:           new(int32(4)),
  			newCount:              1,
-@@ -2126,8 +2144,8 @@ func TestValidateWorkloadUpdateScaleDownMinCount(t *testing.T) {
+@@ -2257,8 +2275,8 @@ func TestValidateWorkloadUpdateScaleDownMinCount(t *testing.T) {
  	for name, tc := range testCases {
  		t.Run(name, func(t *testing.T) {
  			features.SetFeatureGatesDuringTest(t, map[featuregate.Feature]bool{
@@ -198,22 +198,20 @@ index 68eceb7a..57ec887f 100644
  			now := time.Now()
  			workloadBuilder := utiltestingapi.MakeWorkload(testWorkloadName, testWorkloadNamespace).
 diff --git a/pkg/workload/podsetscounts_test.go b/pkg/workload/podsetscounts_test.go
-index 6dc766b4..e51b159f 100644
+index 67a6bbff3..837ca445d 100644
 --- a/pkg/workload/podsetscounts_test.go
 +++ b/pkg/workload/podsetscounts_test.go
-@@ -377,6 +377,22 @@ func TestApplyPodSetCounts(t *testing.T) {
+@@ -351,6 +351,20 @@ func TestApplyPodSetCounts(t *testing.T) {
  				},
  			},
  		},
 +		"preserve minimums on growth and unchanged pod sets": {
-+			args: args{
-+				wl: elasticWorkload.Clone().PodSets(
-+					kueue.PodSet{Name: "grow", Count: 4, MinCount: new(int32(2))},
-+					kueue.PodSet{Name: "no-min", Count: 4},
-+					kueue.PodSet{Name: "unchanged", Count: 4, MinCount: new(int32(4))},
-+				).Obj(),
-+				counts: PodSetsCounts{"grow": 6, "no-min": 1, "unknown": 1},
-+			},
++			wl: elasticWorkload.Clone().PodSets(
++				kueue.PodSet{Name: "grow", Count: 4, MinCount: new(int32(2))},
++				kueue.PodSet{Name: "no-min", Count: 4},
++				kueue.PodSet{Name: "unchanged", Count: 4, MinCount: new(int32(4))},
++			).Obj(),
++			counts:         PodSetsCounts{"grow": 6, "no-min": 1, "unknown": 1},
 +			partialScaleUp: true,
 +			want: elasticWorkload.Clone().PodSets(
 +				kueue.PodSet{Name: "grow", Count: 6, MinCount: new(int32(2))},
@@ -222,11 +220,11 @@ index 6dc766b4..e51b159f 100644
 +			).Obj(),
 +		},
  		"cap minimums only when necessary": {
- 			args: args{
- 				wl: elasticWorkload.Clone().PodSets(
+ 			wl: elasticWorkload.Clone().PodSets(
+ 				kueue.PodSet{Name: "shrink-below-min", Count: 4, MinCount: new(int32(4))},
 diff --git a/pkg/workloadslicing/initial_min_counts_gate_test.go b/pkg/workloadslicing/initial_min_counts_gate_test.go
 new file mode 100644
-index 00000000..4e0f3832
+index 000000000..4e0f38329
 --- /dev/null
 +++ b/pkg/workloadslicing/initial_min_counts_gate_test.go
 @@ -0,0 +1,60 @@
@@ -291,7 +289,7 @@ index 00000000..4e0f3832
 +	}
 +}
 diff --git a/pkg/workloadslicing/workloadslicing_test.go b/pkg/workloadslicing/workloadslicing_test.go
-index a3385f50..bdf2a8fc 100644
+index a3385f50f..bdf2a8fcd 100644
 --- a/pkg/workloadslicing/workloadslicing_test.go
 +++ b/pkg/workloadslicing/workloadslicing_test.go
 @@ -38,6 +38,7 @@ import (
@@ -510,7 +508,7 @@ index a3385f50..bdf2a8fc 100644
  	now := time.Now()
  	fakeClock := testingclock.NewFakeClock(now)
 diff --git a/test/integration/singlecluster/controller/jobs/raycluster/raycluster_controller_partial_scaleup_test.go b/test/integration/singlecluster/controller/jobs/raycluster/raycluster_controller_partial_scaleup_test.go
-index 7bf2be91..51de8846 100644
+index 7bf2be911..51de88466 100644
 --- a/test/integration/singlecluster/controller/jobs/raycluster/raycluster_controller_partial_scaleup_test.go
 +++ b/test/integration/singlecluster/controller/jobs/raycluster/raycluster_controller_partial_scaleup_test.go
 @@ -23,6 +23,7 @@ import (

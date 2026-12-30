@@ -8,7 +8,7 @@ When Kueue admits multi-slice elastic workloads on dynamic capacity, long-lived 
 Strip per-attempt Karpenter node selectors and anti-theft tolerations from elastic job pod templates via deferKarpenterPlacementToPods so subsequent slices do not inherit stale placement. In ElasticJobUngater, inject admission check tolerations onto gated elastic pods before releasing their scheduling gates when KarpenterAdmissionCheck is enabled.
 ---
 diff --git a/pkg/controller/elasticjobs/elastic_job_ungater.go b/pkg/controller/elasticjobs/elastic_job_ungater.go
-index 76318943..b2612c68 100644
+index 76318943b..b2612c685 100644
 --- a/pkg/controller/elasticjobs/elastic_job_ungater.go
 +++ b/pkg/controller/elasticjobs/elastic_job_ungater.go
 @@ -206,6 +206,7 @@ func (r *elasticJobUngater) Reconcile(ctx context.Context, req reconcile.Request
@@ -67,7 +67,7 @@ index 76318943..b2612c68 100644
  	}
 diff --git a/pkg/controller/jobframework/karpenter_placement.go b/pkg/controller/jobframework/karpenter_placement.go
 new file mode 100644
-index 00000000..42845344
+index 000000000..428453449
 --- /dev/null
 +++ b/pkg/controller/jobframework/karpenter_placement.go
 @@ -0,0 +1,68 @@
@@ -140,10 +140,10 @@ index 00000000..42845344
 +	}
 +}
 diff --git a/pkg/controller/jobframework/reconciler.go b/pkg/controller/jobframework/reconciler.go
-index d65e7239..cca73d8d 100644
+index f1e5a942e..88e87bb0b 100644
 --- a/pkg/controller/jobframework/reconciler.go
 +++ b/pkg/controller/jobframework/reconciler.go
-@@ -2015,6 +2015,7 @@ func expectedRunningPodSets(ctx context.Context, c client.Client, wl *kueue.Work
+@@ -2027,6 +2027,7 @@ func expectedRunningPodSets(ctx context.Context, c client.Client, wl *kueue.Work
  	infoMap := slices.ToRefMap(info, func(psi *podset.PodSetInfo) kueue.PodSetReference { return psi.Name })
  	runningPodSets := wl.Spec.DeepCopy().PodSets
  	canBePartiallyAdmitted := workload.CanBePartiallyAdmitted(wl)
@@ -151,7 +151,7 @@ index d65e7239..cca73d8d 100644
  	for i := range runningPodSets {
  		ps := &runningPodSets[i]
  		psi, found := infoMap[ps.Name]
-@@ -2132,6 +2133,7 @@ func (r *JobReconciler) startJob(ctx context.Context, job GenericJob, object cli
+@@ -2144,6 +2145,7 @@ func (r *JobReconciler) startJob(ctx context.Context, job GenericJob, object cli
  	if err != nil {
  		return err
  	}
@@ -160,7 +160,7 @@ index d65e7239..cca73d8d 100644
  		if err := deferAdmissionCheckNodeSelectorsToPods(ctx, r.client, wl, info); err != nil {
  			return err
 diff --git a/pkg/controller/elasticjobs/elastic_job_ungater_test.go b/pkg/controller/elasticjobs/elastic_job_ungater_test.go
-index ca126605..e22d997c 100644
+index ca1266053..e22d997cc 100644
 --- a/pkg/controller/elasticjobs/elastic_job_ungater_test.go
 +++ b/pkg/controller/elasticjobs/elastic_job_ungater_test.go
 @@ -102,8 +102,13 @@ func makeElasticPodForPodSet(name string, podSet kueue.PodSetReference) *testing
@@ -236,7 +236,7 @@ index ca126605..e22d997c 100644
  			// the active slice has no ProvisioningRequest PodSetUpdates.
 diff --git a/pkg/controller/jobframework/karpenter_placement_test.go b/pkg/controller/jobframework/karpenter_placement_test.go
 new file mode 100644
-index 00000000..f3d97188
+index 000000000..f3d971887
 --- /dev/null
 +++ b/pkg/controller/jobframework/karpenter_placement_test.go
 @@ -0,0 +1,74 @@
@@ -316,7 +316,7 @@ index 00000000..f3d97188
 +}
 diff --git a/test/integration/singlecluster/controller/jobs/raycluster/raycluster_controller_check_tolerations_test.go b/test/integration/singlecluster/controller/jobs/raycluster/raycluster_controller_check_tolerations_test.go
 new file mode 100644
-index 00000000..9d21bf6d
+index 000000000..9d21bf6df
 --- /dev/null
 +++ b/test/integration/singlecluster/controller/jobs/raycluster/raycluster_controller_check_tolerations_test.go
 @@ -0,0 +1,114 @@

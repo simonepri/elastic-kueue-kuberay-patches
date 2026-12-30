@@ -8,7 +8,7 @@ Upstream partial preemption refuses Ray worker groups with numOfHosts above one 
 Behind PartialPreemptionExtensions, accept a minimum retained count on a multi-host RayCluster or RayJob worker group when it is a multiple of numOfHosts and the whole replica step gates record the group's step on the Workload, remove whole replicas, and count a shrunk RayCluster or RayJob ready once its head and retained workers are, when the upstream check does not. RayService keeps the upstream rule, since it removes single pods.
 ---
 diff --git a/pkg/controller/jobs/raycluster/common.go b/pkg/controller/jobs/raycluster/common.go
-index 6bb503c..c7f6872 100644
+index 6bb503cdf..c7f687246 100644
 --- a/pkg/controller/jobs/raycluster/common.go
 +++ b/pkg/controller/jobs/raycluster/common.go
 @@ -100,23 +100,51 @@ func effectiveWorkerCount(wgs *rayv1.WorkerGroupSpec) int32 {
@@ -132,7 +132,7 @@ index 6bb503c..c7f6872 100644
  	return allErrors
 diff --git a/pkg/controller/jobs/raycluster/pods_ready_shrunk.go b/pkg/controller/jobs/raycluster/pods_ready_shrunk.go
 new file mode 100644
-index 0000000..027f3a2
+index 000000000..027f3a2ce
 --- /dev/null
 +++ b/pkg/controller/jobs/raycluster/pods_ready_shrunk.go
 @@ -0,0 +1,84 @@
@@ -222,7 +222,7 @@ index 0000000..027f3a2
 +}
 diff --git a/pkg/controller/jobs/raycluster/pods_to_reclaim.go b/pkg/controller/jobs/raycluster/pods_to_reclaim.go
 new file mode 100644
-index 0000000..5a992e6
+index 000000000..5a992e648
 --- /dev/null
 +++ b/pkg/controller/jobs/raycluster/pods_to_reclaim.go
 @@ -0,0 +1,244 @@
@@ -471,7 +471,7 @@ index 0000000..5a992e6
 +	return int32(((int64(target) + int64(step) - 1) / int64(step)) * int64(step))
 +}
 diff --git a/pkg/controller/jobs/raycluster/raycluster_controller.go b/pkg/controller/jobs/raycluster/raycluster_controller.go
-index afcc91c..5dc49a0 100644
+index afcc91ca4..5dc49a02c 100644
 --- a/pkg/controller/jobs/raycluster/raycluster_controller.go
 +++ b/pkg/controller/jobs/raycluster/raycluster_controller.go
 @@ -38,6 +38,7 @@ import (
@@ -518,7 +518,7 @@ index afcc91c..5dc49a0 100644
 +	return PodsToReclaim(ctx, c, &j.Spec, wl, targets)
  }
 diff --git a/pkg/controller/jobs/rayjob/rayjob_controller.go b/pkg/controller/jobs/rayjob/rayjob_controller.go
-index 5a49d17..55eef66 100644
+index 5a49d1732..55eef6610 100644
 --- a/pkg/controller/jobs/rayjob/rayjob_controller.go
 +++ b/pkg/controller/jobs/rayjob/rayjob_controller.go
 @@ -40,6 +40,7 @@ import (
@@ -584,7 +584,7 @@ index 5a49d17..55eef66 100644
  }
 diff --git a/pkg/controller/jobs/raycluster/pods_ready_shrunk_test.go b/pkg/controller/jobs/raycluster/pods_ready_shrunk_test.go
 new file mode 100644
-index 0000000..ef4986d
+index 000000000..ef4986d61
 --- /dev/null
 +++ b/pkg/controller/jobs/raycluster/pods_ready_shrunk_test.go
 @@ -0,0 +1,252 @@
@@ -842,7 +842,7 @@ index 0000000..ef4986d
 +}
 diff --git a/pkg/controller/jobs/raycluster/pods_to_reclaim_test.go b/pkg/controller/jobs/raycluster/pods_to_reclaim_test.go
 new file mode 100644
-index 0000000..65057fe
+index 000000000..65057feb6
 --- /dev/null
 +++ b/pkg/controller/jobs/raycluster/pods_to_reclaim_test.go
 @@ -0,0 +1,391 @@
@@ -1239,7 +1239,7 @@ index 0000000..65057fe
 +}
 diff --git a/pkg/controller/jobs/rayjob/pods_ready_shrunk_test.go b/pkg/controller/jobs/rayjob/pods_ready_shrunk_test.go
 new file mode 100644
-index 0000000..d443712
+index 000000000..d4437127b
 --- /dev/null
 +++ b/pkg/controller/jobs/rayjob/pods_ready_shrunk_test.go
 @@ -0,0 +1,349 @@
@@ -1593,7 +1593,7 @@ index 0000000..d443712
 +	})
 +}
 diff --git a/pkg/controller/jobs/rayservice/rayservice_controller_test.go b/pkg/controller/jobs/rayservice/rayservice_controller_test.go
-index a8f2b0a..c43549e 100644
+index a8f2b0af5..c43549eae 100644
 --- a/pkg/controller/jobs/rayservice/rayservice_controller_test.go
 +++ b/pkg/controller/jobs/rayservice/rayservice_controller_test.go
 @@ -29,6 +29,7 @@ import (
@@ -1670,7 +1670,7 @@ index a8f2b0a..c43549e 100644
 +	}
 +}
 diff --git a/pkg/controller/jobs/rayservice/rayservice_webhook_test.go b/pkg/controller/jobs/rayservice/rayservice_webhook_test.go
-index a196551..3cf8dcf 100644
+index a196551fe..3cf8dcfe5 100644
 --- a/pkg/controller/jobs/rayservice/rayservice_webhook_test.go
 +++ b/pkg/controller/jobs/rayservice/rayservice_webhook_test.go
 @@ -33,6 +33,7 @@ import (
@@ -1732,7 +1732,7 @@ index a196551..3cf8dcf 100644
 +}
 diff --git a/test/integration/singlecluster/controller/jobs/raycluster/raycluster_controller_partial_preemption_extensions_test.go b/test/integration/singlecluster/controller/jobs/raycluster/raycluster_controller_partial_preemption_extensions_test.go
 new file mode 100644
-index 0000000..4b1220c
+index 000000000..4b1220c1c
 --- /dev/null
 +++ b/test/integration/singlecluster/controller/jobs/raycluster/raycluster_controller_partial_preemption_extensions_test.go
 @@ -0,0 +1,236 @@
@@ -1974,7 +1974,7 @@ index 0000000..4b1220c
 +})
 diff --git a/test/integration/singlecluster/controller/jobs/rayjob/rayjob_controller_partial_preemption_ready_test.go b/test/integration/singlecluster/controller/jobs/rayjob/rayjob_controller_partial_preemption_ready_test.go
 new file mode 100644
-index 0000000..d327b89
+index 000000000..d327b899c
 --- /dev/null
 +++ b/test/integration/singlecluster/controller/jobs/rayjob/rayjob_controller_partial_preemption_ready_test.go
 @@ -0,0 +1,253 @@

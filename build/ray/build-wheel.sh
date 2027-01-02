@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Build the patched Ray wheel for one CPU architecture: compile the patched raylet and gcs_server, then graft them
 # and the patched Python files onto the stock PyPI wheel. Reads RAY_UPSTREAM, RAY_PATCH_VERSION and RAY_PYTHON from
-# the environment (mise.toml sets them); RAY_WHEEL_ARCH, RAY_WHEEL_WORKDIR and RAY_WHEEL_OUT tune it.
+# the environment (mise.toml sets them); RAY_WHEEL_ARCH, RAY_WHEEL_WORKDIR and RAY_WHEEL_OUT tune it, and
+# RAY_CPP_TESTS=1 also runs the C++ tests of the patches.
 # Releases are immutable once published, so the release workflow uploads these wheels to a draft release and
 # publishes it afterwards; nothing can be attached to a published release.
 
@@ -44,6 +45,10 @@ if [ ! -f "$src/.git/applied-patches" ] || [ "$(cat "$src/.git/applied-patches")
 fi
 
 # 2. The two patched C++ binaries.
+cpp_tests=""
+if [ "${RAY_CPP_TESTS:-0}" = 1 ]; then
+  cpp_tests="$(sed -n 's|^+++ b/\(src/.*_test\.cc\)$|\1|p' "$repo"/patches/ray/*.patch | sort -u)"
+fi
 bins="$work/bin-$arch"
 rm -rf "$bins"
 mkdir -p "$bins" "$work/cache-$arch"
@@ -51,7 +56,7 @@ image="$(sed -n "s|^FROM quay.io/pypa/manylinux2014_\${HOSTTYPE}:\(.*\)|quay.io/
     "$src/ci/docker/manylinux.Dockerfile")"
 [ -n "$image" ] || { echo "no manylinux image in $src/ci/docker/manylinux.Dockerfile" >&2; exit 1; }
 docker build --build-arg "BASE_IMAGE=$image" -f "$here/Wheel-builder.Dockerfile" -t "ray-wheel-builder-$arch" "$here"
-docker run --rm --user "$(id -u):$(id -g)" -e HOME=/tmp/home -e USER=builder \
+docker run --rm --user "$(id -u):$(id -g)" -e HOME=/tmp/home -e USER=builder -e CPP_TESTS="$cpp_tests" \
     -v "$src:/ray" -v "$work/cache-$arch:/cache" -v "$bins:/out" -v "$here:/wheel:ro" \
     -w /ray "ray-wheel-builder-$arch" bash /wheel/build-binaries.sh /ray /cache /out
 

@@ -78,6 +78,8 @@ if verb == "get":
             print("\n".join("node/reservation-claim" + str(i) for i in range(3)))
         else:
             taints = [] if handed_over else [taint]
+            if len(started) < 3:
+                taints = [*taints, {"key": "example.com/starting"}]
             print(json.dumps({"items": [{"spec": {"taints": taints}}] * 3}))
     elif kind == "pods":
         pods = [
@@ -94,7 +96,8 @@ if verb == "get":
         refused = {
             "type": "PodScheduled",
             "status": "False",
-            "message": "untolerated taint {karpenter.sh/claimed-by: gang}",
+            "message": "0/5 nodes are available: 2 node(s) didn't match Pod's node "
+            "affinity/selector, 3 node(s) had untolerated taint(s).",
         }
         print(json.dumps({"spec": {}, "status": {"conditions": [refused]}}))
     elif kind == "workloads,pods":

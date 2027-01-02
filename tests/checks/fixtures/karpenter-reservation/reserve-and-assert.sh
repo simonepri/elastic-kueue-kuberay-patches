@@ -67,14 +67,17 @@ for nc in $names; do
       "kubernetes.io/hostname":$name, "kubernetes.io/os":"linux", "example.com/reservation-test":$ns
     })}, spec:{taints:(.spec.taints + [{key:"example.com/starting", effect:"NoSchedule"}])}
   }' | kubectl create -f -
-  # Advertise the instance's CPU capacity, leaving room for Kind's DaemonSets.
-  kubectl patch node "$node" --subresource=status --type=merge -p '{"status":{"capacity":{"cpu":"1","memory":"1Gi","pods":"10"},"allocatable":{"cpu":"1","memory":"1Gi","pods":"10"},"conditions":[{"type":"Ready","status":"True","reason":"KubeletReady","message":"simulated kubelet"}]}}'
+  # Room for one worker and Kind's DaemonSets, so each worker needs its own machine.
+  kubectl patch node "$node" --subresource=status --type=merge -p '{"status":{"capacity":{"cpu":"1","memory":"1Gi","pods":"10"},"allocatable":{"cpu":"400m","memory":"1Gi","pods":"10"},"conditions":[{"type":"Ready","status":"True","reason":"KubeletReady","message":"simulated kubelet"}]}}'
   kubectl patch nodeclaim "$nc" --subresource=status --type=merge -p "$(jq -nc --arg node "$node" '{status:{nodeName:$node,conditions:[{type:"Launched",status:"True",reason:"Launched",message:"",lastTransitionTime:"2026-01-01T00:00:00Z"},{type:"Registered",status:"True",reason:"Registered",message:"",lastTransitionTime:"2026-01-01T00:00:00Z"}]}}')"
 done
 jq -nc --arg ns "$NS" '{apiVersion:"v1",kind:"Pod",metadata:{name:"rogue"},spec:{nodeSelector:{"example.com/reservation-test":$ns},tolerations:[{key:"example.com/starting",operator:"Exists"}],containers:[{name:"rogue",image:"busybox:latest",command:["sleep","300"]}]}}' | kubectl -n "$NS" create -f -
+# The scheduler does not name the taint, so first check that claimed-by is the only one the rogue pod does not tolerate.
+wait_until 30 "claimed-by is the only other taint of the machines" '
+  (.items | length) == 3 and all(.items[]; ([.spec.taints[].key] | sort) == ["example.com/starting", "karpenter.sh/claimed-by"])' get nodes -l "$test_nodes"
 wait_until 30 "the claimed-by taint refuses the rogue pod" '
   (.spec.nodeName // "") == "" and
-  any(.status.conditions[]?; .type == "PodScheduled" and .status == "False" and (.message | contains("karpenter.sh/claimed-by")))' -n "$NS" get pod rogue
+  any(.status.conditions[]?; .type == "PodScheduled" and .status == "False" and (.message | contains("3 node(s) had untolerated taint")))' -n "$NS" get pod rogue
 kubectl -n "$NS" delete pod rogue --force --grace-period=0 --timeout=10s >/dev/null
 for nc in $names; do
   kubectl taint node "reservation-$nc" example.com/starting:NoSchedule-

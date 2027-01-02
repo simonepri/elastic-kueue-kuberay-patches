@@ -1,0 +1,37 @@
+apiVersion: chainsaw.kyverno.io/v1alpha1
+kind: Test
+metadata:
+  name: 04-karpenter-reservation
+spec:
+  concurrent: false
+  description: >
+    A gang reserves quota before any Karpenter nodes exist and is admitted once its three packed
+    NodeClaims are launched. The claimed-by taint keeps a rogue pod off the nodes, the real
+    kube-scheduler binds the gang to them, and the check then hands the machines over.
+    A second gang times out and uses a reserved flavor with a queue-wide check.
+    NodeClaims and kubelet status are simulated; provisioning never needs a cloud account.
+  steps:
+    - name: setup
+      try:
+        - apply:
+            file: 00-queues.yaml
+    - name: submit-cold-gang
+      try:
+        - apply:
+            file: 01-job.yaml
+    - name: launch-claims-and-verify-pod-binding-and-hand-over
+      try:
+        - script:
+            timeout: 120s
+            env:
+              - name: NS
+                value: ($namespace)
+            content: ./reserve-and-assert.sh
+    - name: launch-timeout-falls-back-to-reserved
+      try:
+        - script:
+            timeout: 90s
+            env:
+              - name: NS
+                value: ($namespace)
+            content: ./fallback-and-assert.sh

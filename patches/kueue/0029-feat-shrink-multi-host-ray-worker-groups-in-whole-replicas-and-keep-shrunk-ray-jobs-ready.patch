@@ -1,12 +1,48 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Simone Primarosa <simone.primarosa@gmail.com>
-Date: Mon, 14 Dec 2026 12:00:00 +0100
+Date: Mon, 1 Jan 2024 00:00:00 +0000
 Subject: [PATCH] feat: shrink multi-host Ray worker groups in whole replicas and keep shrunk Ray jobs ready
 
 Upstream partial preemption refuses Ray worker groups with numOfHosts above one and removes single pods, which would break a multi-host replica. Upstream Ray readiness expects every pod in the spec to run, but the pods above a retained count stay gated after a shrink, so a Ray job whose readiness is computed then reads as not ready and waitForPodsReady can evict it.
 
-Behind PartialPreemptionExtensions, accept a minimum retained count on a multi-host RayCluster or RayJob worker group when it is a multiple of numOfHosts and the whole replica step gates record the group's step on the Workload, remove whole replicas, and count a shrunk RayCluster or RayJob ready once its head and retained workers are, when the upstream check does not. RayService keeps the upstream rule, since it removes single pods.
+Behind PartialPreemptionExtensions, accept a minimum retained count on a multi-host RayCluster or RayJob worker group when it is a multiple of numOfHosts and the whole replica step gates record the group's step on the Workload, remove whole replicas, those mostly outside the kept topology domains first, and count a shrunk RayCluster or RayJob ready once its head and retained workers are, when the upstream check does not. RayService keeps the upstream rule, since it removes single pods.
 ---
+diff --git a/pkg/controller/jobframework/partial_preemption.go b/pkg/controller/jobframework/partial_preemption.go
+index 0f36528d2..c5a75d018 100644
+--- a/pkg/controller/jobframework/partial_preemption.go
++++ b/pkg/controller/jobframework/partial_preemption.go
+@@ -192,10 +192,18 @@ func PodsAboveTargets(ctx context.Context, c client.Client, wl *kueue.Workload,
+ // target Pods of the assignment (see TruncateAssignment), which the scheduler simulated. The last
+ // Pods take the kept slots first. It keeps the order of pods otherwise.
+ func SortOutsideKeptDomainsFirst(wl *kueue.Workload, pods []*corev1.Pod, targets map[kueue.PodSetReference]int32) {
++	outside := PodsOutsideKeptDomains(wl, pods, targets)
++	slices.SortStableFunc(pods, func(a, b *corev1.Pod) int {
++		return cmputil.CompareBool(!outside.Has(a), !outside.Has(b))
++	})
++}
++
++// PodsOutsideKeptDomains returns the Pods that SortOutsideKeptDomainsFirst moves to the front.
++func PodsOutsideKeptDomains(wl *kueue.Workload, pods []*corev1.Pod, targets map[kueue.PodSetReference]int32) sets.Set[*corev1.Pod] {
++	outside := sets.New[*corev1.Pod]()
+ 	if wl.Status.Admission == nil {
+-		return
++		return outside
+ 	}
+-	outside := sets.New[*corev1.Pod]()
+ 	for _, psa := range wl.Status.Admission.PodSetAssignments {
+ 		target, ok := targets[psa.Name]
+ 		if !ok || psa.TopologyAssignment == nil {
+@@ -217,9 +225,7 @@ func SortOutsideKeptDomainsFirst(wl *kueue.Workload, pods []*corev1.Pod, targets
+ 			}
+ 		}
+ 	}
+-	slices.SortStableFunc(pods, func(a, b *corev1.Pod) int {
+-		return cmputil.CompareBool(!outside.Has(a), !outside.Has(b))
+-	})
++	return outside
+ }
+ 
+ // compareForEviction orders Pods so that the ones to evict first come first.
 diff --git a/pkg/controller/jobs/raycluster/common.go b/pkg/controller/jobs/raycluster/common.go
 index 6bb503cdf..c7f687246 100644
 --- a/pkg/controller/jobs/raycluster/common.go
@@ -222,10 +258,10 @@ index 000000000..027f3a2ce
 +}
 diff --git a/pkg/controller/jobs/raycluster/pods_to_reclaim.go b/pkg/controller/jobs/raycluster/pods_to_reclaim.go
 new file mode 100644
-index 000000000..5a992e648
+index 000000000..60a9c34a6
 --- /dev/null
 +++ b/pkg/controller/jobs/raycluster/pods_to_reclaim.go
-@@ -0,0 +1,244 @@
+@@ -0,0 +1,253 @@
 +/*
 +Copyright The Kubernetes Authors.
 +
@@ -255,6 +291,7 @@ index 000000000..5a992e648
 +	rayv1 "github.com/ray-project/kuberay/ray-operator/apis/ray/v1"
 +	rayutils "github.com/ray-project/kuberay/ray-operator/controllers/ray/utils"
 +	corev1 "k8s.io/api/core/v1"
++	"k8s.io/apimachinery/pkg/util/sets"
 +	"sigs.k8s.io/controller-runtime/pkg/client"
 +
 +	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
@@ -268,7 +305,8 @@ index 000000000..5a992e648
 +// PodsToReclaim returns the running Pods to evict so each PodSet shrinks to its target.
 +// Under PartialPreemptionExtensions, multi-host worker groups (numOfHosts > 1) are evicted
 +// as whole replicas grouped by ray.io/worker-group-replica-name in upstream eviction order
-+// (unscheduled first, lowest deletion cost, newest, then name), rounding non-multiple
++// (most pods outside the topology domains that the shrink keeps, unscheduled, lowest
++// deletion cost, newest, then name), rounding non-multiple
 +// targets up so partial replicas are never left behind. Single-host groups and gate-off
 +// calls delegate directly to jobframework.PodsAboveTargets.
 +func PodsToReclaim(ctx context.Context, c client.Client, spec *rayv1.RayClusterSpec, wl *kueue.Workload, targets map[kueue.PodSetReference]int32) ([]*corev1.Pod, error) {
@@ -326,6 +364,7 @@ index 000000000..5a992e648
 +type replicaGroup struct {
 +	pods         []*corev1.Pod
 +	complete     bool
++	outside      int32
 +	allScheduled bool
 +	deletionCost int32
 +	newest       time.Time
@@ -363,7 +402,9 @@ index 000000000..5a992e648
 +		if remaining <= effectiveTarget {
 +			continue
 +		}
-+		groups := groupPodsByReplica(live, hosts)
++		slices.SortFunc(live, comparePodForEviction)
++		outside := jobframework.PodsOutsideKeptDomains(wl, live, map[kueue.PodSetReference]int32{ps: effectiveTarget})
++		groups := groupPodsByReplica(live, hosts, outside)
 +		slices.SortFunc(groups, compareReplicaForEviction)
 +		for _, g := range groups {
 +			if remaining <= effectiveTarget {
@@ -391,7 +432,7 @@ index 000000000..5a992e648
 +
 +// groupPodsByReplica groups live Pods of a multi-host PodSet by their KubeRay replica name
 +// and computes the aggregate eviction-ordering attributes for each replica.
-+func groupPodsByReplica(live []*corev1.Pod, hosts int32) []replicaGroup {
++func groupPodsByReplica(live []*corev1.Pod, hosts int32, outside sets.Set[*corev1.Pod]) []replicaGroup {
 +	byKey := make(map[string][]*corev1.Pod)
 +	for _, p := range live {
 +		key := workerReplicaKey(p)
@@ -409,6 +450,9 @@ index 000000000..5a992e648
 +			minName:      grpPods[0].Name,
 +		}
 +		for _, p := range grpPods {
++			if outside.Has(p) {
++				g.outside++
++			}
 +			if !utilpod.IsScheduled(p) {
 +				g.allScheduled = false
 +			}
@@ -428,11 +472,12 @@ index 000000000..5a992e648
 +}
 +
 +// compareReplicaForEviction orders replicas so the ones to evict first come first:
-+// incomplete replicas (already missing a host), then unscheduled replicas, then lowest
-+// deletion cost, then newest, then lowest Pod name.
++// incomplete replicas (already missing a host), then the ones with the most Pods outside
++// the kept topology domains, then unscheduled replicas, then lowest deletion cost, then newest, then lowest Pod name.
 +func compareReplicaForEviction(a, b replicaGroup) int {
 +	return cmp.Or(
 +		cmputil.CompareBool(a.complete, b.complete),
++		cmp.Compare(b.outside, a.outside),
 +		cmputil.CompareBool(a.allScheduled, b.allScheduled),
 +		cmp.Compare(a.deletionCost, b.deletionCost),
 +		b.newest.Compare(a.newest),
@@ -842,10 +887,10 @@ index 000000000..ef4986d61
 +}
 diff --git a/pkg/controller/jobs/raycluster/pods_to_reclaim_test.go b/pkg/controller/jobs/raycluster/pods_to_reclaim_test.go
 new file mode 100644
-index 000000000..65057feb6
+index 000000000..c009d4f91
 --- /dev/null
 +++ b/pkg/controller/jobs/raycluster/pods_to_reclaim_test.go
-@@ -0,0 +1,391 @@
+@@ -0,0 +1,412 @@
 +/*
 +Copyright The Kubernetes Authors.
 +
@@ -965,6 +1010,27 @@ index 000000000..65057feb6
 +			pods:       threeReplicas(),
 +			targets:    map[kueue.PodSetReference]int32{workers: 3},
 +			want:       []string{"r2-h0", "r2-h1"},
++		},
++		"numOfHosts 2, the replica outside the kept topology domains goes before a newer one": {
++			extensions: true,
++			cluster:    makeCluster(2),
++			wl: (&utiltestingapi.WorkloadWrapper{Workload: *wl.DeepCopy()}).ReserveQuotaAt(utiltestingapi.MakeAdmission("cq").PodSets(
++				utiltestingapi.MakePodSetAssignment(workers).Count(6).TopologyAssignment(
++					utiltestingapi.MakeTopologyAssignment([]string{corev1.LabelHostname}).Domains(
++						utiltestingapi.MakeTopologyDomainAssignment([]string{"n1"}, 4).Obj(),
++						utiltestingapi.MakeTopologyDomainAssignment([]string{"n2"}, 2).Obj(),
++					).Obj()).Obj(),
++			).Obj(), now).Obj(),
++			pods: []*corev1.Pod{
++				replicaPod("r0-h0", "r0", 3*time.Hour).NodeSelector(corev1.LabelHostname, "n2").Obj(),
++				replicaPod("r0-h1", "r0", 3*time.Hour).NodeSelector(corev1.LabelHostname, "n2").Obj(),
++				replicaPod("r1-h0", "r1", 2*time.Hour).NodeSelector(corev1.LabelHostname, "n1").Obj(),
++				replicaPod("r1-h1", "r1", 2*time.Hour).NodeSelector(corev1.LabelHostname, "n1").Obj(),
++				replicaPod("r2-h0", "r2", 1*time.Hour).NodeSelector(corev1.LabelHostname, "n1").Obj(),
++				replicaPod("r2-h1", "r2", 1*time.Hour).NodeSelector(corev1.LabelHostname, "n1").Obj(),
++			},
++			targets: map[kueue.PodSetReference]int32{workers: 4},
++			want:    []string{"r0-h0", "r0-h1"},
 +		},
 +		"numOfHosts 2, 3 replicas, retained 5 removes nothing": {
 +			extensions: true,
@@ -1732,10 +1798,10 @@ index a196551fe..3cf8dcfe5 100644
 +}
 diff --git a/test/integration/singlecluster/controller/jobs/raycluster/raycluster_controller_partial_preemption_extensions_test.go b/test/integration/singlecluster/controller/jobs/raycluster/raycluster_controller_partial_preemption_extensions_test.go
 new file mode 100644
-index 000000000..4b1220c1c
+index 000000000..117ea9d63
 --- /dev/null
 +++ b/test/integration/singlecluster/controller/jobs/raycluster/raycluster_controller_partial_preemption_extensions_test.go
-@@ -0,0 +1,236 @@
+@@ -0,0 +1,240 @@
 +/*
 +Copyright The Kubernetes Authors.
 +
@@ -1940,6 +2006,10 @@ index 000000000..4b1220c1c
 +					markPodReady(fmt.Sprintf("victim-w-r%d-h%d", r, h))
 +				}
 +			}
++		})
++
++		ginkgo.By("holding the queue, so that the job cannot grow back", func() {
++			behavioral.SetClusterQueueStopPolicy(ctx, k8sClient, clusterQueue, kueue.Hold)
 +		})
 +
 +		ginkgo.By("shrinking to retainedCount=4 and verifying a single whole replica is evicted", func() {

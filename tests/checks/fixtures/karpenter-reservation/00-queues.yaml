@@ -1,7 +1,7 @@
 apiVersion: karpenter.sh/v1
 kind: NodePool
 metadata:
-  name: delayed-tas-pool
+  name: reservation-pool
 spec:
   template:
     spec:
@@ -18,35 +18,25 @@ spec:
           values: ["1"]
 ---
 apiVersion: kueue.x-k8s.io/v1beta2
-kind: Topology
+kind: ResourceFlavor
 metadata:
-  name: delayed-tas
+  name: reservation-karpenter
 spec:
-  levels:
-    - nodeLabel: kubernetes.io/hostname
+  nodeLabels:
+    karpenter.sh/nodepool: reservation-pool
 ---
 apiVersion: kueue.x-k8s.io/v1beta2
 kind: ResourceFlavor
 metadata:
-  name: delayed-tas-karpenter
+  name: reservation-reserved
 spec:
   nodeLabels:
-    karpenter.sh/nodepool: delayed-tas-pool
-  topologyName: delayed-tas
----
-apiVersion: kueue.x-k8s.io/v1beta2
-kind: ResourceFlavor
-metadata:
-  name: delayed-tas-reserved
-spec:
-  nodeLabels:
-    example.com/capacity: delayed-tas-reserved
-  topologyName: delayed-tas
+    example.com/capacity: reservation-reserved
 ---
 apiVersion: kueue.x-k8s.io/v1beta2
 kind: AdmissionCheck
 metadata:
-  name: delayed-tas-karpenter
+  name: reservation-karpenter
   annotations:
     kueue.x-k8s.io/karpenter-launch-timeout: 2m
 spec:
@@ -55,7 +45,7 @@ spec:
 apiVersion: kueue.x-k8s.io/v1beta2
 kind: AdmissionCheck
 metadata:
-  name: delayed-tas-fallback
+  name: reservation-fallback
   annotations:
     kueue.x-k8s.io/karpenter-launch-timeout: 15s
 spec:
@@ -64,16 +54,16 @@ spec:
 apiVersion: kueue.x-k8s.io/v1beta2
 kind: ClusterQueue
 metadata:
-  name: delayed-tas
+  name: reservation
 spec:
   namespaceSelector: {}
   admissionChecksStrategy:
     admissionChecks:
-      - name: delayed-tas-karpenter
+      - name: reservation-karpenter
   resourceGroups:
     - coveredResources: [cpu]
       flavors:
-        - name: delayed-tas-karpenter
+        - name: reservation-karpenter
           resources:
             - name: cpu
               nominalQuota: "4"
@@ -81,21 +71,21 @@ spec:
 apiVersion: kueue.x-k8s.io/v1beta2
 kind: ClusterQueue
 metadata:
-  name: delayed-tas-fallback
+  name: reservation-fallback
 spec:
   namespaceSelector: {}
-  # Queue-wide check: the reserved fallback must need neither provisioning nor a delayed request.
+  # Queue-wide check: the reserved fallback must need no provisioning.
   admissionChecksStrategy:
     admissionChecks:
-      - name: delayed-tas-fallback
+      - name: reservation-fallback
   resourceGroups:
     - coveredResources: [cpu]
       flavors:
-        - name: delayed-tas-karpenter
+        - name: reservation-karpenter
           resources:
             - name: cpu
               nominalQuota: "4"
-        - name: delayed-tas-reserved
+        - name: reservation-reserved
           resources:
             - name: cpu
               nominalQuota: "4"
@@ -103,21 +93,21 @@ spec:
 apiVersion: kueue.x-k8s.io/v1beta2
 kind: LocalQueue
 metadata:
-  name: delayed-tas
+  name: reservation
 spec:
-  clusterQueue: delayed-tas
+  clusterQueue: reservation
 ---
 apiVersion: kueue.x-k8s.io/v1beta2
 kind: LocalQueue
 metadata:
-  name: delayed-tas-fallback
+  name: reservation-fallback
 spec:
-  clusterQueue: delayed-tas-fallback
+  clusterQueue: reservation-fallback
 ---
 apiVersion: v1
 kind: Node
 metadata:
-  name: delayed-tas-reserved
+  name: reservation-reserved
   labels:
-    kubernetes.io/hostname: delayed-tas-reserved
-    example.com/capacity: delayed-tas-reserved
+    kubernetes.io/hostname: reservation-reserved
+    example.com/capacity: reservation-reserved

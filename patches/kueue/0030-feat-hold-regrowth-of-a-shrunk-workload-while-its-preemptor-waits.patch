@@ -1,11 +1,11 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Simone Primarosa <simone.primarosa@gmail.com>
-Date: Mon, 14 Dec 2026 12:00:00 +0100
+Date: Mon, 1 Jan 2024 00:00:00 +0000
 Subject: [PATCH] feat: hold regrowth of a shrunk workload while its preemptor waits
 
 After partial preemption shrinks an elastic job, the job still asks for its full size, so workload slicing creates a scale-up probe that competes for the quota the preemptor waits for and can win it back. Probes are also named by admitted level, which a shrink lowers, so a later probe can reuse an earlier probe's name.
 
-Behind PartialPreemptionExtensions, the scheduler requeues such a probe as inadmissible while its predecessor's shrink is pending or its recorded preemptor still waits for quota, retries it after each admission and on a periodic recheck, and names probes after their predecessor's UID.
+Behind PartialPreemptionExtensions, the scheduler requeues such a probe as inadmissible while its predecessor's shrink is pending or its recorded preemptor still waits for quota, retries it after each admission and on a periodic recheck, and withdraws a probe that holds quota but is not admitted when the job shrinks, and names probes after their predecessor's UID.
 ---
 diff --git a/pkg/cache/queue/cluster_queue.go b/pkg/cache/queue/cluster_queue.go
 index ababe616d..b0d74f885 100644
@@ -48,7 +48,7 @@ index 000000000..f0b1c741d
 +// StrictFIFO queues too, so it does not block the workloads behind it while it waits.
 +const RequeueReasonRegrowthHeld RequeueReason = "RegrowthHeld"
 diff --git a/pkg/controller/jobframework/reconciler.go b/pkg/controller/jobframework/reconciler.go
-index 587b55773..e09644c44 100644
+index ad041298e..5a70dfde1 100644
 --- a/pkg/controller/jobframework/reconciler.go
 +++ b/pkg/controller/jobframework/reconciler.go
 @@ -2529,14 +2529,16 @@ func prepareWorkloadSliceForScaleUp(ctx context.Context, c client.Client, job Ge
@@ -298,7 +298,7 @@ index 000000000..0d0b08922
 +	}
 +}
 diff --git a/pkg/scheduler/scheduler.go b/pkg/scheduler/scheduler.go
-index 0d2f69aca..72fcd503c 100644
+index 841940729..10b3fadff 100644
 --- a/pkg/scheduler/scheduler.go
 +++ b/pkg/scheduler/scheduler.go
 @@ -101,6 +101,9 @@ type Scheduler struct {
@@ -331,11 +331,11 @@ index 0d2f69aca..72fcd503c 100644
  		log.Error(err, "Failed to compute the initial assignment")
  		e.inadmissibleMsg = err.Error()
 diff --git a/pkg/workloadslicing/manager.go b/pkg/workloadslicing/manager.go
-index 14427efb0..dd39a6f6b 100644
+index ba75ca360..005deffc9 100644
 --- a/pkg/workloadslicing/manager.go
 +++ b/pkg/workloadslicing/manager.go
-@@ -89,6 +89,9 @@ func (r *Manager) EnsureWorkloadSlices(
- 		if wl, err = normalizeActiveSlices(ctx, r.Client, r.Clock, workloads); err != nil || wl == nil {
+@@ -105,6 +105,9 @@ func (r *Manager) EnsureWorkloadSlices(
+ 		}); err != nil || wl == nil {
  			return nil, true, err
  		}
 +		if wl, err = r.dropProbeAfterScaleDown(ctx, workloads, wl, jobBaseCounts); err != nil {
@@ -346,10 +346,10 @@ index 14427efb0..dd39a6f6b 100644
  	wlCounts := workload.ExtractPodSetCountsFromWorkload(wl)
 diff --git a/pkg/workloadslicing/regrowth_parity.go b/pkg/workloadslicing/regrowth_parity.go
 new file mode 100644
-index 000000000..b3670a601
+index 000000000..54d0e09ff
 --- /dev/null
 +++ b/pkg/workloadslicing/regrowth_parity.go
-@@ -0,0 +1,66 @@
+@@ -0,0 +1,67 @@
 +/*
 +Copyright The Kubernetes Authors.
 +
@@ -382,9 +382,10 @@ index 000000000..b3670a601
 +// when PartialPreemptionExtensions is enabled and the job no longer asks for more pods
 +// than the admitted slice it replaces runs, returning that admitted slice so the
 +// scale-down updates the slice holding quota instead of resizing a probe that cannot
-+// grow past it. Otherwise it returns selected unchanged.
++// grow past it. A probe that holds quota while its admission checks are pending is finished
++// too, which releases what the checks provisioned for it. Otherwise it returns selected unchanged.
 +func (r *Manager) dropProbeAfterScaleDown(ctx context.Context, workloads []kueue.Workload, selected *kueue.Workload, jobBaseCounts workload.PodSetsCounts) (*kueue.Workload, error) {
-+	if !features.Enabled(features.PartialPreemptionExtensions) || workload.HasQuotaReservation(selected) {
++	if !features.Enabled(features.PartialPreemptionExtensions) || workload.IsAdmitted(selected) {
 +		return selected, nil
 +	}
 +	replaced := admittedPredecessor(workloads, selected)
@@ -1391,10 +1392,10 @@ index 000000000..6174aff39
 +}
 diff --git a/pkg/workloadslicing/regrowth_parity_test.go b/pkg/workloadslicing/regrowth_parity_test.go
 new file mode 100644
-index 000000000..e068e75f6
+index 000000000..3729551f9
 --- /dev/null
 +++ b/pkg/workloadslicing/regrowth_parity_test.go
-@@ -0,0 +1,213 @@
+@@ -0,0 +1,227 @@
 +/*
 +Copyright The Kubernetes Authors.
 +
@@ -1535,6 +1536,7 @@ index 000000000..e068e75f6
 +
 +	cases := map[string]struct {
 +		gate             bool
++		probeHoldsQuota  bool
 +		scaleDownTo      int32
 +		wantSelectedName string
 +		wantSelectedCnt  int32
@@ -1552,6 +1554,14 @@ index 000000000..e068e75f6
 +			scaleDownTo:      2,
 +			wantSelectedName: "slice",
 +			wantSelectedCnt:  2,
++			wantProbeFinish:  true,
++		},
++		"gate on: scale down drops a probe that holds quota until its checks are ready": {
++			gate:             true,
++			probeHoldsQuota:  true,
++			scaleDownTo:      4,
++			wantSelectedName: "slice",
++			wantSelectedCnt:  4,
 +			wantProbeFinish:  true,
 +		},
 +		"gate on: scale down still above shrunk admitted count keeps probe": {
@@ -1578,9 +1588,14 @@ index 000000000..e068e75f6
 +				features.PartialPreemption:                                     true,
 +				features.ReclaimablePods:                                       true,
 +				features.PartialPreemptionExtensions:                           tc.gate,
++				features.ElasticJobsViaWorkloadSlicesReplaceAtAdmission:        tc.probeHoldsQuota,
 +			})
 +			ctx, _ := utiltesting.ContextWithLog(t)
 +			slice, probe := newSlices()
++			if tc.probeHoldsQuota {
++				probe = (&utiltestingapi.WorkloadWrapper{Workload: *probe}).ReserveQuotaAt(utiltestingapi.MakeAdmission("cq").PodSets(
++					utiltestingapi.MakePodSetAssignment("workers").Count(8).Assignment(corev1.ResourceCPU, "default", "8").Obj()).Obj(), now).Obj()
++			}
 +			cl := testWorkloadClientBuilder().WithObjects(slice, probe).Build()
 +			m := &Manager{Client: cl, Clock: clock.RealClock{}}
 +

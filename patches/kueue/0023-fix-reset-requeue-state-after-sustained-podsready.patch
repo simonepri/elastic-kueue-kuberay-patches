@@ -1,6 +1,6 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Simone Primarosa <simone.primarosa@gmail.com>
-Date: Thu, 10 Dec 2026 12:00:00 +0000
+Date: Mon, 1 Jan 2024 00:00:00 +0000
 Subject: [PATCH] fix: reset requeueState after sustained PodsReady
 
 A Workload's requeueState.count is lifetime-cumulative: every PodsReadyTimeout eviction increments it and only deactivation clears it. With any finite backoffLimitCount, long-running workloads that occasionally lose and recover readiness eventually exhaust their retry budget and are permanently deactivated.
@@ -137,10 +137,10 @@ index 6dfbce0d9..dce61377f 100644
  
  // isDisabledRequeuedByClusterQueueStopped returns true if the workload is unset requeued by cluster queue stopped.
 diff --git a/pkg/features/kube_features.go b/pkg/features/kube_features.go
-index 89361700e..ce57ddd98 100644
+index 2ae088f07..73d06aa06 100644
 --- a/pkg/features/kube_features.go
 +++ b/pkg/features/kube_features.go
-@@ -1099,6 +1099,15 @@ const (
+@@ -1108,6 +1108,15 @@ const (
  	// transitions while a Workload is evicted.
  	WaitForPodsReadyIgnorePreviousAdmission featuregate.Feature = "WaitForPodsReadyIgnorePreviousAdmission"
  
@@ -156,7 +156,7 @@ index 89361700e..ce57ddd98 100644
  	// owner: @anguszzzz
  	// issue: https://github.com/kubernetes-sigs/kueue/issues/19007
  	//
-@@ -1770,6 +1779,10 @@ var defaultVersionedFeatureGates = map[featuregate.Feature]featuregate.Versioned
+@@ -1783,6 +1792,10 @@ var defaultVersionedFeatureGates = map[featuregate.Feature]featuregate.Versioned
  		{Version: version.MustParse("0.21"), Default: false, PreRelease: featuregate.Alpha},
  	},
  

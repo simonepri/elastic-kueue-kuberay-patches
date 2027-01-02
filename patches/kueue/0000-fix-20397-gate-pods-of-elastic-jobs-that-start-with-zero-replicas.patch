@@ -1,0 +1,196 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Simone Primarosa <simone.primarosa@gmail.com>
+Date: Mon, 1 Jan 2024 00:00:00 +0000
+Subject: [PATCH] fix: gate pods of elastic jobs that start with zero replicas
+
+An elastic group that starts with zero pods has no topology assignment, so its template gets no topology gate. Pods of a later slice then start without waiting for the domains assigned to them.
+
+Backport kubernetes-sigs/kueue#20397: add the topology gate to the template of a zero-count group on a flavor with a topology when ElasticJobsViaWorkloadSlicesWithTAS is enabled. Drop this patch when the pinned Kueue contains the change.
+---
+diff --git a/pkg/podset/podset.go b/pkg/podset/podset.go
+index 01f093997..1a3c6c6d6 100644
+--- a/pkg/podset/podset.go
++++ b/pkg/podset/podset.go
+@@ -71,15 +71,7 @@ func FromAssignment(ctx context.Context, client client.Client, assignment *kueue
+ 		Annotations:  make(map[string]string),
+ 	}
+ 	log := logr.FromContextOrDiscard(ctx)
+-	if features.Enabled(features.TopologyAwareScheduling) && assignment.TopologyAssignment != nil {
+-		// For implicit TAS we inject the "unconstrained" topology by default, even if unspecified.
+-		if utiltas.IsUnconstrainedByDefault(podSet.TopologyRequest) {
+-			info.Annotations[kueue.PodSetUnconstrainedTopologyAnnotation] = "true"
+-		}
+-		info.SchedulingGates = append(info.SchedulingGates, corev1.PodSchedulingGate{
+-			Name: kueue.TopologySchedulingGate,
+-		})
+-	}
++	topologyFlavor := false
+ 	for _, resName := range slices.Sorted(maps.Keys(assignment.Flavors)) {
+ 		flvRef := assignment.Flavors[resName]
+ 		if processedFlvs.Has(flvRef) {
+@@ -104,9 +96,24 @@ func FromAssignment(ctx context.Context, client client.Client, assignment *kueue
+ 				"ignoredValue", ignored)
+ 		})
+ 		info.Tolerations = append(info.Tolerations, flv.Spec.Tolerations...)
++		topologyFlavor = topologyFlavor || flv.Spec.TopologyName != nil
+ 
+ 		processedFlvs.Insert(flvRef)
+ 	}
++	// A zero-count elastic slice has no topology assignment, but the Pods of its
++	// later slices are created from the template injected here, and the
++	// topology ungater only places Pods that carry the gate.
++	zeroCountElasticTAS := info.Count == 0 && topologyFlavor &&
++		features.Enabled(features.ElasticJobsViaWorkloadSlicesWithTAS)
++	if features.Enabled(features.TopologyAwareScheduling) && (assignment.TopologyAssignment != nil || zeroCountElasticTAS) {
++		// For implicit TAS we inject the "unconstrained" topology by default, even if unspecified.
++		if utiltas.IsUnconstrainedByDefault(podSet.TopologyRequest) {
++			info.Annotations[kueue.PodSetUnconstrainedTopologyAnnotation] = "true"
++		}
++		info.SchedulingGates = append(info.SchedulingGates, corev1.PodSchedulingGate{
++			Name: kueue.TopologySchedulingGate,
++		})
++	}
+ 	return info, nil
+ }
+ 
+diff --git a/pkg/podset/podset_test.go b/pkg/podset/podset_test.go
+index 5e0872ed7..005f1db53 100644
+--- a/pkg/podset/podset_test.go
++++ b/pkg/podset/podset_test.go
+@@ -77,6 +77,10 @@ func TestFromAssignment(t *testing.T) {
+ 	sharedFlavorB := utiltestingapi.MakeResourceFlavor("shared-b").
+ 		NodeLabel("topology.kubernetes.io/zone", "zone-a").
+ 		Obj()
++	tasFlavor := utiltestingapi.MakeResourceFlavor("tas-flavor").
++		NodeLabel("tl1", "tv1").
++		TopologyName("default").
++		Obj()
+ 
+ 	cases := map[string]struct {
+ 		featureGates map[featuregate.Feature]bool
+@@ -303,6 +307,63 @@ func TestFromAssignment(t *testing.T) {
+ 				Tolerations: []corev1.Toleration{*toleration1.DeepCopy(), *toleration2.DeepCopy()},
+ 			},
+ 		},
++		"zero count on a topology flavor; ElasticJobsViaWorkloadSlicesWithTAS enabled - scheduling gate added": {
++			featureGates: map[featuregate.Feature]bool{features.ElasticJobsViaWorkloadSlicesWithTAS: true},
++			assignment: &kueue.PodSetAssignment{
++				Name: "name",
++				Flavors: map[corev1.ResourceName]kueue.ResourceFlavorReference{
++					corev1.ResourceCPU: kueue.ResourceFlavorReference(tasFlavor.Name),
++				},
++				Count: new(int32(0)),
++			},
++			flavors: []kueue.ResourceFlavor{*tasFlavor.DeepCopy()},
++			wantInfo: PodSetInfo{
++				Name: "name",
++				Annotations: map[string]string{
++					kueue.PodSetUnconstrainedTopologyAnnotation: "true",
++				},
++				NodeSelector: map[string]string{"tl1": "tv1"},
++				SchedulingGates: []corev1.PodSchedulingGate{
++					{
++						Name: kueue.TopologySchedulingGate,
++					},
++				},
++			},
++		},
++		"zero count on a topology flavor; ElasticJobsViaWorkloadSlicesWithTAS disabled - no scheduling gate added": {
++			featureGates: map[featuregate.Feature]bool{features.ElasticJobsViaWorkloadSlicesWithTAS: false},
++			assignment: &kueue.PodSetAssignment{
++				Name: "name",
++				Flavors: map[corev1.ResourceName]kueue.ResourceFlavorReference{
++					corev1.ResourceCPU: kueue.ResourceFlavorReference(tasFlavor.Name),
++				},
++				Count: new(int32(0)),
++			},
++			flavors: []kueue.ResourceFlavor{*tasFlavor.DeepCopy()},
++			wantInfo: PodSetInfo{
++				Name:         "name",
++				NodeSelector: map[string]string{"tl1": "tv1"},
++			},
++		},
++		"zero count on a flavor without topology; ElasticJobsViaWorkloadSlicesWithTAS enabled - no scheduling gate added": {
++			featureGates: map[featuregate.Feature]bool{features.ElasticJobsViaWorkloadSlicesWithTAS: true},
++			assignment: &kueue.PodSetAssignment{
++				Name: "name",
++				Flavors: map[corev1.ResourceName]kueue.ResourceFlavorReference{
++					corev1.ResourceCPU: kueue.ResourceFlavorReference(flavor1.Name),
++				},
++				Count: new(int32(0)),
++			},
++			flavors: []kueue.ResourceFlavor{*flavor1.DeepCopy()},
++			wantInfo: PodSetInfo{
++				Name: "name",
++				NodeSelector: map[string]string{
++					"f1l1": "f1v1",
++					"f1l2": "f1v2",
++				},
++				Tolerations: []corev1.Toleration{*toleration1.DeepCopy(), *toleration2.DeepCopy()},
++			},
++		},
+ 	}
+ 	for name, tc := range cases {
+ 		t.Run(name, func(t *testing.T) {
+diff --git a/test/integration/singlecluster/controller/jobs/job/job_controller_test.go b/test/integration/singlecluster/controller/jobs/job/job_controller_test.go
+index 1aa09d084..9dfed6664 100644
+--- a/test/integration/singlecluster/controller/jobs/job/job_controller_test.go
++++ b/test/integration/singlecluster/controller/jobs/job/job_controller_test.go
+@@ -6314,6 +6314,57 @@ var _ = ginkgo.Describe("Job controller with TAS and ElasticJobsViaWorkloadSlice
+ 		}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+ 	})
+ 
++	ginkgo.It("should ungate Pods by the topology assignment when an elastic job scales up from zero", func() {
++		features.SetFeatureGateDuringTest(ginkgo.GinkgoTB(), features.ElasticJobsViaWorkloadSlicesWithTAS, true)
++		job := testingjob.MakeJob("scale-from-zero", ns.Name).
++			SetAnnotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
++			Queue(kueue.LocalQueueName(localQueue.Name)).Parallelism(0).Completions(1).
++			Request(corev1.ResourceCPU, "1").Obj()
++		behavioral.MustCreate(ctx, k8sClient, job)
++		origin := behavioral.ExpectWorkloadsInNamespace(ctx, k8sClient, ns.Name, 1)[0]
++		behavioral.ExpectWorkloadsToBeAdmitted(ctx, k8sClient, &origin)
++		gomega.Eventually(func(g gomega.Gomega) {
++			g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(&origin), &origin)).To(gomega.Succeed())
++			g.Expect(origin.Status.Admission.PodSetAssignments[0].TopologyAssignment).To(gomega.BeNil())
++		}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
++		behavioral.ExpectJobUnsuspended(ctx, k8sClient, client.ObjectKeyFromObject(job))
++
++		ginkgo.By("scaling up from zero")
++		gomega.Eventually(func(g gomega.Gomega) {
++			g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(job), job)).To(gomega.Succeed())
++			job.Spec.Parallelism = new(int32(1))
++			g.Expect(k8sClient.Update(ctx, job)).To(gomega.Succeed())
++		}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
++		replacement := behavioral.ExpectNewWorkloadSlice(ctx, k8sClient, &origin)
++		behavioral.ExpectWorkloadsToBeAdmitted(ctx, k8sClient, replacement)
++		behavioral.ExpectWorkloadToFinish(ctx, k8sClient, client.ObjectKeyFromObject(&origin))
++		var domain tas.TopologyDomainAssignment
++		gomega.Eventually(func(g gomega.Gomega) {
++			g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(replacement), replacement)).To(gomega.Succeed())
++			assignment := replacement.Status.Admission.PodSetAssignments[0].TopologyAssignment
++			g.Expect(assignment).NotTo(gomega.BeNil())
++			domains := tas.InternalFrom(assignment).Domains
++			g.Expect(domains).To(gomega.HaveLen(1))
++			domain = domains[0]
++		}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
++
++		ginkgo.By("ungating a Pod created from the Job template into the assigned domain")
++		gomega.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(job), job)).To(gomega.Succeed())
++		pod := &corev1.Pod{ObjectMeta: *job.Spec.Template.ObjectMeta.DeepCopy(), Spec: *job.Spec.Template.Spec.DeepCopy()}
++		pod.Name, pod.Namespace = "after-zero", ns.Name
++		pod.Spec.TerminationGracePeriodSeconds = new(int64(0))
++		pod.OwnerReferences = []metav1.OwnerReference{*metav1.NewControllerRef(job, batchv1.SchemeGroupVersion.WithKind("Job"))}
++		behavioral.MustCreate(ctx, k8sClient, pod)
++		ginkgo.DeferCleanup(func() {
++			behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, pod, true)
++		})
++		gomega.Eventually(func(g gomega.Gomega) {
++			g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(pod), pod)).To(gomega.Succeed())
++			g.Expect(pod.Spec.SchedulingGates).To(gomega.BeEmpty())
++			g.Expect(pod.Spec.NodeSelector).To(gomega.HaveKeyWithValue(tasBlockLabel, domain.Values[0]))
++		}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
++	})
++
+ 	ginkgo.It("should scale up an elastic job with TAS unconstrained topology", func() {
+ 		job := testingjob.MakeJob("elastic-job", ns.Name).
+ 			Queue(kueue.LocalQueueName(localQueue.Name)).

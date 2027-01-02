@@ -1,6 +1,6 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Simone Primarosa <simone.primarosa@gmail.com>
-Date: Thu, 10 Dec 2026 12:00:00 +0000
+Date: Mon, 1 Jan 2024 00:00:00 +0000
 Subject: [PATCH] fix: defer job template restore until pods stop
 
 Kubernetes 1.36 rejects changes to a suspended Job's scheduling directives while active Pods remain. Immediate PodSet restoration during eviction therefore fails and retries, and a premature restart can retain the previous admission's placement.
@@ -83,7 +83,7 @@ index 000000000..22521be7a
 +	return false, ctrl.Result{}, nil
 +}
 diff --git a/pkg/controller/jobframework/reconciler.go b/pkg/controller/jobframework/reconciler.go
-index 87edcd34d..80d590eef 100644
+index d40107133..0093637f7 100644
 --- a/pkg/controller/jobframework/reconciler.go
 +++ b/pkg/controller/jobframework/reconciler.go
 @@ -453,6 +453,9 @@ func (r *JobReconciler) ReconcileGenericJob(ctx context.Context, req ctrl.Reques
@@ -146,7 +146,7 @@ index 87edcd34d..80d590eef 100644
  	}
  	// A running Job may have been admitted before RuntimeClassName became part
 diff --git a/pkg/controller/jobs/job/job_controller.go b/pkg/controller/jobs/job/job_controller.go
-index fde1cf378..fea288391 100644
+index b0e3b315e..2fde7537e 100644
 --- a/pkg/controller/jobs/job/job_controller.go
 +++ b/pkg/controller/jobs/job/job_controller.go
 @@ -152,6 +152,7 @@ var _ jobframework.GenericJob = (*Job)(nil)
@@ -235,10 +235,10 @@ index fde1cf378..fea288391 100644
  		j.RestorePodSetsInfo(ctx, podSetsInfo)
  		delete(j.Annotations, StoppingAnnotation)
 diff --git a/pkg/features/kube_features.go b/pkg/features/kube_features.go
-index 51031788c..0a9e3b75b 100644
+index b4e843b14..3210ab31d 100644
 --- a/pkg/features/kube_features.go
 +++ b/pkg/features/kube_features.go
-@@ -1078,6 +1078,9 @@ const (
+@@ -1087,6 +1087,9 @@ const (
  	// workload tolerates downscaling.
  	PartialPreemption featuregate.Feature = "PartialPreemption"
  
@@ -248,7 +248,7 @@ index 51031788c..0a9e3b75b 100644
  	// owner: @jigisha620
  	// kep: https://github.com/kubernetes-sigs/kueue/tree/main/keps/5133-capacity-buffer-support
  	//
-@@ -1243,6 +1246,10 @@ var defaultFeatureGateDependencies = map[featuregate.Feature][]featuregate.Featu
+@@ -1253,6 +1256,10 @@ var defaultFeatureGateDependencies = map[featuregate.Feature][]featuregate.Featu
  // Entries are separated from each other with blank lines to avoid sweeping gofmt changes
  // when adding or removing one entry.
  var defaultVersionedFeatureGates = map[featuregate.Feature]featuregate.VersionedSpecs{
@@ -386,7 +386,7 @@ index 000000000..4dbeca8b5
 +	}
 +}
 diff --git a/pkg/controller/jobs/job/job_controller_test.go b/pkg/controller/jobs/job/job_controller_test.go
-index a7d5dc257..de3df7f44 100644
+index ae0d0ea7e..891684a70 100644
 --- a/pkg/controller/jobs/job/job_controller_test.go
 +++ b/pkg/controller/jobs/job/job_controller_test.go
 @@ -4315,6 +4315,380 @@ func TestReconciler(t *testing.T) {
@@ -827,7 +827,7 @@ index a7d5dc257..de3df7f44 100644
  				if err := kClient.List(ctx, &gotWorkloads); err != nil {
  					t.Fatalf("Could not get Workloads after reconcile: %v", err)
 diff --git a/test/integration/singlecluster/controller/jobs/job/job_controller_test.go b/test/integration/singlecluster/controller/jobs/job/job_controller_test.go
-index 1aa09d084..d9d8efd92 100644
+index 9dfed6664..ec5b53c4f 100644
 --- a/test/integration/singlecluster/controller/jobs/job/job_controller_test.go
 +++ b/test/integration/singlecluster/controller/jobs/job/job_controller_test.go
 @@ -61,6 +61,7 @@ import (

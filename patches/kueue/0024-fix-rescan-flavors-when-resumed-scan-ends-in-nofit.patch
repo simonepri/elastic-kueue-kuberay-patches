@@ -1,6 +1,6 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Simone Primarosa <simone.primarosa@gmail.com>
-Date: Thu, 10 Dec 2026 22:25:00 +0100
+Date: Mon, 1 Jan 2024 00:00:00 +0000
 Subject: [PATCH] fix: rescan flavors when resumed flavor scan ends in NoFit
 
 With FlavorFungibilityPreserveScanProgress enabled, a workload whose first
@@ -31,10 +31,10 @@ kubernetes-sigs/kueue#20882), and preserves alternate-flavor discovery
 whenever a remaining flavor fits.
 ---
 diff --git a/pkg/features/kube_features.go b/pkg/features/kube_features.go
-index ce57ddd98..51031788c 100644
+index 73d06aa06..b4e843b14 100644
 --- a/pkg/features/kube_features.go
 +++ b/pkg/features/kube_features.go
-@@ -762,6 +762,12 @@ const (
+@@ -771,6 +771,12 @@ const (
  	// the first flavor indefinitely.
  	FlavorFungibilityPreserveScanProgress featuregate.Feature = "FlavorFungibilityPreserveScanProgress"
  
@@ -47,7 +47,7 @@ index ce57ddd98..51031788c 100644
  	// owner: @iaalm
  	//
  	// pr: https://github.com/kubernetes-sigs/kueue/pull/10009
-@@ -1211,6 +1217,7 @@ var defaultFeatureGateDependencies = map[featuregate.Feature][]featuregate.Featu
+@@ -1221,6 +1227,7 @@ var defaultFeatureGateDependencies = map[featuregate.Feature][]featuregate.Featu
  	KueueDRAIntegrationConsumableCapacity:               {KueueDRAIntegration},
  	KueueDRAIntegrationPrioritizedList:                  {KueueDRAIntegration},
  	FlavorFungibilityPreserveScanProgress:               {FlavorFungibility},
@@ -55,7 +55,7 @@ index ce57ddd98..51031788c 100644
  	SchedulingEquivalenceHashingIgnorePodSetName:        {SchedulingEquivalenceHashing},
  	MultiKueueReuseClientConnectionConfigForWorkers:     {MultiKueue},
  	TASTopologySpreading:                                {TopologyAwareScheduling},
-@@ -1616,6 +1623,10 @@ var defaultVersionedFeatureGates = map[featuregate.Feature]featuregate.Versioned
+@@ -1629,6 +1636,10 @@ var defaultVersionedFeatureGates = map[featuregate.Feature]featuregate.Versioned
  		{Version: version.MustParse("0.20"), Default: true, PreRelease: featuregate.Beta},
  	},
  
@@ -149,10 +149,10 @@ index 000000000..643080f7d
 +	return !isGreedySplit
 +}
 diff --git a/pkg/scheduler/scheduler.go b/pkg/scheduler/scheduler.go
-index da7a6501a..ecc493dfb 100644
+index 27b73081e..eadf6605c 100644
 --- a/pkg/scheduler/scheduler.go
 +++ b/pkg/scheduler/scheduler.go
-@@ -1910,8 +1910,7 @@ func (s *Scheduler) computeAssignmentPlan(ctx context.Context, log logr.Logger,
+@@ -1912,8 +1912,7 @@ func (s *Scheduler) computeAssignmentPlan(ctx context.Context, log logr.Logger,
  		return assignment.Plan{}, fmt.Errorf("failed to resolve assignment planner for workload %s: %w", client.ObjectKeyFromObject(wl.Obj), err)
  	}
  

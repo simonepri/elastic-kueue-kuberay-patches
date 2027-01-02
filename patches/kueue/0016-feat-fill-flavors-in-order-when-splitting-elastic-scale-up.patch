@@ -1,6 +1,6 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
-From: Simone Prieto <simonepri@users.noreply.github.com>
-Date: Fri, 7 Nov 2025 00:00:00 +0000
+From: Simone Primarosa <simone.primarosa@gmail.com>
+Date: Mon, 1 Jan 2024 00:00:00 +0000
 Subject: [PATCH] feat: fill flavors in order when splitting elastic scale-up
 
 Elastic scale-up probes can leave free quota on an earlier flavor unused
@@ -56,10 +56,10 @@ index 000000000..43a00e997
 +	RaySubmitterPodSetName = "submitter"
 +)
 diff --git a/pkg/controller/elasticjobs/elastic_job_ungater.go b/pkg/controller/elasticjobs/elastic_job_ungater.go
-index d90d0a02b..2b46fecbb 100644
+index f7749a680..ec2738dc1 100644
 --- a/pkg/controller/elasticjobs/elastic_job_ungater.go
 +++ b/pkg/controller/elasticjobs/elastic_job_ungater.go
-@@ -393,7 +393,7 @@ func (r *elasticJobUngater) podsToUngate(ctx context.Context, wl *kueue.Workload
+@@ -397,7 +397,7 @@ func (r *elasticJobUngater) podsToUngate(ctx context.Context, wl *kueue.Workload
  		)
  		gated = append(gated, toUngate...)
  	}
@@ -537,10 +537,10 @@ index 42676ccb3..4c66ff0da 100644
  				result.noFitReason = mostSevereReason(result.noFitReason, kueue.WorkloadQuotaReservedReasonNoMatchingFlavor)
  			}
 diff --git a/pkg/scheduler/scheduler.go b/pkg/scheduler/scheduler.go
-index d4aede084..6b1070f9b 100644
+index c6122cc4d..396d36b8e 100644
 --- a/pkg/scheduler/scheduler.go
 +++ b/pkg/scheduler/scheduler.go
-@@ -1918,7 +1918,8 @@ func (s *Scheduler) computeAssignmentPlan(ctx context.Context, log logr.Logger,
+@@ -1920,7 +1920,8 @@ func (s *Scheduler) computeAssignmentPlan(ctx context.Context, log logr.Logger,
  	assignmentPlan := planner.Plan(ctx, &initialAssignment)
  	topologyRetry := assignmentPlan.TopologyRetry
  
@@ -551,15 +551,17 @@ index d4aede084..6b1070f9b 100644
  		// the counts Reduce returns.
  		var bestPartialPlan *assignment.Plan
 diff --git a/pkg/workloadslicing/flavor_split.go b/pkg/workloadslicing/flavor_split.go
-index 2cc0914c6..287ce9ce6 100644
+index 7503df6f1..4e4352783 100644
 --- a/pkg/workloadslicing/flavor_split.go
 +++ b/pkg/workloadslicing/flavor_split.go
-@@ -349,13 +349,16 @@ func runningBaseline(replaced *kueue.Workload) workload.PodSetsCounts {
- // preemption releases quota, is not split, because another flavor would not help it.
+@@ -354,14 +354,17 @@ func runningBaseline(replaced *kueue.Workload) workload.PodSetsCounts {
+ // preemption releases quota, is not split, because another flavor would not help it. Neither is
+ // one that waits for its requeue after an eviction, until the scheduler tries it again.
  func splitTriedProbe(probe, replaced *kueue.Workload) bool {
- 	if workload.HasQuotaReservation(probe) || workload.IsEvicted(probe) ||
+-	if workload.HasQuotaReservation(probe) ||
 -		!FlavorPlacementOnPods(probe) || !FlavorPlacementOnPods(replaced) ||
 -		workload.HasPendingPreemptionRetainedCount(replaced) {
++	if workload.HasQuotaReservation(probe) || (replaced == nil && workload.IsEvicted(probe)) ||
 +		!FlavorPlacementOnPods(probe) ||
 +		(replaced != nil && (!FlavorPlacementOnPods(replaced) || workload.HasPendingPreemptionRetainedCount(replaced))) {
  		return false
@@ -575,7 +577,7 @@ index 2cc0914c6..287ce9ce6 100644
  }
  
  // SplitGrowth moves the growth of each PodSet of probe over what replaced runs in its entries to
-@@ -366,6 +369,14 @@ func splitTriedProbe(probe, replaced *kueue.Workload) bool {
+@@ -372,6 +375,14 @@ func splitTriedProbe(probe, replaced *kueue.Workload) bool {
  // with a topology request or a count step above 1 are not split, nor any once the Workload has
  // as many PodSets as the API allows. It reports whether it changed probe.
  func SplitGrowth(probe, replaced *kueue.Workload, partial bool) bool {
@@ -590,7 +592,7 @@ index 2cc0914c6..287ce9ce6 100644
  	running := runningBaseline(replaced)
  	steps := workload.PodSetCountSteps(probe)
  	groups := splitGroups(probe.Spec.PodSets)
-@@ -456,3 +467,83 @@ func partialScaleUpEnabled(jobObject client.Object) bool {
+@@ -462,3 +473,83 @@ func partialScaleUpEnabled(jobObject client.Object) bool {
  		jobObject.GetAnnotations()[constants.ElasticJobScaleUpStrategyAnnotationKey] == constants.ElasticJobScaleUpStrategyPartial
  }
  
@@ -690,10 +692,10 @@ index b882d8ddf..a46c07f92 100644
  		for _, jobPodSet := range jobPodSets {
  			if wl.Spec.PodSets[i].Name == jobPodSet.Name {
 diff --git a/pkg/workloadslicing/manager.go b/pkg/workloadslicing/manager.go
-index dd380b34a..14427efb0 100644
+index 130206c78..ba75ca360 100644
 --- a/pkg/workloadslicing/manager.go
 +++ b/pkg/workloadslicing/manager.go
-@@ -127,10 +127,8 @@ func (r *Manager) EnsureWorkloadSlices(
+@@ -161,10 +161,8 @@ func (r *Manager) EnsureWorkloadSlices(
  		}
  	}
  
@@ -706,7 +708,7 @@ index dd380b34a..14427efb0 100644
  	}
  
  	return wl, true, nil
-@@ -146,7 +144,7 @@ func (r *Manager) splitRefusedProbe(ctx context.Context, jobObject client.Object
+@@ -180,7 +178,7 @@ func (r *Manager) splitRefusedProbe(ctx context.Context, jobObject client.Object
  		return nil
  	}
  	replaced := admittedPredecessor(workloads, probe)
@@ -715,7 +717,7 @@ index dd380b34a..14427efb0 100644
  		return nil
  	}
  	// The scheduler writes the probe's status while the reconciler decides, so a conflict
-@@ -168,7 +166,7 @@ func (r *Manager) splitRefusedProbe(ctx context.Context, jobObject client.Object
+@@ -202,7 +200,7 @@ func (r *Manager) splitRefusedProbe(ctx context.Context, jobObject client.Object
  			return nil
  		}
  		ctrl.LoggerFrom(ctx).V(3).Info("Splitting the growth of a refused workload slice into PodSets that may take another flavor",
@@ -1395,7 +1397,7 @@ index 000000000..11d06fbed
 +	}
 +}
 diff --git a/pkg/workloadslicing/flavor_split_test.go b/pkg/workloadslicing/flavor_split_test.go
-index 0d15ddea1..b610ca57b 100644
+index 6a43956a7..d0fc47992 100644
 --- a/pkg/workloadslicing/flavor_split_test.go
 +++ b/pkg/workloadslicing/flavor_split_test.go
 @@ -343,6 +343,12 @@ func TestSplitGrowth(t *testing.T) {

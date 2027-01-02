@@ -1,12 +1,13 @@
-From 53e0e8d1690ae64a060917d4fa79011ef3d566f1 Mon Sep 17 00:00:00 2001
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Simone Primarosa <simone.primarosa@gmail.com>
-Date: Sun, 8 Nov 2026 07:20:01 +0100
-Subject: [PATCH] feat: retry preemption with topology-aware victim selection
- to satisfy tas constraints
+Date: Mon, 1 Jan 2024 00:00:00 +0000
+Subject: [PATCH] feat: retry preemption with topology-aware victim selection to satisfy tas constraints
 
 When Kueue selects preemption candidates purely by priority without considering topology domains, the preemption targets can be spread across different domains. The resulting placement fails topology assignment checks, leaving the preemptor unadmitted and preventing quota from being utilized effectively.
 
 Introduce a topology-aware preemption retry mechanism that searches candidate placements across topology domains when standard preemption fails TAS constraints. Free candidates within coherent topology domains and select the candidate group with the lowest preemption cost. In classical preemption, evict a workload of another ClusterQueue only if that ClusterQueue keeps the nominal quota it borrowed, or if the workload, once evicted, still could not take its quota back by preempting within its own ClusterQueue; otherwise the two ClusterQueues reclaim the same capacity from each other in turn. Evaluate stability arithmetically and consider each victim's freed resources, reclaim policy, and ability to preempt while borrowing. Enable topology retries with TASPreemptionRetry.
+
+Order the candidates as ordinary preemption does, including LocalQueue usage under admission fair sharing, and prefer a domain only among candidates that tie.
 ---
 diff --git a/pkg/cache/scheduler/snapshot_workload_usage.go b/pkg/cache/scheduler/snapshot_workload_usage.go
 new file mode 100644
@@ -150,7 +151,7 @@ index 000000000..7a3fd978c
 +	return sum
 +}
 diff --git a/pkg/features/kube_features.go b/pkg/features/kube_features.go
-index ebfd68cee..39bb0ec2d 100644
+index aaa9a8a3b..d75e2600f 100644
 --- a/pkg/features/kube_features.go
 +++ b/pkg/features/kube_features.go
 @@ -30,6 +30,9 @@ import (
@@ -163,7 +164,7 @@ index ebfd68cee..39bb0ec2d 100644
  	// ElasticJobsViaWorkloadSlicesFlavorPlacement applies flavor placement to elastic pods.
  	ElasticJobsViaWorkloadSlicesFlavorPlacement featuregate.Feature = "ElasticJobsViaWorkloadSlicesFlavorPlacement"
  
-@@ -1157,6 +1160,7 @@ func init() {
+@@ -1166,6 +1169,7 @@ func init() {
  // older configs fail validation merely because they disabled TAS or failed-node
  // replacement.
  var defaultFeatureGateDependencies = map[featuregate.Feature][]featuregate.Feature{
@@ -171,7 +172,7 @@ index ebfd68cee..39bb0ec2d 100644
  	ElasticJobsViaWorkloadSlicesFlavorPlacement:         {ElasticJobsViaWorkloadSlicesFlavorChangeFromZero},
  	ElasticJobsViaWorkloadSlicesRayTemplateRestamp:      {ElasticJobsViaWorkloadSlices},
  	ElasticJobsViaWorkloadSlicesWholeReplicaSteps:       {ElasticJobsViaWorkloadSlicesWithPartialReplicaScaleUp},
-@@ -1209,6 +1213,7 @@ var defaultFeatureGateDependencies = map[featuregate.Feature][]featuregate.Featu
+@@ -1219,6 +1223,7 @@ var defaultFeatureGateDependencies = map[featuregate.Feature][]featuregate.Featu
  // Entries are separated from each other with blank lines to avoid sweeping gofmt changes
  // when adding or removing one entry.
  var defaultVersionedFeatureGates = map[featuregate.Feature]featuregate.VersionedSpecs{
@@ -180,7 +181,7 @@ index ebfd68cee..39bb0ec2d 100644
  	ElasticJobsViaWorkloadSlicesRayTemplateRestamp: {{Version: version.MustParse("0.21"), Default: false, PreRelease: featuregate.Alpha}},
  	ElasticJobsViaWorkloadSlicesWholeReplicaSteps:  {{Version: version.MustParse("0.21"), Default: false, PreRelease: featuregate.Alpha}},
 diff --git a/pkg/scheduler/assignment/native/native.go b/pkg/scheduler/assignment/native/native.go
-index b27b549d9..a9908fd86 100644
+index b0795d3da..aaf453675 100644
 --- a/pkg/scheduler/assignment/native/native.go
 +++ b/pkg/scheduler/assignment/native/native.go
 @@ -22,12 +22,14 @@ import (
@@ -271,19 +272,10 @@ index ee1efc874..dbbe462da 100644
  
  func (p *Plan) CanFit() bool {
 diff --git a/pkg/scheduler/preemption/classical/candidate_generator.go b/pkg/scheduler/preemption/classical/candidate_generator.go
-index a7c56f0c5..0d19a8473 100644
+index a7c56f0c5..971a340ef 100644
 --- a/pkg/scheduler/preemption/classical/candidate_generator.go
 +++ b/pkg/scheduler/preemption/classical/candidate_generator.go
-@@ -56,6 +56,8 @@ type candidateIterator struct {
- 	noCandidateFromOtherQueues        bool
- 	noCandidateForHierarchicalReclaim bool
- 	hierarchicalReclaimCtx            *HierarchicalPreemptionCtx
-+	// The sorted groups the candidates were assembled from.
-+	sameQueueCandidates, hierarchyCandidates, priorityCandidates []*candidateElem
- }
- 
- func (c *candidateIterator) NoCandidateFromOtherQueues() bool {
-@@ -136,27 +138,62 @@ func newCandidateIterator(
+@@ -136,27 +136,59 @@ func newCandidateIterator(
  	sameQueueCandidates := collectSameQueueCandidates(hierarchicalReclaimCtx)
  	hierarchyCandidates, priorityCandidates := collectCandidatesForHierarchicalReclaim(hierarchicalReclaimCtx)
  
@@ -299,31 +291,28 @@ index a7c56f0c5..0d19a8473 100644
 +		sameQueueCandidates, hierarchyCandidates, priorityCandidates, sortCandidates)
 +}
 +
-+// NewReorderedCandidateIterators sorts the candidates once by ordering, and
-+// returns a function that builds iterators offering the candidates that keep
-+// accepts, with each group stably re-sorted by reorder. It neither reads nor
-+// replaces the snapshot's candidate-order cache, so the reordering never leaks
-+// into other preemption attempts.
-+func NewReorderedCandidateIterators(
++// NewOrderedCandidateIterators collects the candidates once, and returns a
++// function that builds iterators offering the candidates that keep accepts,
++// sorted by ordering the way NewCandidateIterator sorts them. It neither reads
++// nor replaces the snapshot's candidate-order cache, so the ordering never
++// leaks into other preemption attempts.
++func NewOrderedCandidateIterators(
 +	hierarchicalReclaimCtx *HierarchicalPreemptionCtx,
 +	enabledAfs bool,
 +	frsNeedPreemption sets.Set[resources.FlavorResource],
 +	snapshot *schdcache.Snapshot,
-+	clock clock.Clock,
-+	ordering func(logr.Logger, bool, *workload.Info, *workload.Info, kueue.ClusterQueueReference, time.Time) int,
-+) func(reorder func(a, b *workload.Info) int, keep func(*workload.Info) bool) CandidateIterator {
-+	sorted := newCandidateIterator(hierarchicalReclaimCtx, enabledAfs, frsNeedPreemption, snapshot, clock, ordering)
-+	return func(reorder func(a, b *workload.Info) int, keep func(*workload.Info) bool) CandidateIterator {
-+		resort := func(candidates []*candidateElem) []*candidateElem {
-+			candidates = slices.DeleteFunc(slices.Clone(candidates), func(c *candidateElem) bool { return !keep(c.wl) })
-+			slices.SortStableFunc(candidates, func(a, b *candidateElem) int { return reorder(a.wl, b.wl) })
-+			return candidates
++) func(ordering func(a, b *workload.Info) int, keep func(*workload.Info) bool) CandidateIterator {
++	sameQueueCandidates := collectSameQueueCandidates(hierarchicalReclaimCtx)
++	hierarchyCandidates, priorityCandidates := collectCandidatesForHierarchicalReclaim(hierarchicalReclaimCtx)
++	return func(ordering func(a, b *workload.Info) int, keep func(*workload.Info) bool) CandidateIterator {
++		sortCandidates := func(candidates []*candidateElem) []*candidateElem {
++			return sortCandidateGroup(candidates, enabledAfs, func(a, b *candidateElem) int { return ordering(a.wl, b.wl) })
 +		}
-+		// Filtering a reordered group keeps its order, so the borrowing
-+		// subset needs no further sort.
-+		keepOrder := func(candidates []*candidateElem) []*candidateElem { return candidates }
++		kept := func(candidates []*candidateElem) []*candidateElem {
++			return sortCandidates(slices.DeleteFunc(slices.Clone(candidates), func(c *candidateElem) bool { return !keep(c.wl) }))
++		}
 +		return assembleCandidateIterator(hierarchicalReclaimCtx, enabledAfs, frsNeedPreemption, snapshot,
-+			resort(sorted.sameQueueCandidates), resort(sorted.hierarchyCandidates), resort(sorted.priorityCandidates), keepOrder)
++			kept(sameQueueCandidates), kept(hierarchyCandidates), kept(priorityCandidates), sortCandidates)
 +	}
 +}
 +
@@ -359,18 +348,8 @@ index a7c56f0c5..0d19a8473 100644
  				sameQueueCandidates,
  			)
  		}
-@@ -171,6 +208,9 @@ func newCandidateIterator(
- 		noCandidateFromOtherQueues:        len(hierarchyCandidates) == 0 && len(priorityCandidates) == 0,
- 		noCandidateForHierarchicalReclaim: len(hierarchyCandidates) == 0,
- 		hierarchicalReclaimCtx:            hierarchicalReclaimCtx,
-+		sameQueueCandidates:               sameQueueCandidates,
-+		hierarchyCandidates:               hierarchyCandidates,
-+		priorityCandidates:                priorityCandidates,
- 	}
- }
- 
 diff --git a/pkg/scheduler/preemption/classical_strategy.go b/pkg/scheduler/preemption/classical_strategy.go
-index ef94301c4..d50c66d9a 100644
+index ef94301c4..70675604c 100644
 --- a/pkg/scheduler/preemption/classical_strategy.go
 +++ b/pkg/scheduler/preemption/classical_strategy.go
 @@ -20,6 +20,7 @@ import (
@@ -443,9 +422,9 @@ index ef94301c4..d50c66d9a 100644
 +func classicalTopologyRetryAttempts(ctx context.Context, preemptor *Preemptor, preemptionCtx *preemptionCtx) []topologyRetryAttempt {
 +	log := log.FromContext(ctx)
 +	hierarchicalReclaimCtx, candidatesGenerator, attemptPossibleOpts := classicalPreemptionAttempts(ctx, preemptor, preemptionCtx)
-+	reorderedIterator := classical.NewReorderedCandidateIterators(
-+		hierarchicalReclaimCtx, preemptor.enabledAfs, preemptionCtx.frsNeedPreemption,
-+		preemptionCtx.snapshot, preemptor.clock, policy.CandidatesOrdering,
++	now := preemptor.clock.Now()
++	orderedIterator := classical.NewOrderedCandidateIterators(
++		hierarchicalReclaimCtx, preemptor.enabledAfs, preemptionCtx.frsNeedPreemption, preemptionCtx.snapshot,
 +	)
 +	stable := func(victims []reclaimVictim) bool {
 +		return stableReclaim(log, preemptionCtx, preemptor.workloadOrdering, victims)
@@ -477,8 +456,8 @@ index ef94301c4..d50c66d9a 100644
 +			candidates:     eligibleCandidates(candidatesGenerator, allowBorrowing),
 +			stable:         stable,
 +			strategy: func(preferred sets.Set[*workload.Info], keep func(*workload.Info) bool) iter.Seq[PreemptionStrategy] {
-+				iterator := reorderedIterator(func(a, b *workload.Info) int {
-+					return policy.CandidatesPreferenceOrdering(log, preemptor.enabledAfs, a, b, preemptionCtx.preemptorCQ.Name, preferred.Has)
++				iterator := orderedIterator(func(a, b *workload.Info) int {
++					return policy.CandidatesPreferenceOrdering(log, preemptor.enabledAfs, a, b, preemptionCtx.preemptorCQ.Name, now, preferred.Has)
 +				}, keep)
 +				return func(yield func(PreemptionStrategy) bool) {
 +					yield(newPreemptionStrategy(func(yieldCandidate func(*Target) bool) {
@@ -508,10 +487,10 @@ index ef94301c4..d50c66d9a 100644
 +	return candidates
 +}
 diff --git a/pkg/scheduler/preemption/fair_strategy.go b/pkg/scheduler/preemption/fair_strategy.go
-index e3c33c4fc..dcbc3f1e5 100644
+index e3c33c4fc..063a9e638 100644
 --- a/pkg/scheduler/preemption/fair_strategy.go
 +++ b/pkg/scheduler/preemption/fair_strategy.go
-@@ -64,12 +64,43 @@ func fairPreemptionStrategy(
+@@ -64,12 +64,44 @@ func fairPreemptionStrategy(
  	preemptionCtx *preemptionCtx,
  	fsStrategies []fairsharing.Strategy,
  ) iter.Seq[PreemptionStrategy] {
@@ -532,13 +511,14 @@ index e3c33c4fc..dcbc3f1e5 100644
 +	if !found {
 +		return nil
 +	}
++	now := preemptor.clock.Now()
 +	return []topologyRetryAttempt{{
 +		allowBorrowing: true,
 +		candidates:     candidateWls,
 +		strategy: func(preferred sets.Set[*workload.Info], keep func(*workload.Info) bool) iter.Seq[PreemptionStrategy] {
 +			ordered := slices.DeleteFunc(slices.Clone(candidateWls), func(wl *workload.Info) bool { return !keep(wl) })
-+			slices.SortStableFunc(ordered, func(a, b *workload.Info) int {
-+				return cmp.Or(cmp.Compare(a.ClusterQueue, b.ClusterQueue), policy.CandidatesPreferenceOrdering(log, preemptor.enabledAfs, a, b, preemptionCtx.preemptorCQ.Name, preferred.Has))
++			slices.SortFunc(ordered, func(a, b *workload.Info) int {
++				return cmp.Or(cmp.Compare(a.ClusterQueue, b.ClusterQueue), policy.CandidatesPreferenceOrdering(log, preemptor.enabledAfs, a, b, preemptionCtx.preemptorCQ.Name, now, preferred.Has))
 +			})
 +			return fairStrategies(ctx, preemptionCtx, fsStrategies, ordered)
 +		},
@@ -557,7 +537,7 @@ index e3c33c4fc..dcbc3f1e5 100644
  	}
  	// With AdmissionFairSharing, candidatesOrdering compares LocalQueue usage
  	// only between Workloads of the same ClusterQueue, so it can't order
-@@ -90,7 +121,20 @@ func fairPreemptionStrategy(
+@@ -90,7 +122,20 @@ func fairPreemptionStrategy(
  			klog.KObj(preemptionCtx.preemptor.Obj),
  		)
  	}
@@ -579,10 +559,10 @@ index e3c33c4fc..dcbc3f1e5 100644
  		targetsInPreemptorCQ := false
  
 diff --git a/pkg/scheduler/preemption/policy/ordering.go b/pkg/scheduler/preemption/policy/ordering.go
-index 7d1c8b35f..0d511dd14 100644
+index 7d1c8b35f..03295aa6a 100644
 --- a/pkg/scheduler/preemption/policy/ordering.go
 +++ b/pkg/scheduler/preemption/policy/ordering.go
-@@ -40,6 +40,49 @@ import (
+@@ -40,6 +40,50 @@ import (
  // 3. Workloads with lower priority first.
  // 4. Workloads admitted more recently first.
  func CandidatesOrdering(log logr.Logger, afsEnabled bool, a, b *workload.Info, cq kueue.ClusterQueueReference, now time.Time) int {
@@ -609,20 +589,21 @@ index 7d1c8b35f..0d511dd14 100644
 +	)
 +}
 +
-+// CandidatesPreferenceOrdering compares criteria 0-2 of CandidatesOrdering,
-+// then orders preferred workloads first. Stable-sorting candidates already in
-+// CandidatesOrdering by it puts the preferred workloads before the others
-+// that tie on criteria 0-2 and keeps the remaining order. A topology retry
-+// uses it to free one topology domain even when the domain's workloads do not
-+// have the lowest priorities; every candidate still has to pass the
-+// preemption policy.
-+func CandidatesPreferenceOrdering(log logr.Logger, afsEnabled bool, a, b *workload.Info, cq kueue.ClusterQueueReference, preferred func(*workload.Info) bool) int {
++// CandidatesPreferenceOrdering is CandidatesOrdering with the preferred
++// workloads before the others that tie on criteria 0-2. A topology retry uses
++// it to free one topology domain even when the domain's workloads do not have
++// the lowest priorities; every candidate still has to pass the preemption
++// policy.
++func CandidatesPreferenceOrdering(log logr.Logger, afsEnabled bool, a, b *workload.Info, cq kueue.ClusterQueueReference, now time.Time, preferred func(*workload.Info) bool) int {
 +	return cmputil.LazyOr(
 +		func() int {
 +			return candidatesOrderingBeforePriority(log, afsEnabled, a, b, cq)
 +		},
 +		func() int {
 +			return cmputil.CompareBool(preferred(b), preferred(a))
++		},
++		func() int {
++			return CandidatesOrdering(log, afsEnabled, a, b, cq, now)
 +		},
 +	)
 +}
@@ -632,7 +613,7 @@ index 7d1c8b35f..0d511dd14 100644
  	return cmputil.LazyOr(
  		func() int {
  			return cmputil.CompareBool(
-@@ -64,22 +107,6 @@ func CandidatesOrdering(log logr.Logger, afsEnabled bool, a, b *workload.Info, c
+@@ -64,22 +108,6 @@ func CandidatesOrdering(log logr.Logger, afsEnabled bool, a, b *workload.Info, c
  			}
  			return 0
  		},
@@ -2130,10 +2111,10 @@ index 000000000..be59dc10f
 +	return false
 +}
 diff --git a/pkg/scheduler/scheduler.go b/pkg/scheduler/scheduler.go
-index 574a99776..d4aede084 100644
+index e664a68ed..c6122cc4d 100644
 --- a/pkg/scheduler/scheduler.go
 +++ b/pkg/scheduler/scheduler.go
-@@ -1916,6 +1916,7 @@ func (s *Scheduler) computeAssignmentPlan(ctx context.Context, log logr.Logger,
+@@ -1918,6 +1918,7 @@ func (s *Scheduler) computeAssignmentPlan(ctx context.Context, log logr.Logger,
  
  	initialAssignment := flvAssigner.AssignFlavors(ctx, log, nil)
  	assignmentPlan := planner.Plan(ctx, &initialAssignment)
@@ -2141,7 +2122,7 @@ index 574a99776..d4aede084 100644
  
  	if !assignmentPlan.CanFit() && assignmentPlan.Error == nil && workload.MinCountsUsable(wl.Obj) {
  		// bestPA is tracked here, not returned by fitsFn(), so it can't drift from
-@@ -1943,6 +1944,11 @@ func (s *Scheduler) computeAssignmentPlan(ctx context.Context, log logr.Logger,
+@@ -1945,6 +1946,11 @@ func (s *Scheduler) computeAssignmentPlan(ctx context.Context, log logr.Logger,
  			assignmentPlan = *bestPartialPlan
  		}
  	}
@@ -2175,6 +2156,127 @@ index 51ed4915a..dc57674cf 100644
  		// AdmissionFairSharingAnchorAtQuotaReservation only does anything while AdmissionFairSharing
  		// is enabled, so the registry has to reject the combination rather than silently
  		// ignoring the anchor. Now that the anchor defaults to enabled, the dependency
+diff --git a/pkg/scheduler/preemption/classical/ordered_candidates_test.go b/pkg/scheduler/preemption/classical/ordered_candidates_test.go
+new file mode 100644
+index 000000000..0cf438307
+--- /dev/null
++++ b/pkg/scheduler/preemption/classical/ordered_candidates_test.go
+@@ -0,0 +1,115 @@
++/*
++Copyright The Kubernetes Authors.
++
++Licensed under the Apache License, Version 2.0 (the "License");
++you may not use this file except in compliance with the License.
++You may obtain a copy of the License at
++
++    http://www.apache.org/licenses/LICENSE-2.0
++
++Unless required by applicable law or agreed to in writing, software
++distributed under the License is distributed on an "AS IS" BASIS,
++WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++See the License for the specific language governing permissions and
++limitations under the License.
++*/
++
++package classical_test
++
++import (
++	"fmt"
++	"math/rand"
++	"testing"
++	"time"
++
++	corev1 "k8s.io/api/core/v1"
++	"k8s.io/apimachinery/pkg/util/sets"
++
++	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
++	schdcache "sigs.k8s.io/kueue/pkg/cache/scheduler"
++	"sigs.k8s.io/kueue/pkg/resources"
++	"sigs.k8s.io/kueue/pkg/scheduler/preemption/classical"
++	"sigs.k8s.io/kueue/pkg/scheduler/preemption/policy"
++	utilqueue "sigs.k8s.io/kueue/pkg/util/queue"
++	utiltesting "sigs.k8s.io/kueue/pkg/util/testing"
++	utiltestingapi "sigs.k8s.io/kueue/pkg/util/testing/v1beta2"
++	"sigs.k8s.io/kueue/pkg/workload"
++)
++
++// Preferring some candidates must not put a workload of a less used LocalQueue before one of a
++// more used LocalQueue of the same ClusterQueue, whatever the candidates of other ClusterQueues.
++func TestOrderedCandidateIteratorsFollowLocalQueueUsage(t *testing.T) {
++	now := time.Now()
++	ctx, log := utiltesting.ContextWithLog(t)
++	frs := sets.New(resources.FlavorResource{Flavor: "default", Resource: corev1.ResourceCPU})
++	usage := func(queue, localQueue int) float64 { return float64((queue*7 + localQueue*3) % 5) }
++
++	for seed := range 50 {
++		r := rand.New(rand.NewSource(int64(seed)))
++		var workloads []kueue.Workload
++		usages := make(map[string]float64)
++		preferred := sets.New[string]()
++		for i := range 40 {
++			name, queue, localQueue := fmt.Sprintf("w%02d", i), r.Intn(3), r.Intn(3)
++			usages[name] = usage(queue, localQueue)
++			if r.Intn(3) == 0 {
++				preferred.Insert(name)
++			}
++			admission := utiltestingapi.MakeAdmission(kueue.ClusterQueueReference(fmt.Sprintf("q%d", queue))).PodSets(
++				utiltestingapi.MakePodSetAssignment(kueue.DefaultPodSetName).Assignment(corev1.ResourceCPU, "default", "1").Obj()).Obj()
++			workloads = append(workloads, *utiltestingapi.MakeWorkload(name, "ns").
++				Queue(kueue.LocalQueueName(fmt.Sprintf("q%d-lq%d", queue, localQueue))).
++				Priority(int32(r.Intn(5))).Request(corev1.ResourceCPU, "1").ReserveQuotaAt(admission, now).Obj())
++		}
++		cqCache := schdcache.New(utiltesting.NewClientBuilder().WithLists(&kueue.WorkloadList{Items: workloads}).Build())
++		cqCache.AddOrUpdateResourceFlavor(log, utiltestingapi.MakeResourceFlavor("default").Obj())
++		for name, nominal := range map[string]string{"preemptor": "40", "q0": "0", "q1": "0", "q2": "0"} {
++			if err := cqCache.AddClusterQueue(ctx, utiltestingapi.MakeClusterQueue(name).Cohort("cohort").
++				ResourceGroup(*utiltestingapi.MakeFlavorQuotas("default").Resource(corev1.ResourceCPU, nominal).Obj()).
++				Preemption(kueue.ClusterQueuePreemption{ReclaimWithinCohort: kueue.PreemptionPolicyAny}).Obj()); err != nil {
++				t.Fatal(err)
++			}
++		}
++		snapshot, err := cqCache.Snapshot(ctx)
++		if err != nil {
++			t.Fatal(err)
++		}
++		for _, cq := range snapshot.ClusterQueues() {
++			for _, wl := range cq.Workloads {
++				wl.LocalQueueFSUsage = new(usages[wl.Obj.Name])
++			}
++		}
++
++		iterators := classical.NewOrderedCandidateIterators(&classical.HierarchicalPreemptionCtx{
++			Log:               log,
++			Wl:                utiltestingapi.MakeWorkload("incoming", "ns").Priority(10).Obj(),
++			Cq:                snapshot.ClusterQueue("preemptor"),
++			FrsNeedPreemption: frs,
++			Requests:          resources.FlavorResourceQuantities{{Flavor: "default", Resource: corev1.ResourceCPU}: resources.NewAmount(1000)},
++		}, true, frs, snapshot)
++		iterator := iterators(func(a, b *workload.Info) int {
++			return policy.CandidatesPreferenceOrdering(log, true, a, b, "preemptor", now, func(wl *workload.Info) bool { return preferred.Has(wl.Obj.Name) })
++		}, func(*workload.Info) bool { return true })
++
++		var offered []*workload.Info
++		for wl, _ := iterator.Next(true); wl != nil; wl, _ = iterator.Next(true) {
++			for _, earlier := range offered {
++				if earlier.ClusterQueue != wl.ClusterQueue {
++					continue
++				}
++				if *earlier.LocalQueueFSUsage < *wl.LocalQueueFSUsage {
++					t.Errorf("seed %d: %s (usage %v) is offered before %s (usage %v)", seed,
++						earlier.Obj.Name, *earlier.LocalQueueFSUsage, wl.Obj.Name, *wl.LocalQueueFSUsage)
++				}
++				if utilqueue.KeyFromWorkload(earlier.Obj) == utilqueue.KeyFromWorkload(wl.Obj) &&
++					!preferred.Has(earlier.Obj.Name) && preferred.Has(wl.Obj.Name) {
++					t.Errorf("seed %d: %s is offered before the preferred %s", seed, earlier.Obj.Name, wl.Obj.Name)
++				}
++			}
++			offered = append(offered, wl)
++		}
++		if len(offered) != len(workloads) {
++			t.Fatalf("seed %d: %d candidates offered, want %d", seed, len(offered), len(workloads))
++		}
++	}
++}
 diff --git a/pkg/scheduler/preemption/preemption_tas_bench_test.go b/pkg/scheduler/preemption/preemption_tas_bench_test.go
 new file mode 100644
 index 000000000..2ed96e848

@@ -76,10 +76,6 @@ spec:
                 if [ -n "$claims" ]; then break; fi
                 sleep 1
               done
-              attempt=$(kubectl get nodeclaims -l "kueue.x-k8s.io/workload-namespace=${NS}" -o jsonpath='{.items[-1].metadata.labels.kueue\.x-k8s\.io/karpenter-attempt}' 2>/dev/null || true)
-              if [ -n "$attempt" ]; then
-                kubectl label node "$node_name" "kueue.x-k8s.io/karpenter-attempt=${attempt}" --overwrite
-              fi
               for nc in $(kubectl get nodeclaims -l "kueue.x-k8s.io/workload-namespace=${NS}" -o name); do
                 kubectl patch "$nc" --subresource=status --type=merge \
                   -p "{\"status\":{\"conditions\":[{\"type\":\"Launched\",\"status\":\"True\",\"reason\":\"Launched\",\"lastTransitionTime\":\"2026-01-01T00:00:00Z\"}],\"nodeName\":\"${node_name}\"}}"
@@ -150,10 +146,6 @@ spec:
                 sleep 1
               done
               for nc in $unlaunched; do
-                attempt=$(kubectl get nodeclaim "$nc" -o jsonpath='{.metadata.labels.kueue\.x-k8s\.io/karpenter-attempt}' 2>/dev/null || true)
-                if [ -n "$attempt" ]; then
-                  kubectl label node "$node_name" "kueue.x-k8s.io/karpenter-attempt=${attempt}" --overwrite
-                fi
                 kubectl patch nodeclaim "$nc" --subresource=status --type=merge \
                   -p "{\"status\":{\"conditions\":[{\"type\":\"Launched\",\"status\":\"True\",\"reason\":\"Launched\",\"lastTransitionTime\":\"2026-01-01T00:00:00Z\"}],\"nodeName\":\"${node_name}\"}}"
               done
@@ -192,39 +184,9 @@ spec:
                 sleep 1
               done
               for nc in $unlaunched; do
-                attempt=$(kubectl get nodeclaim "$nc" -o jsonpath='{.metadata.labels.kueue\.x-k8s\.io/karpenter-attempt}' 2>/dev/null || true)
-                if [ -n "$attempt" ]; then
-                  kubectl label node "$node_name" "kueue.x-k8s.io/karpenter-attempt=${attempt}" --overwrite
-                fi
                 kubectl patch nodeclaim "$nc" --subresource=status --type=merge \
                   -p "{\"status\":{\"conditions\":[{\"type\":\"Launched\",\"status\":\"True\",\"reason\":\"Launched\",\"lastTransitionTime\":\"2026-01-01T00:00:00Z\"}],\"nodeName\":\"${node_name}\"}}"
               done
-
-    # The kind cluster has one node standing in for every NodeClaim, and each launch step stamps it with that claim's
-    # attempt label. A worker the slice replacement recreated can still be pending for an earlier attempt when 07a
-    # stamps the preemptor's, so once the preemptor's pods are bound, the node takes the pending worker's attempt.
-    - name: 07b-place-pending-workers
-      try:
-        - script:
-            timeout: 120s
-            env:
-              - name: NS
-                value: ($namespace)
-            content: |
-              node_name=$(kubectl get nodes -o jsonpath='{.items[0].metadata.name}')
-              for i in $(seq 1 90); do
-                running=$(kubectl get pods -n "$NS" -l job-name=urgent-batch-job --field-selector=status.phase=Running -o name | wc -l)
-                if [ "$running" -ge 3 ]; then break; fi
-                sleep 1
-              done
-              for i in $(seq 1 20); do
-                attempt=$(kubectl get pods -n "$NS" -l ray.io/group=workers --field-selector=status.phase=Pending -o json | jq -r '[.items[] | select((.spec.schedulingGates // []) | length == 0) | .spec | (.nodeSelector["kueue.x-k8s.io/karpenter-attempt"] // empty), (.affinity.nodeAffinity.requiredDuringSchedulingIgnoredDuringExecution.nodeSelectorTerms[]?.matchExpressions[]? | select(.key == "kueue.x-k8s.io/karpenter-attempt") | .values[0])] | first // empty')
-                if [ -n "$attempt" ]; then break; fi
-                sleep 1
-              done
-              if [ -n "$attempt" ]; then
-                kubectl label node "$node_name" "kueue.x-k8s.io/karpenter-attempt=${attempt}" --overwrite
-              fi
 
     - name: 08-assert-partial-preemption-and-head-survival
       try:
@@ -357,10 +319,6 @@ spec:
                 sleep 1
               done
               for nc in $unlaunched; do
-                attempt=$(kubectl get nodeclaim "$nc" -o jsonpath='{.metadata.labels.kueue\.x-k8s\.io/karpenter-attempt}' 2>/dev/null || true)
-                if [ -n "$attempt" ]; then
-                  kubectl label node "$node_name" "kueue.x-k8s.io/karpenter-attempt=${attempt}" --overwrite
-                fi
                 kubectl patch nodeclaim "$nc" --subresource=status --type=merge \
                   -p "{\"status\":{\"conditions\":[{\"type\":\"Launched\",\"status\":\"True\",\"reason\":\"Launched\",\"lastTransitionTime\":\"2026-01-01T00:00:00Z\"}],\"nodeName\":\"${node_name}\"}}"
               done
@@ -430,10 +388,6 @@ spec:
                 if [ -n "$claims" ]; then break; fi
                 sleep 1
               done
-              attempt=$(kubectl get nodeclaims -l "kueue.x-k8s.io/workload-namespace=${NS}" -o jsonpath='{.items[-1].metadata.labels.kueue\.x-k8s\.io/karpenter-attempt}' 2>/dev/null || true)
-              if [ -n "$attempt" ]; then
-                kubectl label node "$node_name" "kueue.x-k8s.io/karpenter-attempt=${attempt}" --overwrite
-              fi
               for nc in $(kubectl get nodeclaims -l "kueue.x-k8s.io/workload-namespace=${NS}" -o name); do
                 kubectl patch "$nc" --subresource=status --type=merge \
                   -p "{\"status\":{\"conditions\":[{\"type\":\"Launched\",\"status\":\"True\",\"reason\":\"Launched\",\"lastTransitionTime\":\"2026-01-01T00:00:00Z\"}],\"nodeName\":\"${node_name}\"}}"
@@ -533,10 +487,6 @@ spec:
                 if [ -n "$claims" ]; then break; fi
                 sleep 1
               done
-              attempt=$(kubectl get nodeclaims -l "kueue.x-k8s.io/workload-namespace=${NS}" -o jsonpath='{.items[-1].metadata.labels.kueue\.x-k8s\.io/karpenter-attempt}' 2>/dev/null || true)
-              if [ -n "$attempt" ]; then
-                kubectl label node "$node_name" "kueue.x-k8s.io/karpenter-attempt=${attempt}" --overwrite
-              fi
               for nc in $(kubectl get nodeclaims -l "kueue.x-k8s.io/workload-namespace=${NS}" -o name); do
                 kubectl patch "$nc" --subresource=status --type=merge \
                   -p "{\"status\":{\"conditions\":[{\"type\":\"Launched\",\"status\":\"True\",\"reason\":\"Launched\",\"lastTransitionTime\":\"2026-01-01T00:00:00Z\"}],\"nodeName\":\"${node_name}\"}}"
@@ -773,10 +723,6 @@ spec:
                 if [ -n "$claims" ]; then break; fi
                 sleep 1
               done
-              attempt=$(kubectl get nodeclaims -l "kueue.x-k8s.io/workload-namespace=${NS}" -o jsonpath='{.items[-1].metadata.labels.kueue\.x-k8s\.io/karpenter-attempt}' 2>/dev/null || true)
-              if [ -n "$attempt" ]; then
-                kubectl label node "$node_name" "kueue.x-k8s.io/karpenter-attempt=${attempt}" --overwrite
-              fi
               for nc in $(kubectl get nodeclaims -l "kueue.x-k8s.io/workload-namespace=${NS}" -o name); do
                 kubectl patch "$nc" --subresource=status --type=merge \
                   -p "{\"status\":{\"conditions\":[{\"type\":\"Launched\",\"status\":\"True\",\"reason\":\"Launched\",\"lastTransitionTime\":\"2026-01-01T00:00:00Z\"}],\"nodeName\":\"${node_name}\"}}"
@@ -819,10 +765,6 @@ spec:
                 sleep 1
               done
               for nc in $unlaunched; do
-                attempt=$(kubectl get nodeclaim "$nc" -o jsonpath='{.metadata.labels.kueue\.x-k8s\.io/karpenter-attempt}' 2>/dev/null || true)
-                if [ -n "$attempt" ]; then
-                  kubectl label node "$node_name" "kueue.x-k8s.io/karpenter-attempt=${attempt}" --overwrite
-                fi
                 kubectl patch nodeclaim "$nc" --subresource=status --type=merge \
                   -p "{\"status\":{\"conditions\":[{\"type\":\"Launched\",\"status\":\"True\",\"reason\":\"Launched\",\"lastTransitionTime\":\"2026-01-01T00:00:00Z\"}],\"nodeName\":\"${node_name}\"}}"
               done

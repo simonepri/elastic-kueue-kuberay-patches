@@ -1,6 +1,6 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Simone Primarosa <simone.primarosa@gmail.com>
-Date: Thu, 10 Dec 2026 12:00:00 +0000
+Date: Mon, 1 Jan 2024 00:00:00 +0000
 Subject: [PATCH] fix: restore jobset child templates before readmission
 
 JobSet v0.13.1 merges a resumed JobSet's scheduling fields into existing child Jobs. Restoring the JobSet template alone leaves fields from the previous admission in those Jobs, so a different flavor can inherit stale selectors or tolerations. https://github.com/kubernetes-sigs/jobset/issues/1347 discusses the related alternative of deleting child Jobs on suspension.
@@ -121,7 +121,7 @@ index 000000000..7a6b87440
 +	return nil
 +}
 diff --git a/pkg/controller/jobframework/reconciler.go b/pkg/controller/jobframework/reconciler.go
-index 80d590eef..587b55773 100644
+index 0093637f7..ad041298e 100644
 --- a/pkg/controller/jobframework/reconciler.go
 +++ b/pkg/controller/jobframework/reconciler.go
 @@ -103,6 +103,7 @@ type JobReconciler struct {
@@ -150,7 +150,7 @@ index 80d590eef..587b55773 100644
  		if err := r.startJob(ctx, job, job.Object(), wl); err != nil {
  			// A composable job may have partially started before returning an error.
  			// Finishing its Workload here would release quota while those members are still running.
-@@ -3109,6 +3114,7 @@ func (r *genericReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
+@@ -3107,6 +3112,7 @@ func (r *genericReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
  }
  
  func (r *genericReconciler) SetupWithManager(mgr ctrl.Manager) error {
@@ -476,10 +476,10 @@ index 9f1b83345..87c7d3404 100644
  }
  
 diff --git a/pkg/features/kube_features.go b/pkg/features/kube_features.go
-index 0a9e3b75b..1d648012c 100644
+index 3210ab31d..636569e7c 100644
 --- a/pkg/features/kube_features.go
 +++ b/pkg/features/kube_features.go
-@@ -1078,6 +1078,9 @@ const (
+@@ -1087,6 +1087,9 @@ const (
  	// workload tolerates downscaling.
  	PartialPreemption featuregate.Feature = "PartialPreemption"
  
@@ -489,7 +489,7 @@ index 0a9e3b75b..1d648012c 100644
  	// DeferJobTemplateRestore waits for stopped Jobs before restoring their templates.
  	DeferJobTemplateRestore featuregate.Feature = "DeferJobTemplateRestore"
  
-@@ -1246,6 +1249,10 @@ var defaultFeatureGateDependencies = map[featuregate.Feature][]featuregate.Featu
+@@ -1256,6 +1259,10 @@ var defaultFeatureGateDependencies = map[featuregate.Feature][]featuregate.Featu
  // Entries are separated from each other with blank lines to avoid sweeping gofmt changes
  // when adding or removing one entry.
  var defaultVersionedFeatureGates = map[featuregate.Feature]featuregate.VersionedSpecs{

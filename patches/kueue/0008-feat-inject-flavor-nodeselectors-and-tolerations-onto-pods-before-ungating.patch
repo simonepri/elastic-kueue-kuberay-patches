@@ -1,18 +1,20 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Simone Primarosa <simone.primarosa@gmail.com>
-Date: Sat, 7 Nov 2026 12:00:00 +01:00
+Date: Mon, 1 Jan 2024 00:00:00 +0000
 Subject: [PATCH] feat: inject flavor nodeselectors and tolerations onto pods before ungating
 
 When Kueue admits elastic workloads with zero initial replicas or reassigns flavors across slices, newly created pods bypass the initial job template injection cycle and lack the node selectors and tolerations required by their assigned ResourceFlavor. As a result, ungated pods can schedule onto incompatible cluster nodes or fail scheduling entirely.
 
 Defer flavor node selectors and tolerations from elastic job pod templates to individual pods, recording the deferral on the Workload. In ElasticJobUngater, dynamically inject assigned flavor node selectors and tolerations onto gated pods before removing the scheduling gate, recycling any pods whose immutable specs conflict with updated flavor placement. Enable per-pod flavor placement with ElasticJobsViaWorkloadSlicesFlavorPlacement and retain placement for marked in-flight workloads.
+
+When the current flavor has no topology, also release the topology gate that the template kept from an earlier flavor, since nothing else removes it.
 ---
 diff --git a/pkg/controller/elasticjobs/elastic_flavor_placement.go b/pkg/controller/elasticjobs/elastic_flavor_placement.go
 new file mode 100644
-index 000000000..4c3b2af27
+index 000000000..9939e3fa1
 --- /dev/null
 +++ b/pkg/controller/elasticjobs/elastic_flavor_placement.go
-@@ -0,0 +1,129 @@
+@@ -0,0 +1,133 @@
 +/*
 +Copyright The Kubernetes Authors.
 +
@@ -66,7 +68,9 @@ index 000000000..4c3b2af27
 +// addFlavorPlacement adds the node labels and tolerations of the ResourceFlavors
 +// that wl assigns to the PodSet. The job template does not carry them (see
 +// deferFlavorPlacementToPods in the job framework), because a PodSet that had no
-+// Pods may move to another flavor, and only the Pods can follow it.
++// Pods may move to another flavor, and only the Pods can follow it. For the same reason the
++// template may carry the topology gate of an earlier flavor, which nobody else removes when
++// the current one has no topology.
 +func addFlavorPlacement(ctx context.Context, c client.Client, wl *kueue.Workload, podSetName kueue.PodSetReference, update *podAdmissionUpdate) error {
 +	if !workloadslicing.FlavorPlacementOnPods(wl) || wl.Status.Admission == nil {
 +		return nil
@@ -76,7 +80,8 @@ index 000000000..4c3b2af27
 +	if psIdx == -1 || psaIdx == -1 {
 +		return nil
 +	}
-+	info, err := podset.FromAssignment(ctx, c, &wl.Status.Admission.PodSetAssignments[psaIdx], &wl.Spec.PodSets[psIdx])
++	assignment := &wl.Status.Admission.PodSetAssignments[psaIdx]
++	info, err := podset.FromAssignment(ctx, c, assignment, &wl.Spec.PodSets[psIdx])
 +	if err != nil {
 +		return fmt.Errorf("reading the ResourceFlavors of PodSet %q: %w", podSetName, err)
 +	}
@@ -87,6 +92,7 @@ index 000000000..4c3b2af27
 +	}
 +	utilmaps.Copy(&update.nodeSelector, info.NodeSelector)
 +	update.tolerations = append(update.tolerations, info.Tolerations...)
++	update.withoutTopology = assignment.TopologyAssignment == nil && assignment.DelayedTopologyRequest == nil
 +	return nil
 +}
 +
@@ -143,7 +149,7 @@ index 000000000..4c3b2af27
 +	return true, nil
 +}
 diff --git a/pkg/controller/elasticjobs/elastic_job_ungater.go b/pkg/controller/elasticjobs/elastic_job_ungater.go
-index b2612c685..3555d5c37 100644
+index d1fb44aba..e87c59de3 100644
 --- a/pkg/controller/elasticjobs/elastic_job_ungater.go
 +++ b/pkg/controller/elasticjobs/elastic_job_ungater.go
 @@ -29,6 +29,7 @@ import (
@@ -154,7 +160,7 @@ index b2612c685..3555d5c37 100644
  	"k8s.io/client-go/util/workqueue"
  	"k8s.io/klog/v2"
  	"k8s.io/utils/clock"
-@@ -74,12 +75,13 @@ type elasticJobUngater struct {
+@@ -73,12 +74,13 @@ type elasticJobUngater struct {
  	expectationsStore *expectations.Store
  	roleTracker       *roletracker.RoleTracker
  	customLabels      *metrics.CustomLabels
@@ -169,7 +175,7 @@ index b2612c685..3555d5c37 100644
  // +kubebuilder:rbac:groups=kueue.x-k8s.io,resources=workloads,verbs=get;list;watch
  
  func SetupWithManager(mgr ctrl.Manager, cfg *configapi.Configuration, roleTracker *roletracker.RoleTracker, customLabels *metrics.CustomLabels) (string, error) {
-@@ -89,6 +91,7 @@ func SetupWithManager(mgr ctrl.Manager, cfg *configapi.Configuration, roleTracke
+@@ -88,6 +90,7 @@ func SetupWithManager(mgr ctrl.Manager, cfg *configapi.Configuration, roleTracke
  		expectationsStore: expectations.NewStore(ControllerName),
  		roleTracker:       roleTracker,
  		customLabels:      customLabels,
@@ -177,7 +183,7 @@ index b2612c685..3555d5c37 100644
  	}
  	podHandler := elasticPodHandler{
  		client:            r.client,
-@@ -175,7 +178,7 @@ func (r *elasticJobUngater) Reconcile(ctx context.Context, req reconcile.Request
+@@ -174,7 +177,7 @@ func (r *elasticJobUngater) Reconcile(ctx context.Context, req reconcile.Request
  		var ungated bool
  		e := utilclient.Patch(ctx, r.client, pod, func() (bool, error) {
  			podSetName := utilpod.PodSetName(pod)
@@ -186,7 +192,26 @@ index b2612c685..3555d5c37 100644
  			if err != nil {
  				return false, err
  			}
-@@ -323,13 +326,18 @@ func (r *elasticJobUngater) podsToUngate(ctx context.Context, wl *kueue.Workload
+@@ -206,6 +209,8 @@ type podAdmissionUpdate struct {
+ 	annotations  map[string]string
+ 	nodeSelector map[string]string
+ 	tolerations  []corev1.Toleration
++	// withoutTopology is set when the PodSet is admitted without a topology assignment.
++	withoutTopology bool
+ }
+ 
+ func admissionUpdateForPodSet(wl *kueue.Workload, podSetName kueue.PodSetReference) (podAdmissionUpdate, error) {
+@@ -283,6 +288,9 @@ func refreshPodAdmission(pod *corev1.Pod, update podAdmissionUpdate) (bool, erro
+ 	if addTolerations(pod, update.tolerations) {
+ 		changed = true
+ 	}
++	if update.withoutTopology && utilpod.Ungate(pod, kueue.TopologySchedulingGate) {
++		changed = true
++	}
+ 	return changed, nil
+ }
+ 
+@@ -322,13 +330,18 @@ func (r *elasticJobUngater) podsToUngate(ctx context.Context, wl *kueue.Workload
  			update, found := admissionUpdates[ps]
  			if !found {
  				var err error
@@ -207,7 +232,7 @@ index b2612c685..3555d5c37 100644
  					"pod", klog.KObj(p), "podSet", ps)
  				continue
 diff --git a/pkg/controller/jobframework/reconciler.go b/pkg/controller/jobframework/reconciler.go
-index 88e87bb0b..0e69636c2 100644
+index 6ed35d2dc..8738eaba8 100644
 --- a/pkg/controller/jobframework/reconciler.go
 +++ b/pkg/controller/jobframework/reconciler.go
 @@ -2024,6 +2024,9 @@ func expectedRunningPodSets(ctx context.Context, c client.Client, wl *kueue.Work
@@ -370,16 +395,16 @@ index 88e87bb0b..0e69636c2 100644
  
  	// Lookup existing slice for a given job.
  	workloadSlices, err := workloadslicing.FindNotFinishedWorkloads(ctx, clnt, job.Object(), job.GVK())
-@@ -2434,6 +2538,9 @@ func prepareWorkloadSlice(ctx context.Context, clnt client.Client, job GenericJo
- 			originName = oldSlice.Name
- 		}
- 		metav1.SetMetaDataAnnotation(&wl.ObjectMeta, kueue.WorkloadSliceNameAnnotation, originName)
-+		if oldSlice.Annotations[workloadslicing.FlavorPlacementOnPodsAnnotation] == "true" {
-+			metav1.SetMetaDataAnnotation(&wl.ObjectMeta, workloadslicing.FlavorPlacementOnPodsAnnotation, "true")
-+		}
- 		return nil
- 	default:
- 		// Any other slices length is invalid. I.E, we expect to have at most 1 "current/old" workload slice.
+@@ -2438,6 +2542,9 @@ func prepareWorkloadSlice(ctx context.Context, clnt client.Client, job GenericJo
+ 		originName = oldSlice.Name
+ 	}
+ 	metav1.SetMetaDataAnnotation(&wl.ObjectMeta, kueue.WorkloadSliceNameAnnotation, originName)
++	if oldSlice.Annotations[workloadslicing.FlavorPlacementOnPodsAnnotation] == "true" {
++		metav1.SetMetaDataAnnotation(&wl.ObjectMeta, workloadslicing.FlavorPlacementOnPodsAnnotation, "true")
++	}
+ 	return nil
+ }
+ 
 diff --git a/pkg/controller/jobs/raycluster/elastic_template_restamp.go b/pkg/controller/jobs/raycluster/elastic_template_restamp.go
 index eda9a8ae5..a36a97454 100644
 --- a/pkg/controller/jobs/raycluster/elastic_template_restamp.go
@@ -405,7 +430,7 @@ index eda9a8ae5..a36a97454 100644
  		if _, found := template.Spec.NodeSelector[key]; !found {
  			if template.Spec.NodeSelector == nil {
 diff --git a/pkg/features/kube_features.go b/pkg/features/kube_features.go
-index 6f4721bda..ebfd68cee 100644
+index fb56525cb..aaa9a8a3b 100644
 --- a/pkg/features/kube_features.go
 +++ b/pkg/features/kube_features.go
 @@ -30,6 +30,9 @@ import (
@@ -418,7 +443,7 @@ index 6f4721bda..ebfd68cee 100644
  	// ElasticJobsViaWorkloadSlicesRayTemplateRestamp restores elastic Ray job template metadata on update.
  	ElasticJobsViaWorkloadSlicesRayTemplateRestamp featuregate.Feature = "ElasticJobsViaWorkloadSlicesRayTemplateRestamp"
  
-@@ -1154,6 +1157,7 @@ func init() {
+@@ -1163,6 +1166,7 @@ func init() {
  // older configs fail validation merely because they disabled TAS or failed-node
  // replacement.
  var defaultFeatureGateDependencies = map[featuregate.Feature][]featuregate.Feature{
@@ -426,7 +451,7 @@ index 6f4721bda..ebfd68cee 100644
  	ElasticJobsViaWorkloadSlicesRayTemplateRestamp:      {ElasticJobsViaWorkloadSlices},
  	ElasticJobsViaWorkloadSlicesWholeReplicaSteps:       {ElasticJobsViaWorkloadSlicesWithPartialReplicaScaleUp},
  	ElasticJobsViaWorkloadSlicesMinCountSync:            {ElasticJobsViaWorkloadSlices},
-@@ -1205,6 +1209,7 @@ var defaultFeatureGateDependencies = map[featuregate.Feature][]featuregate.Featu
+@@ -1215,6 +1219,7 @@ var defaultFeatureGateDependencies = map[featuregate.Feature][]featuregate.Featu
  // Entries are separated from each other with blank lines to avoid sweeping gofmt changes
  // when adding or removing one entry.
  var defaultVersionedFeatureGates = map[featuregate.Feature]featuregate.VersionedSpecs{
@@ -532,10 +557,10 @@ index 000000000..b27e59760
 +}
 diff --git a/pkg/controller/elasticjobs/elastic_flavor_placement_test.go b/pkg/controller/elasticjobs/elastic_flavor_placement_test.go
 new file mode 100644
-index 000000000..43c4b6563
+index 000000000..29163c7dc
 --- /dev/null
 +++ b/pkg/controller/elasticjobs/elastic_flavor_placement_test.go
-@@ -0,0 +1,196 @@
+@@ -0,0 +1,224 @@
 +/*
 +Copyright The Kubernetes Authors.
 +
@@ -658,6 +683,34 @@ index 000000000..43c4b6563
 +			workload: workloadWith(nil, false),
 +			pod:      gatedPod(nil, older),
 +			wantPods: []corev1.Pod{ungatedOnRemote(onRemote, older)},
++		},
++		"release the topology gate of an earlier flavor when the current one has no topology": {
++			gate:     true,
++			workload: workloadWith(nil, false),
++			pod: func() *corev1.Pod {
++				pod := gatedPod(nil, older)
++				pod.Spec.SchedulingGates = append(pod.Spec.SchedulingGates, corev1.PodSchedulingGate{Name: kueue.TopologySchedulingGate})
++				return pod
++			}(),
++			wantPods: []corev1.Pod{ungatedOnRemote(onRemote, older)},
++		},
++		"keep the topology gate when the flavor has a topology": {
++			gate: true,
++			workload: func() *kueue.Workload {
++				wl := workloadWith(nil, false)
++				wl.Status.Admission.PodSetAssignments[0].TopologyAssignment = &kueue.TopologyAssignment{Levels: []string{corev1.LabelHostname}}
++				return wl
++			}(),
++			pod: func() *corev1.Pod {
++				pod := gatedPod(nil, older)
++				pod.Spec.SchedulingGates = append(pod.Spec.SchedulingGates, corev1.PodSchedulingGate{Name: kueue.TopologySchedulingGate})
++				return pod
++			}(),
++			wantPods: []corev1.Pod{func() corev1.Pod {
++				pod := ungatedOnRemote(onRemote, older)
++				pod.Spec.SchedulingGates = []corev1.PodSchedulingGate{{Name: kueue.TopologySchedulingGate}}
++				return pod
++			}()},
 +		},
 +		"keep adding them with the gate off for a chain started with it on": {
 +			workload: workloadWith(nil, true),

@@ -1,6 +1,6 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Simone Primarosa <simone.primarosa@gmail.com>
-Date: Sat, 7 Nov 2026 12:00:00 +01:00
+Date: Mon, 1 Jan 2024 00:00:00 +0000
 Subject: [PATCH] fix: round multi-host worker group scale up to whole replica steps to prevent fractional grants
 
 Partial scale-up grants fractional worker slices to multi-host Ray worker groups, creating incomplete node sets that cannot initialize distributed communication frameworks and leaving pods permanently unscheduled.
@@ -40,10 +40,10 @@ index 000000000..c7327a379
 +	PodSetCountStepsAnnotation = "kueue.x-k8s.io/podset-count-steps"
 +)
 diff --git a/pkg/controller/elasticjobs/elastic_job_ungater.go b/pkg/controller/elasticjobs/elastic_job_ungater.go
-index b2c0bd37d..76318943b 100644
+index 50efc7d2c..699c2cdaa 100644
 --- a/pkg/controller/elasticjobs/elastic_job_ungater.go
 +++ b/pkg/controller/elasticjobs/elastic_job_ungater.go
-@@ -318,6 +318,7 @@ func (r *elasticJobUngater) podsToUngate(ctx context.Context, wl *kueue.Workload
+@@ -317,6 +317,7 @@ func (r *elasticJobUngater) podsToUngate(ctx context.Context, wl *kueue.Workload
  	}
  
  	granted := workload.ExtractGrantedPodSetCounts(wl)
@@ -51,7 +51,7 @@ index b2c0bd37d..76318943b 100644
  	var gated []*corev1.Pod
  	for ps, candidates := range gatedPerPodSet {
  		// While a partial-preemption request is in flight, cap ungating at the target so Pods
-@@ -331,9 +332,13 @@ func (r *elasticJobUngater) podsToUngate(ctx context.Context, wl *kueue.Workload
+@@ -330,9 +331,13 @@ func (r *elasticJobUngater) podsToUngate(ctx context.Context, wl *kueue.Workload
  		room := ungateCap - ungatedPerPodSet[ps]
  		var toUngate []*corev1.Pod
  		if room > 0 {
@@ -235,7 +235,7 @@ index 000000000..fe5dea3dc
 +	return workloadslicing.WithPodSetCountSteps(steps)
 +}
 diff --git a/pkg/controller/jobframework/reconciler.go b/pkg/controller/jobframework/reconciler.go
-index 3c6c29796..bc35f6f9b 100644
+index e82dda953..ce94c630f 100644
 --- a/pkg/controller/jobframework/reconciler.go
 +++ b/pkg/controller/jobframework/reconciler.go
 @@ -1420,7 +1420,7 @@ func (r *JobReconciler) ensureWorkloadSlices(ctx context.Context, job GenericJob
@@ -340,7 +340,7 @@ index f057ecccf..edfc2fec8 100644
  func (j *RayCluster) CustomEquivalenceOptions(_ context.Context, _ client.Client, _ *kueue.Workload) []equality.ComparePodSetsOption {
  	return EquivalenceOptions()
 diff --git a/pkg/features/kube_features.go b/pkg/features/kube_features.go
-index f5449247b..36bcefbc0 100644
+index a529b1eef..bad20403e 100644
 --- a/pkg/features/kube_features.go
 +++ b/pkg/features/kube_features.go
 @@ -30,6 +30,9 @@ import (
@@ -353,7 +353,7 @@ index f5449247b..36bcefbc0 100644
  	// ElasticJobsViaWorkloadSlicesMinCountSync updates minimum counts on pending elastic slices.
  	ElasticJobsViaWorkloadSlicesMinCountSync featuregate.Feature = "ElasticJobsViaWorkloadSlicesMinCountSync"
  
-@@ -1146,6 +1149,7 @@ func init() {
+@@ -1155,6 +1158,7 @@ func init() {
  // older configs fail validation merely because they disabled TAS or failed-node
  // replacement.
  var defaultFeatureGateDependencies = map[featuregate.Feature][]featuregate.Feature{
@@ -361,7 +361,7 @@ index f5449247b..36bcefbc0 100644
  	ElasticJobsViaWorkloadSlicesMinCountSync:            {ElasticJobsViaWorkloadSlices},
  	TASResidualPodAccounting:                            {TopologyAwareScheduling},
  	DQOLocalCapacityProvider:                            {DynamicQuotaOrchestration},
-@@ -1195,7 +1199,8 @@ var defaultFeatureGateDependencies = map[featuregate.Feature][]featuregate.Featu
+@@ -1205,7 +1209,8 @@ var defaultFeatureGateDependencies = map[featuregate.Feature][]featuregate.Featu
  // Entries are separated from each other with blank lines to avoid sweeping gofmt changes
  // when adding or removing one entry.
  var defaultVersionedFeatureGates = map[featuregate.Feature]featuregate.VersionedSpecs{
@@ -514,10 +514,10 @@ index 000000000..2112c464d
 +	return workload.PodSetCountSteps(wl)
 +}
 diff --git a/pkg/scheduler/scheduler.go b/pkg/scheduler/scheduler.go
-index dc2b2c8d4..574a99776 100644
+index 7b0adf8e0..e664a68ed 100644
 --- a/pkg/scheduler/scheduler.go
 +++ b/pkg/scheduler/scheduler.go
-@@ -1938,7 +1938,7 @@ func (s *Scheduler) computeAssignmentPlan(ctx context.Context, log logr.Logger,
+@@ -1940,7 +1940,7 @@ func (s *Scheduler) computeAssignmentPlan(ctx context.Context, log logr.Logger,
  		// Only an admitted predecessor can already be running these PodSets. A predecessor
  		// that only holds quota may still be waiting for admission checks and needs the baseline back.
  		mustGrow := replaceableWorkloadSlice != nil && workload.IsAdmitted(replaceableWorkloadSlice.Obj)
@@ -616,10 +616,10 @@ index 000000000..afa51acb9
 +	wl.Annotations[constants.PodSetCountStepsAnnotation] = FormatPodSetCounts(steps)
 +}
 diff --git a/pkg/workloadslicing/manager.go b/pkg/workloadslicing/manager.go
-index e3cb6cb1a..321bb4ad1 100644
+index 3f489dae8..e6b90a502 100644
 --- a/pkg/workloadslicing/manager.go
 +++ b/pkg/workloadslicing/manager.go
-@@ -53,7 +53,9 @@ func (r *Manager) EnsureWorkloadSlices(
+@@ -63,7 +63,9 @@ func (r *Manager) EnsureWorkloadSlices(
  	jobPodSets []kueue.PodSet,
  	jobObject client.Object,
  	jobObjectGVK schema.GroupVersionKind,
@@ -628,8 +628,8 @@ index e3cb6cb1a..321bb4ad1 100644
 +	options := newEnsureOptions(opts)
  	jobPodSetsCounts := workload.ExtractPodSetCounts(jobPodSets)
  
- 	workloads, err := FindNotFinishedWorkloads(ctx, r.Client, jobObject, jobObjectGVK)
-@@ -73,6 +75,13 @@ func (r *Manager) EnsureWorkloadSlices(
+ 	all, err := FindWorkloads(ctx, r.Client, jobObject, jobObjectGVK)
+@@ -87,6 +89,13 @@ func (r *Manager) EnsureWorkloadSlices(
  	case 1:
  		wl = &workloads[0]
  	default:
@@ -640,19 +640,19 @@ index e3cb6cb1a..321bb4ad1 100644
 +				}
 +			}
 +		}
- 		if wl, err = normalizeActiveSlices(ctx, r.Client, r.Clock, workloads); err != nil || wl == nil {
- 			return nil, true, err
- 		}
-@@ -84,7 +93,7 @@ func (r *Manager) EnsureWorkloadSlices(
- 		return nil, false, nil
- 	}
+ 		if wl, err = normalizeActiveSlices(ctx, r.Client, r.Clock, workloads, jobPodSetsCounts, func(replacement *kueue.Workload) {
+ 			r.reportScaleUpRejected(jobObject, replacement)
+ 		}); err != nil || wl == nil {
+@@ -111,7 +120,7 @@ func (r *Manager) EnsureWorkloadSlices(
+ 	// finished by normalizeActiveSlices above is up to date only in workloads.
+ 	records := slices.Concat(all, workloads)
  	if !jobPodSetsCounts.EqualTo(wlCounts) {
--		wl, err = r.resizeExistingSlice(ctx, wl, wlCounts, jobPodSetsCounts, jobPodSets)
-+		wl, err = r.resizeExistingSlice(ctx, wl, wlCounts, jobPodSetsCounts, jobPodSets, options)
+-		wl, err = r.resizeExistingSlice(ctx, wl, wlCounts, jobPodSetsCounts, jobPodSets, records)
++		wl, err = r.resizeExistingSlice(ctx, wl, wlCounts, jobPodSetsCounts, jobPodSets, records, options)
  		return wl, true, err
  	}
  	// With several slices, normalizeActiveSlices first finishes the slices the
-@@ -99,6 +108,12 @@ func (r *Manager) EnsureWorkloadSlices(
+@@ -129,6 +138,12 @@ func (r *Manager) EnsureWorkloadSlices(
  		return nil, true, nil
  	}
  
@@ -665,15 +665,15 @@ index e3cb6cb1a..321bb4ad1 100644
  	return wl, true, nil
  }
  
-@@ -128,6 +143,7 @@ func (r *Manager) resizeExistingSlice(
- 	wl *kueue.Workload,
+@@ -158,6 +173,7 @@ func (r *Manager) resizeExistingSlice(
  	wlCounts, jobCounts workload.PodSetsCounts,
  	jobPodSets []kueue.PodSet,
+ 	records []kueue.Workload,
 +	options ensureOptions,
  ) (*kueue.Workload, error) {
  	// Allow updating the existing slice if:
  	// a. It hasn't been admitted (no quota reserved), or
-@@ -135,6 +151,7 @@ func (r *Manager) resizeExistingSlice(
+@@ -165,6 +181,7 @@ func (r *Manager) resizeExistingSlice(
  	if !workload.HasQuotaReservation(wl) || ScaledDown(wlCounts, jobCounts) {
  		workload.ApplyPodSetCounts(wl, jobCounts)
  		syncInitialMinCounts(wl, jobPodSets)

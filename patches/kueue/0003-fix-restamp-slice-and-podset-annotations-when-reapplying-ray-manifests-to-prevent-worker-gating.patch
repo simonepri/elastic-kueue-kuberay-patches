@@ -1,6 +1,6 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Simone Primarosa <simone.primarosa@gmail.com>
-Date: Sat, 7 Nov 2026 12:00:00 +01:00
+Date: Mon, 1 Jan 2024 00:00:00 +0000
 Subject: [PATCH] fix: restamp slice and podset annotations when reapplying ray manifests to prevent worker gating
 
 Re-applying declarative manifests for running elastic RayClusters strips workload slice annotations and podset labels that were stamped at start time by the reconciler, leaving newly created workers permanently gated.
@@ -78,10 +78,10 @@ index 2c550f7cd..f55513a89 100644
      outputDir: ./charts/kueue/templates/map/
      removeComments: true
 diff --git a/pkg/controller/jobframework/reconciler.go b/pkg/controller/jobframework/reconciler.go
-index bc35f6f9b..f1e5a942e 100644
+index ce94c630f..5989426e4 100644
 --- a/pkg/controller/jobframework/reconciler.go
 +++ b/pkg/controller/jobframework/reconciler.go
-@@ -2592,7 +2592,7 @@ func getPodSetsInfoFromStatus(ctx context.Context, c client.Client, w *kueue.Wor
+@@ -2590,7 +2590,7 @@ func getPodSetsInfoFromStatus(ctx context.Context, c client.Client, w *kueue.Wor
  			info.Labels[kueue.MultiKueueWorkerWorkloadPodLabel] = kueue.MultiKueueWorkerWorkloadPodValue
  		}
  
@@ -90,7 +90,7 @@ index bc35f6f9b..f1e5a942e 100644
  
  		for _, admissionCheck := range w.Status.AdmissionChecks {
  			for _, podSetUpdate := range admissionCheck.PodSetUpdates {
-@@ -2639,9 +2639,14 @@ func podSetAssignmentsInSpecOrder(wl *kueue.Workload) ([]kueue.PodSetAssignment,
+@@ -2637,9 +2637,14 @@ func podSetAssignmentsInSpecOrder(wl *kueue.Workload) ([]kueue.PodSetAssignment,
  	return ordered, nil
  }
  
@@ -297,7 +297,7 @@ index b102edd2e..8a925f91d 100644
  		return err
  	}
 diff --git a/pkg/features/kube_features.go b/pkg/features/kube_features.go
-index 36bcefbc0..fdf0bd9bb 100644
+index bad20403e..b7ba37853 100644
 --- a/pkg/features/kube_features.go
 +++ b/pkg/features/kube_features.go
 @@ -30,6 +30,9 @@ import (
@@ -310,7 +310,7 @@ index 36bcefbc0..fdf0bd9bb 100644
  	// ElasticJobsViaWorkloadSlicesWholeReplicaSteps keeps multi-host elastic scale-up in whole replica groups.
  	ElasticJobsViaWorkloadSlicesWholeReplicaSteps featuregate.Feature = "ElasticJobsViaWorkloadSlicesWholeReplicaSteps"
  
-@@ -1149,6 +1152,7 @@ func init() {
+@@ -1158,6 +1161,7 @@ func init() {
  // older configs fail validation merely because they disabled TAS or failed-node
  // replacement.
  var defaultFeatureGateDependencies = map[featuregate.Feature][]featuregate.Feature{
@@ -318,7 +318,7 @@ index 36bcefbc0..fdf0bd9bb 100644
  	ElasticJobsViaWorkloadSlicesWholeReplicaSteps:       {ElasticJobsViaWorkloadSlicesWithPartialReplicaScaleUp},
  	ElasticJobsViaWorkloadSlicesMinCountSync:            {ElasticJobsViaWorkloadSlices},
  	TASResidualPodAccounting:                            {TopologyAwareScheduling},
-@@ -1199,8 +1203,9 @@ var defaultFeatureGateDependencies = map[featuregate.Feature][]featuregate.Featu
+@@ -1209,8 +1213,9 @@ var defaultFeatureGateDependencies = map[featuregate.Feature][]featuregate.Featu
  // Entries are separated from each other with blank lines to avoid sweeping gofmt changes
  // when adding or removing one entry.
  var defaultVersionedFeatureGates = map[featuregate.Feature]featuregate.VersionedSpecs{

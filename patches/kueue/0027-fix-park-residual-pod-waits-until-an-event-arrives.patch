@@ -1,6 +1,6 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Simone Primarosa <simone.primarosa@gmail.com>
-Date: Fri, 11 Dec 2026 17:30:00 +0100
+Date: Mon, 1 Jan 2024 00:00:00 +0000
 Subject: [PATCH] fix: park residual pod waits until an event arrives
 
 A workload whose flavor assignment evaluates to DeferredFit because it is waiting for bound Pods of released TAS reservations to terminate or be deleted is requeued immediately as a sticky ClusterQueue head on every scheduling cycle. Because no event gates the next evaluation and WaitUntilWithBackoff caps backoff at 10ms, the scheduler busy-loops at roughly 100 cycles per second for the entire duration of the wait (and also repeatedly re-evaluates lower-priority cohort siblings skipped by the held capacity), generating high CPU usage and thousands of WaitingForPreemptedWorkloads events (kubernetes-sigs/kueue#20299).
@@ -500,10 +500,10 @@ index 000000000..f92551049
 +	r.parkWake.trigger(r.queues.WakeParked)
 +}
 diff --git a/pkg/features/kube_features.go b/pkg/features/kube_features.go
-index 1d648012c..831692255 100644
+index 636569e7c..f4e4ac69b 100644
 --- a/pkg/features/kube_features.go
 +++ b/pkg/features/kube_features.go
-@@ -768,6 +768,14 @@ const (
+@@ -777,6 +777,14 @@ const (
  	// the earlier flavor, or reporting partial-scan NoFit reasons when remaining flavors fail.
  	FlavorFungibilityRescanOnNoFit featuregate.Feature = "FlavorFungibilityRescanOnNoFit"
  
@@ -518,7 +518,7 @@ index 1d648012c..831692255 100644
  	// owner: @iaalm
  	//
  	// pr: https://github.com/kubernetes-sigs/kueue/pull/10009
-@@ -1224,6 +1232,7 @@ var defaultFeatureGateDependencies = map[featuregate.Feature][]featuregate.Featu
+@@ -1234,6 +1242,7 @@ var defaultFeatureGateDependencies = map[featuregate.Feature][]featuregate.Featu
  	KueueDRAIntegrationPrioritizedList:                  {KueueDRAIntegration},
  	FlavorFungibilityPreserveScanProgress:               {FlavorFungibility},
  	FlavorFungibilityRescanOnNoFit:                      {FlavorFungibility, FlavorFungibilityPreserveScanProgress},
@@ -526,7 +526,7 @@ index 1d648012c..831692255 100644
  	SchedulingEquivalenceHashingIgnorePodSetName:        {SchedulingEquivalenceHashing},
  	MultiKueueReuseClientConnectionConfigForWorkers:     {MultiKueue},
  	TASTopologySpreading:                                {TopologyAwareScheduling},
-@@ -1641,6 +1650,10 @@ var defaultVersionedFeatureGates = map[featuregate.Feature]featuregate.Versioned
+@@ -1654,6 +1663,10 @@ var defaultVersionedFeatureGates = map[featuregate.Feature]featuregate.Versioned
  		{Version: version.MustParse("0.21"), Default: false, PreRelease: featuregate.Alpha},
  	},
  
@@ -636,7 +636,7 @@ index 000000000..24372046b
 +		(e.requeueReason == qcache.RequeueReasonGeneric || e.requeueReason == qcache.RequeueReasonFailedAfterNomination)
 +}
 diff --git a/pkg/scheduler/scheduler.go b/pkg/scheduler/scheduler.go
-index ecc493dfb..b83dde13c 100644
+index eadf6605c..9b4f65f00 100644
 --- a/pkg/scheduler/scheduler.go
 +++ b/pkg/scheduler/scheduler.go
 @@ -433,6 +433,7 @@ func (s *Scheduler) schedule(ctx context.Context) wait.SpeedSignal {

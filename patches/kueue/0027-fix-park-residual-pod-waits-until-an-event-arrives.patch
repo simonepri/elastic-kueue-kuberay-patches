@@ -8,10 +8,10 @@ A workload whose flavor assignment evaluates to DeferredFit because it is waitin
 Behind the default-off Alpha feature gate ParkResidualWaitUntilEvent (which requires TASResidualPodAccounting and only matters together with FlavorFungibilityRescanOnNoFit, encoded in the feature gate dependency registry), keep residual-wait workloads in the active heap as sticky heads so every cycle that runs still books their capacity, but park them (along with lower-priority siblings skipped during no-op cycles) so QueueManager.Heads blocks until an event can change the outcome. Rebuilding non-empty active heaps with pending AdmissionFairSharing penalties before peeking keeps parking active under AFS while still surfacing any promoted head, and AFS usage or weight updates wake parked waiters whenever the heap top changes. Always advance the parking sequence on WakeParked, requeuer runs, and workload or LocalQueue deletions (deleting the parked entry eagerly) so wakes arriving before a waiter first parks are never lost; throttle PodUsageReconciler.notifyFreedNode wakes with a 75ms throttle window; add a lock-taking BroadcastWithLock for external callers; and bound missed wakes with a 2-second safety-net recheck timer.
 ---
 diff --git a/pkg/cache/queue/cluster_queue.go b/pkg/cache/queue/cluster_queue.go
-index 8019aed..29fefb6 100644
+index 6db216be0..ababe616d 100644
 --- a/pkg/cache/queue/cluster_queue.go
 +++ b/pkg/cache/queue/cluster_queue.go
-@@ -558,7 +558,7 @@ func (c *ClusterQueue) requeueIfNotPresent(log logr.Logger, wInfo *workload.Info
+@@ -566,7 +566,7 @@ func (c *ClusterQueue) requeueIfNotPresent(log logr.Logger, wInfo *workload.Info
  	// of preemptorWorkload). For BestEffortFIFO queues, this also makes it sticky at the head.
  	// The preemptor workload is set under the lock so heap operations, which also hold the lock,
  	// never observe it changing mid-sort. See Kueue#12740.
@@ -20,7 +20,7 @@ index 8019aed..29fefb6 100644
  		if logV := log.V(5); logV.Enabled() {
  			logV.Info("Setting preemptor workload", "clusterQueue", klog.KRef("", string(wInfo.ClusterQueue)), "workload", klog.KObj(wInfo.Obj))
  		}
-@@ -858,6 +858,8 @@ func (c *ClusterQueue) RequeueIfNotPresent(ctx context.Context, wInfo *workload.
+@@ -866,6 +866,8 @@ func (c *ClusterQueue) RequeueIfNotPresent(ctx context.Context, wInfo *workload.
  		immediate = reason == RequeueReasonFailedAfterNomination ||
  			reason == RequeueReasonSnapshotFailed ||
  			reason == RequeueReasonPendingPreemption ||
@@ -30,7 +30,7 @@ index 8019aed..29fefb6 100644
  			reason == RequeueReasonPreemptionFailed
  	}
 diff --git a/pkg/cache/queue/inadmissible_workloads.go b/pkg/cache/queue/inadmissible_workloads.go
-index 5d2a328..a801d02 100644
+index 5d2a328ee..a801d02d8 100644
 --- a/pkg/cache/queue/inadmissible_workloads.go
 +++ b/pkg/cache/queue/inadmissible_workloads.go
 @@ -116,6 +116,8 @@ func requeueWorkloadsCQWithRetry(ctx context.Context, m *Manager, clusterQueueNa
@@ -52,7 +52,7 @@ index 5d2a328..a801d02 100644
  	return moved, retry
  }
 diff --git a/pkg/cache/queue/manager.go b/pkg/cache/queue/manager.go
-index 6b99155..3410414 100644
+index da2bf870b..55d653327 100644
 --- a/pkg/cache/queue/manager.go
 +++ b/pkg/cache/queue/manager.go
 @@ -197,6 +197,8 @@ type Manager struct {
@@ -99,7 +99,7 @@ index 6b99155..3410414 100644
  	// Drop it first so that removing its Workloads below cannot report its metrics again.
  	delete(m.localQueues, key)
  	if m.lqMetrics.IsEnabled() {
-@@ -941,9 +946,7 @@ func (m *Manager) requeueWorkloadLocked(ctx context.Context, info *workload.Info
+@@ -946,9 +951,7 @@ func (m *Manager) requeueWorkloadLocked(ctx context.Context, info *workload.Info
  	}
  	reportCQPendingWorkloads(m, cq)
  	reportLQPendingWorkloads(m, q)
@@ -110,7 +110,7 @@ index 6b99155..3410414 100644
  	return added, nil
  }
  
-@@ -999,6 +1002,7 @@ func (m *Manager) deleteWorkloadWithoutLock(log logr.Logger, wlKey workload.Refe
+@@ -1004,6 +1007,7 @@ func (m *Manager) deleteWorkloadWithoutLock(log logr.Logger, wlKey workload.Refe
  	qKey := m.workloadAssignedQueues[wlKey]
  	q := m.localQueues[qKey]
  	if q == nil {
@@ -118,7 +118,7 @@ index 6b99155..3410414 100644
  		return
  	}
  	q.delete(wlKey)
-@@ -1011,6 +1015,7 @@ func (m *Manager) deleteWorkloadWithoutLock(log logr.Logger, wlKey workload.Refe
+@@ -1016,6 +1020,7 @@ func (m *Manager) deleteWorkloadWithoutLock(log logr.Logger, wlKey workload.Refe
  	reportLQPendingWorkloads(m, q)
  
  	m.DeleteSecondPassWithoutLock(wlKey)
@@ -126,7 +126,7 @@ index 6b99155..3410414 100644
  }
  
  // QueueAssociatedInadmissibleWorkloadsAfter requeues into the heaps all
-@@ -1076,7 +1081,7 @@ func (m *Manager) Heads(ctx context.Context) []Head {
+@@ -1081,7 +1086,7 @@ func (m *Manager) Heads(ctx context.Context) []Head {
  	defer m.Unlock()
  	log := ctrl.LoggerFrom(ctx)
  	for {
@@ -135,7 +135,7 @@ index 6b99155..3410414 100644
  		log.V(3).Info("Obtained ClusterQueue heads", "count", len(workloads))
  		if len(workloads) != 0 {
  			return workloads
-@@ -1175,6 +1180,7 @@ func (m *Manager) ForgetInflight(cqName kueue.ClusterQueueReference, key workloa
+@@ -1181,6 +1186,7 @@ func (m *Manager) ForgetInflight(cqName kueue.ClusterQueueReference, key workloa
  }
  
  func (m *Manager) Broadcast() {
@@ -145,10 +145,10 @@ index 6b99155..3410414 100644
  
 diff --git a/pkg/cache/queue/residual_wait_parking.go b/pkg/cache/queue/residual_wait_parking.go
 new file mode 100644
-index 0000000..e737a34
+index 000000000..927d374fc
 --- /dev/null
 +++ b/pkg/cache/queue/residual_wait_parking.go
-@@ -0,0 +1,218 @@
+@@ -0,0 +1,212 @@
 +/*
 +Copyright The Kubernetes Authors.
 +
@@ -361,17 +361,11 @@ index 0000000..e737a34
 +	defer p.RUnlock()
 +	return p.active.Peek()
 +}
-+
-+func (q *secondPassQueue) hasReady() bool {
-+	q.Lock()
-+	defer q.Unlock()
-+	return len(q.queued) > 0
-+}
 diff --git a/pkg/controller/core/clusterqueue_controller.go b/pkg/controller/core/clusterqueue_controller.go
-index 5479e79..2f2abd0 100644
+index ba0d2a136..926bb6e27 100644
 --- a/pkg/controller/core/clusterqueue_controller.go
 +++ b/pkg/controller/core/clusterqueue_controller.go
-@@ -247,7 +247,7 @@ func (r *ClusterQueueReconciler) NotifyTopologyUpdate(oldTopology, newTopology *
+@@ -248,7 +248,7 @@ func (r *ClusterQueueReconciler) NotifyTopologyUpdate(oldTopology, newTopology *
  	// Broadcast to ensure the scheduler re-evaluates pending workloads.
  	if oldTopology == nil {
  		qcache.NotifyRetryInadmissible(r.qManager, sets.New(cqNames...))
@@ -381,7 +375,7 @@ index 5479e79..2f2abd0 100644
  }
  
 diff --git a/pkg/controller/core/resourceflavor_controller.go b/pkg/controller/core/resourceflavor_controller.go
-index 1bd065c..329161b 100644
+index 1bd065cdd..329161b24 100644
 --- a/pkg/controller/core/resourceflavor_controller.go
 +++ b/pkg/controller/core/resourceflavor_controller.go
 @@ -147,7 +147,7 @@ func (r *ResourceFlavorReconciler) Create(e event.TypedCreateEvent[*kueue.Resour
@@ -394,7 +388,7 @@ index 1bd065c..329161b 100644
  	return true
  }
 diff --git a/pkg/controller/tas/pod_usage_controller.go b/pkg/controller/tas/pod_usage_controller.go
-index cce8bf0..1362769 100644
+index cce8bf032..136276983 100644
 --- a/pkg/controller/tas/pod_usage_controller.go
 +++ b/pkg/controller/tas/pod_usage_controller.go
 @@ -105,6 +105,7 @@ type PodUsageReconciler struct {
@@ -423,7 +417,7 @@ index cce8bf0..1362769 100644
  	for {
 diff --git a/pkg/controller/tas/residual_wait_parking.go b/pkg/controller/tas/residual_wait_parking.go
 new file mode 100644
-index 0000000..f925510
+index 000000000..f92551049
 --- /dev/null
 +++ b/pkg/controller/tas/residual_wait_parking.go
 @@ -0,0 +1,78 @@
@@ -506,10 +500,10 @@ index 0000000..f925510
 +	r.parkWake.trigger(r.queues.WakeParked)
 +}
 diff --git a/pkg/features/kube_features.go b/pkg/features/kube_features.go
-index 10730f3..1e729e9 100644
+index 1d648012c..831692255 100644
 --- a/pkg/features/kube_features.go
 +++ b/pkg/features/kube_features.go
-@@ -766,6 +766,14 @@ const (
+@@ -768,6 +768,14 @@ const (
  	// the earlier flavor, or reporting partial-scan NoFit reasons when remaining flavors fail.
  	FlavorFungibilityRescanOnNoFit featuregate.Feature = "FlavorFungibilityRescanOnNoFit"
  
@@ -524,7 +518,7 @@ index 10730f3..1e729e9 100644
  	// owner: @iaalm
  	//
  	// pr: https://github.com/kubernetes-sigs/kueue/pull/10009
-@@ -1223,6 +1231,7 @@ var defaultFeatureGateDependencies = map[featuregate.Feature][]featuregate.Featu
+@@ -1224,6 +1232,7 @@ var defaultFeatureGateDependencies = map[featuregate.Feature][]featuregate.Featu
  	KueueDRAIntegrationPrioritizedList:                  {KueueDRAIntegration},
  	FlavorFungibilityPreserveScanProgress:               {FlavorFungibility},
  	FlavorFungibilityRescanOnNoFit:                      {FlavorFungibility, FlavorFungibilityPreserveScanProgress},
@@ -545,7 +539,7 @@ index 10730f3..1e729e9 100644
  	},
 diff --git a/pkg/scheduler/residual_wait_parking.go b/pkg/scheduler/residual_wait_parking.go
 new file mode 100644
-index 0000000..2437204
+index 000000000..24372046b
 --- /dev/null
 +++ b/pkg/scheduler/residual_wait_parking.go
 @@ -0,0 +1,92 @@
@@ -642,10 +636,10 @@ index 0000000..2437204
 +		(e.requeueReason == qcache.RequeueReasonGeneric || e.requeueReason == qcache.RequeueReasonFailedAfterNomination)
 +}
 diff --git a/pkg/scheduler/scheduler.go b/pkg/scheduler/scheduler.go
-index e0967a7..f202351 100644
+index ecc493dfb..b83dde13c 100644
 --- a/pkg/scheduler/scheduler.go
 +++ b/pkg/scheduler/scheduler.go
-@@ -435,6 +435,7 @@ func (s *Scheduler) schedule(ctx context.Context) wait.SpeedSignal {
+@@ -433,6 +433,7 @@ func (s *Scheduler) schedule(ctx context.Context) wait.SpeedSignal {
  	}
  
  	// 6. Requeue the heads that were not scheduled.
@@ -653,7 +647,7 @@ index e0967a7..f202351 100644
  	result := metrics.AdmissionResultInadmissible
  	for i := range entries {
  		if s.finishEntry(ctx, log, &entries[i]) {
-@@ -678,7 +679,7 @@ func (s *Scheduler) blockPreempt(log logr.Logger, e *entry, snapshot *schdcache.
+@@ -675,7 +676,7 @@ func (s *Scheduler) blockPreempt(log logr.Logger, e *entry, snapshot *schdcache.
  func deferUntilPreemptionsComplete(ctx context.Context, log logr.Logger, e *entry, snapshot *schdcache.Snapshot, cq *schdcache.ClusterQueueSnapshot) {
  	setDeferredFitMessage(e)
  	e.quotaReservedReason = kueue.WorkloadQuotaReservedReasonWaitingForPreemptedWorkloads
@@ -664,7 +658,7 @@ index e0967a7..f202351 100644
  
 diff --git a/pkg/cache/queue/residual_wait_parking_test.go b/pkg/cache/queue/residual_wait_parking_test.go
 new file mode 100644
-index 0000000..8cb622d
+index 000000000..8cb622d71
 --- /dev/null
 +++ b/pkg/cache/queue/residual_wait_parking_test.go
 @@ -0,0 +1,944 @@
@@ -1613,7 +1607,7 @@ index 0000000..8cb622d
 +	}
 +}
 diff --git a/pkg/controller/tas/pod_usage_controller_test.go b/pkg/controller/tas/pod_usage_controller_test.go
-index 183891e..b9d64d6 100644
+index 183891e4e..b9d64d6da 100644
 --- a/pkg/controller/tas/pod_usage_controller_test.go
 +++ b/pkg/controller/tas/pod_usage_controller_test.go
 @@ -19,7 +19,9 @@ package tas
@@ -1740,10 +1734,10 @@ index 183891e..b9d64d6 100644
 +	})
 +}
 diff --git a/pkg/features/kube_features_test.go b/pkg/features/kube_features_test.go
-index 51c100d..d8343cd 100644
+index 4327b1dd0..bbf39d2d1 100644
 --- a/pkg/features/kube_features_test.go
 +++ b/pkg/features/kube_features_test.go
-@@ -514,6 +514,42 @@ func TestFeatureGateDependencies(t *testing.T) {
+@@ -562,6 +562,42 @@ func TestFeatureGateDependencies(t *testing.T) {
  			},
  			wantErr: cmpopts.AnyError,
  		},
@@ -1788,7 +1782,7 @@ index 51c100d..d8343cd 100644
  	for name, tc := range testCases {
 diff --git a/pkg/scheduler/scheduler_residual_wait_parking_test.go b/pkg/scheduler/scheduler_residual_wait_parking_test.go
 new file mode 100644
-index 0000000..1aa6fc8
+index 000000000..1aa6fc8f4
 --- /dev/null
 +++ b/pkg/scheduler/scheduler_residual_wait_parking_test.go
 @@ -0,0 +1,557 @@
@@ -2351,7 +2345,7 @@ index 0000000..1aa6fc8
 +}
 diff --git a/test/integration/singlecluster/tas/tas_residual_wait_parking_test.go b/test/integration/singlecluster/tas/tas_residual_wait_parking_test.go
 new file mode 100644
-index 0000000..9abf48f
+index 000000000..9abf48fbd
 --- /dev/null
 +++ b/test/integration/singlecluster/tas/tas_residual_wait_parking_test.go
 @@ -0,0 +1,329 @@

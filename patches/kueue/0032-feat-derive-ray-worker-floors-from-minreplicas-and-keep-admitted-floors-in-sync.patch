@@ -9,7 +9,7 @@ Behind PartialPreemptionExtensions, BuildPodSets derives a missing worker floor 
 ---
 diff --git a/pkg/controller/jobframework/partial_preemption_floors.go b/pkg/controller/jobframework/partial_preemption_floors.go
 new file mode 100644
-index 0000000..d5b77b5
+index 000000000..d5b77b50c
 --- /dev/null
 +++ b/pkg/controller/jobframework/partial_preemption_floors.go
 @@ -0,0 +1,84 @@
@@ -98,10 +98,10 @@ index 0000000..d5b77b5
 +	return UpdatePartialPreemptionFloors(ctx, r.client, podSets, wls...)
 +}
 diff --git a/pkg/controller/jobframework/reconciler.go b/pkg/controller/jobframework/reconciler.go
-index 91157d7..3008127 100644
+index e09644c44..38b7b030b 100644
 --- a/pkg/controller/jobframework/reconciler.go
 +++ b/pkg/controller/jobframework/reconciler.go
-@@ -1255,7 +1255,7 @@ func (m *IntegrationManager) FindAncestorJobManagedByKueue(ctx context.Context,
+@@ -1267,7 +1267,7 @@ func (m *IntegrationManager) FindAncestorJobManagedByKueue(ctx context.Context,
  // pending replacement and only the replacement is returned, but both are
  // ordered against other Workloads during preemption, so updating one alone
  // would split the Job's priority. wl is nil when a new slice is to be created.
@@ -110,7 +110,7 @@ index 91157d7..3008127 100644
  	log := ctrl.LoggerFrom(ctx)
  
  	// Quota-reserved rather than admitted: FindLatestActiveWorkload selects on
-@@ -1276,7 +1276,10 @@ func (r *JobReconciler) syncWorkloadSliceState(ctx context.Context, job GenericJ
+@@ -1288,7 +1288,10 @@ func (r *JobReconciler) syncWorkloadSliceState(ctx context.Context, job GenericJ
  	if err := r.updateWorkloadPriorityAndQueueName(ctx, job, live...); err != nil {
  		return err
  	}
@@ -122,7 +122,7 @@ index 91157d7..3008127 100644
  }
  
  // workloadOwnedBy reports whether the workload is already associated with the
-@@ -1438,7 +1441,7 @@ func (r *JobReconciler) ensureWorkloadSlices(ctx context.Context, job GenericJob
+@@ -1450,7 +1453,7 @@ func (r *JobReconciler) ensureWorkloadSlices(ctx context.Context, job GenericJob
  		return nil, false, nil
  	}
  
@@ -131,7 +131,7 @@ index 91157d7..3008127 100644
  		return nil, true, err
  	}
  	if wl != nil {
-@@ -1613,6 +1616,10 @@ func (r *JobReconciler) syncMatchingWorkload(ctx context.Context, job GenericJob
+@@ -1625,6 +1628,10 @@ func (r *JobReconciler) syncMatchingWorkload(ctx context.Context, job GenericJob
  		return err
  	}
  
@@ -143,7 +143,7 @@ index 91157d7..3008127 100644
  		return err
  	}
 diff --git a/pkg/controller/jobs/raycluster/common.go b/pkg/controller/jobs/raycluster/common.go
-index c7f6872..4b4bf42 100644
+index c7f687246..4b4bf42d4 100644
 --- a/pkg/controller/jobs/raycluster/common.go
 +++ b/pkg/controller/jobs/raycluster/common.go
 @@ -209,6 +209,8 @@ func BuildPodSets(rayClusterSpec *rayv1.RayClusterSpec, annotations map[string]s
@@ -157,7 +157,7 @@ index c7f6872..4b4bf42 100644
  		if collectorOptions != nil {
 diff --git a/pkg/controller/jobs/raycluster/partial_preemption_floors.go b/pkg/controller/jobs/raycluster/partial_preemption_floors.go
 new file mode 100644
-index 0000000..a97d7d5
+index 000000000..a97d7d5e8
 --- /dev/null
 +++ b/pkg/controller/jobs/raycluster/partial_preemption_floors.go
 @@ -0,0 +1,50 @@
@@ -213,7 +213,7 @@ index 0000000..a97d7d5
 +}
 diff --git a/pkg/webhooks/workload_partial_preemption_floors.go b/pkg/webhooks/workload_partial_preemption_floors.go
 new file mode 100644
-index 0000000..3dd188d
+index 000000000..3dd188d91
 --- /dev/null
 +++ b/pkg/webhooks/workload_partial_preemption_floors.go
 @@ -0,0 +1,39 @@
@@ -257,10 +257,10 @@ index 0000000..3dd188d
 +	return allowPartialPreemptionFloorUpdate() && oldHasTarget && newRetained == oldRetained
 +}
 diff --git a/pkg/webhooks/workload_webhook.go b/pkg/webhooks/workload_webhook.go
-index 2eccf3d..5367f0b 100644
+index 60905323f..30bdbfacd 100644
 --- a/pkg/webhooks/workload_webhook.go
 +++ b/pkg/webhooks/workload_webhook.go
-@@ -528,7 +528,7 @@ func validateAdmissionUpdate(newObj, oldObj *kueue.Workload, path *field.Path) f
+@@ -537,7 +537,7 @@ func validateAdmissionUpdate(newObj, oldObj *kueue.Workload, path *field.Path) f
  					continue
  				}
  				// The target may not shrink the PodSet below its configured floor.
@@ -269,7 +269,7 @@ index 2eccf3d..5367f0b 100644
  					allErrs = append(allErrs, field.Invalid(
  						path.Child("podSetAssignments").Index(i).Child("partialPreemption", "retainedCount"),
  						newRetained,
-@@ -652,6 +652,9 @@ func validateImmutablePodSet(new, old kueue.PodSet, path *field.Path, allowMinCo
+@@ -661,6 +661,9 @@ func validateImmutablePodSet(new, old kueue.PodSet, path *field.Path, allowMinCo
  		// assigned nodes, so the admission stays valid.
  		new.Template.Spec.Tolerations = old.Template.Spec.Tolerations
  	}
@@ -281,7 +281,7 @@ index 2eccf3d..5367f0b 100644
  
 diff --git a/pkg/workloadslicing/partial_preemption_floors.go b/pkg/workloadslicing/partial_preemption_floors.go
 new file mode 100644
-index 0000000..5e26d2c
+index 000000000..5e26d2c80
 --- /dev/null
 +++ b/pkg/workloadslicing/partial_preemption_floors.go
 @@ -0,0 +1,55 @@
@@ -342,7 +342,7 @@ index 0000000..5e26d2c
 +}
 diff --git a/pkg/controller/jobframework/partial_preemption_floors_test.go b/pkg/controller/jobframework/partial_preemption_floors_test.go
 new file mode 100644
-index 0000000..2a8f1ce
+index 000000000..2a8f1ce35
 --- /dev/null
 +++ b/pkg/controller/jobframework/partial_preemption_floors_test.go
 @@ -0,0 +1,621 @@
@@ -969,7 +969,7 @@ index 0000000..2a8f1ce
 +}
 diff --git a/pkg/controller/jobs/raycluster/partial_preemption_floors_test.go b/pkg/controller/jobs/raycluster/partial_preemption_floors_test.go
 new file mode 100644
-index 0000000..81fbecd
+index 000000000..81fbecd8a
 --- /dev/null
 +++ b/pkg/controller/jobs/raycluster/partial_preemption_floors_test.go
 @@ -0,0 +1,261 @@
@@ -1236,7 +1236,7 @@ index 0000000..81fbecd
 +}
 diff --git a/pkg/webhooks/workload_partial_preemption_floors_test.go b/pkg/webhooks/workload_partial_preemption_floors_test.go
 new file mode 100644
-index 0000000..4cd6701
+index 000000000..4cd6701ad
 --- /dev/null
 +++ b/pkg/webhooks/workload_partial_preemption_floors_test.go
 @@ -0,0 +1,258 @@
@@ -1500,7 +1500,7 @@ index 0000000..4cd6701
 +}
 diff --git a/test/integration/singlecluster/controller/jobs/raycluster/partial_preemption_floors_test.go b/test/integration/singlecluster/controller/jobs/raycluster/partial_preemption_floors_test.go
 new file mode 100644
-index 0000000..e76a295
+index 000000000..e76a2952a
 --- /dev/null
 +++ b/test/integration/singlecluster/controller/jobs/raycluster/partial_preemption_floors_test.go
 @@ -0,0 +1,150 @@
@@ -1656,7 +1656,7 @@ index 0000000..e76a295
 +})
 diff --git a/test/integration/singlecluster/webhook/core/workload_partial_preemption_floors_test.go b/test/integration/singlecluster/webhook/core/workload_partial_preemption_floors_test.go
 new file mode 100644
-index 0000000..ad1c9af
+index 000000000..ad1c9af80
 --- /dev/null
 +++ b/test/integration/singlecluster/webhook/core/workload_partial_preemption_floors_test.go
 @@ -0,0 +1,172 @@

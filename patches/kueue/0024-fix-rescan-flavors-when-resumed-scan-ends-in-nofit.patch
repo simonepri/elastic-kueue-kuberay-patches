@@ -31,10 +31,10 @@ kubernetes-sigs/kueue#20882), and preserves alternate-flavor discovery
 whenever a remaining flavor fits.
 ---
 diff --git a/pkg/features/kube_features.go b/pkg/features/kube_features.go
-index 5d40542..b3e7512 100644
+index ce57ddd98..51031788c 100644
 --- a/pkg/features/kube_features.go
 +++ b/pkg/features/kube_features.go
-@@ -742,6 +742,12 @@ const (
+@@ -762,6 +762,12 @@ const (
  	// the first flavor indefinitely.
  	FlavorFungibilityPreserveScanProgress featuregate.Feature = "FlavorFungibilityPreserveScanProgress"
  
@@ -47,7 +47,7 @@ index 5d40542..b3e7512 100644
  	// owner: @iaalm
  	//
  	// pr: https://github.com/kubernetes-sigs/kueue/pull/10009
-@@ -1144,6 +1150,7 @@ var defaultFeatureGateDependencies = map[featuregate.Feature][]featuregate.Featu
+@@ -1211,6 +1217,7 @@ var defaultFeatureGateDependencies = map[featuregate.Feature][]featuregate.Featu
  	KueueDRAIntegrationConsumableCapacity:               {KueueDRAIntegration},
  	KueueDRAIntegrationPrioritizedList:                  {KueueDRAIntegration},
  	FlavorFungibilityPreserveScanProgress:               {FlavorFungibility},
@@ -55,7 +55,7 @@ index 5d40542..b3e7512 100644
  	SchedulingEquivalenceHashingIgnorePodSetName:        {SchedulingEquivalenceHashing},
  	MultiKueueReuseClientConnectionConfigForWorkers:     {MultiKueue},
  	TASTopologySpreading:                                {TopologyAwareScheduling},
-@@ -1544,6 +1551,10 @@ var defaultVersionedFeatureGates = map[featuregate.Feature]featuregate.Versioned
+@@ -1616,6 +1623,10 @@ var defaultVersionedFeatureGates = map[featuregate.Feature]featuregate.Versioned
  		{Version: version.MustParse("0.20"), Default: true, PreRelease: featuregate.Beta},
  	},
  
@@ -68,7 +68,7 @@ index 5d40542..b3e7512 100644
  	},
 diff --git a/pkg/scheduler/flavor_scan_rescan.go b/pkg/scheduler/flavor_scan_rescan.go
 new file mode 100644
-index 0000000..643080f
+index 000000000..643080f7d
 --- /dev/null
 +++ b/pkg/scheduler/flavor_scan_rescan.go
 @@ -0,0 +1,76 @@
@@ -149,10 +149,10 @@ index 0000000..643080f
 +	return !isGreedySplit
 +}
 diff --git a/pkg/scheduler/scheduler.go b/pkg/scheduler/scheduler.go
-index 1d34f39..e1be568 100644
+index da7a6501a..ecc493dfb 100644
 --- a/pkg/scheduler/scheduler.go
 +++ b/pkg/scheduler/scheduler.go
-@@ -1854,8 +1854,7 @@ func (s *Scheduler) computeAssignmentPlan(ctx context.Context, log logr.Logger,
+@@ -1910,8 +1910,7 @@ func (s *Scheduler) computeAssignmentPlan(ctx context.Context, log logr.Logger,
  		return assignment.Plan{}, fmt.Errorf("failed to resolve assignment planner for workload %s: %w", client.ObjectKeyFromObject(wl.Obj), err)
  	}
  
@@ -164,7 +164,7 @@ index 1d34f39..e1be568 100644
  	_, needsGreedySplit := flavorassigner.ParseGreedySplit(initialAssignment.Message())
 diff --git a/pkg/scheduler/scheduler_flavor_scan_rescan_test.go b/pkg/scheduler/scheduler_flavor_scan_rescan_test.go
 new file mode 100644
-index 0000000..2a42628
+index 000000000..2a4262863
 --- /dev/null
 +++ b/pkg/scheduler/scheduler_flavor_scan_rescan_test.go
 @@ -0,0 +1,950 @@
@@ -1120,7 +1120,7 @@ index 0000000..2a42628
 +}
 diff --git a/test/integration/singlecluster/tas/tas_flavor_scan_rescan_test.go b/test/integration/singlecluster/tas/tas_flavor_scan_rescan_test.go
 new file mode 100644
-index 0000000..fb37a79
+index 000000000..fb37a7917
 --- /dev/null
 +++ b/test/integration/singlecluster/tas/tas_flavor_scan_rescan_test.go
 @@ -0,0 +1,309 @@

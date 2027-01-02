@@ -8,10 +8,10 @@ When a running Workload is preempted, the Job reconciler observes its terminatin
 Gate coordinated fixes behind the default-off WaitForPodsReadyIgnorePreviousAdmission Alpha feature gate. Treat any PodsReady condition with status True or reason WaitForRecovery or Recovered whose LastTransitionTime is not strictly after the current Admitted transition (matching CurrentPodsScheduledCondition's second-granularity semantics) as absent in admittedNotReadyWorkload, generatePodsReadyCondition, and partial preemption's hasReachedPodsReady (requeueing to refresh the timestamp if readiness falls in the admission second), atomically reset an existing PodsReady condition to False/WaitForStart in ReleaseQuotaAfterEviction when clearing status.admission, and suppress WaitForRecovery transitions while Evicted=True.
 ---
 diff --git a/pkg/controller/core/workload_controller.go b/pkg/controller/core/workload_controller.go
-index 7a3a8aa0..e8bfc198 100644
+index 2f424bb0f..6dfbce0d9 100644
 --- a/pkg/controller/core/workload_controller.go
 +++ b/pkg/controller/core/workload_controller.go
-@@ -2276,12 +2276,11 @@ func (r *WorkloadReconciler) admittedNotReadyWorkload(ctx context.Context, wl *k
+@@ -2270,12 +2270,11 @@ func (r *WorkloadReconciler) admittedNotReadyWorkload(ctx context.Context, wl *k
  		return "", 0
  	}
  
@@ -27,10 +27,10 @@ index 7a3a8aa0..e8bfc198 100644
  		return kueue.WorkloadWaitForScheduling, r.remainingUntil(r.schedulingDeadline(wl, admittedAt, timeout))
  	}
 diff --git a/pkg/controller/jobframework/reconciler.go b/pkg/controller/jobframework/reconciler.go
-index 9228377b..e0567a7a 100644
+index 11e306763..87edcd34d 100644
 --- a/pkg/controller/jobframework/reconciler.go
 +++ b/pkg/controller/jobframework/reconciler.go
-@@ -501,8 +501,9 @@ func (r *JobReconciler) ReconcileGenericJob(ctx context.Context, req ctrl.Reques
+@@ -497,8 +497,9 @@ func (r *JobReconciler) ReconcileGenericJob(ctx context.Context, req ctrl.Reques
  		return result, err
  	}
  
@@ -42,7 +42,7 @@ index 9228377b..e0567a7a 100644
  	}
  
  	if done, result, err := r.reconcileEvicted(ctx, job, wl); done {
-@@ -525,7 +526,7 @@ func (r *JobReconciler) ReconcileGenericJob(ctx context.Context, req ctrl.Reques
+@@ -521,7 +522,7 @@ func (r *JobReconciler) ReconcileGenericJob(ctx context.Context, req ctrl.Reques
  	// Workload is admitted and job is running, nothing to do. For elastic jobs,
  	// pod ungating is handled by the ElasticJobUngater controller.
  	log.V(3).Info("Job running with admitted workload, nothing to do")
@@ -51,7 +51,7 @@ index 9228377b..e0567a7a 100644
  }
  
  // loadJob loads a job from the Kubernetes cluster and determines
-@@ -779,13 +780,14 @@ func (r *JobReconciler) reconcileReclaimablePods(ctx context.Context, job Generi
+@@ -775,13 +776,14 @@ func (r *JobReconciler) reconcileReclaimablePods(ctx context.Context, job Generi
  func (r *JobReconciler) reconcilePodsReady(ctx context.Context, job GenericJob, wl *kueue.Workload) (done bool, result ctrl.Result, err error) {
  	if r.waitForPodsReady || waitforpodsready.WorkloadLevelWaitForPodsReadyEnabled() {
  		ctrl.LoggerFrom(ctx).V(5).Info("Handling a job when waitForPodsReady is enabled")
@@ -68,7 +68,7 @@ index 9228377b..e0567a7a 100644
  	}
  	return false, ctrl.Result{}, nil
  }
-@@ -2874,17 +2876,33 @@ func (r *JobReconciler) podsReadyWorkload(ctx context.Context, job GenericJob, w
+@@ -2905,17 +2907,33 @@ func (r *JobReconciler) podsReadyWorkload(ctx context.Context, job GenericJob, w
  
  // reconcilePodsReadyCondition sets the PodsReady condition on the workload
  // returned by podsReadyWorkload and records the readiness metrics.
@@ -107,7 +107,7 @@ index 9228377b..e0567a7a 100644
  	}
  	var prevPodsReadyReason string
  	var prevPodsReadyTransitionTime time.Time
-@@ -2892,9 +2910,13 @@ func (r *JobReconciler) reconcilePodsReadyCondition(ctx context.Context, job Gen
+@@ -2923,9 +2941,13 @@ func (r *JobReconciler) reconcilePodsReadyCondition(ctx context.Context, job Gen
  		prevPodsReadyReason = prevCond.Reason
  		prevPodsReadyTransitionTime = prevCond.LastTransitionTime.Time
  	}
@@ -123,7 +123,7 @@ index 9228377b..e0567a7a 100644
  	}
  	log.V(3).Info("Updated PodsReady condition", "workload", klog.KObj(wl), "reason", condition.Reason, "status", condition.Status)
  	// update the metrics only when PodsReady condition status is true and the workload started for the first time.
-@@ -2927,7 +2949,7 @@ func (r *JobReconciler) reconcilePodsReadyCondition(ctx context.Context, job Gen
+@@ -2958,7 +2980,7 @@ func (r *JobReconciler) reconcilePodsReadyCondition(ctx context.Context, job Gen
  			}
  		}
  	}
@@ -132,7 +132,7 @@ index 9228377b..e0567a7a 100644
  }
  
  func generatePodsReadyCondition(ctx context.Context, c client.Client, job GenericJob, wl *kueue.Workload, clock clock.Clock, podsScheduledTracking bool) metav1.Condition {
-@@ -2946,7 +2968,8 @@ func generatePodsReadyCondition(ctx context.Context, c client.Client, job Generi
+@@ -2977,7 +2999,8 @@ func generatePodsReadyCondition(ctx context.Context, c client.Client, job Generi
  			clock)
  	}
  
@@ -142,7 +142,7 @@ index 9228377b..e0567a7a 100644
  	podsReady := job.PodsReady(ctx, c, WithWorkload(wl))
  	if logV := log.V(5); logV.Enabled() {
  		if podsReadyCond != nil {
-@@ -2971,6 +2994,9 @@ func generatePodsReadyCondition(ctx context.Context, c client.Client, job Generi
+@@ -3002,6 +3025,9 @@ func generatePodsReadyCondition(ctx context.Context, c client.Client, job Generi
  		return waitForSchedulingOrStartPodsReadyCondition(wl, clock, podsScheduledTracking)
  
  	case podsReadyCond.Status == metav1.ConditionTrue:
@@ -153,10 +153,10 @@ index 9228377b..e0567a7a 100644
  			kueue.WorkloadWaitForRecovery,
  			waitingForRecoveryMsg,
 diff --git a/pkg/features/kube_features.go b/pkg/features/kube_features.go
-index 1f8acc3c..65b699c8 100644
+index 3dc24b6d8..89361700e 100644
 --- a/pkg/features/kube_features.go
 +++ b/pkg/features/kube_features.go
-@@ -1092,6 +1092,12 @@ const (
+@@ -1093,6 +1093,12 @@ const (
  	// Rejects Workloads with more than one podSetUpdates entry for the same PodSet in one admission check.
  	WorkloadValidateUniquePodSetUpdates featuregate.Feature = "WorkloadValidateUniquePodSetUpdates"
  
@@ -169,7 +169,7 @@ index 1f8acc3c..65b699c8 100644
  	// owner: @anguszzzz
  	// issue: https://github.com/kubernetes-sigs/kueue/issues/19007
  	//
-@@ -1764,6 +1770,10 @@ var defaultVersionedFeatureGates = map[featuregate.Feature]featuregate.Versioned
+@@ -1760,6 +1766,10 @@ var defaultVersionedFeatureGates = map[featuregate.Feature]featuregate.Versioned
  		{Version: version.MustParse("0.21"), Default: true, PreRelease: featuregate.Beta},
  	},
  
@@ -181,7 +181,7 @@ index 1f8acc3c..65b699c8 100644
  		{Version: version.MustParse("0.21"), Default: true, PreRelease: featuregate.Beta},
  	},
 diff --git a/pkg/workload/evict.go b/pkg/workload/evict.go
-index ce742ee7..3d37d2ea 100644
+index ce742ee74..3d37d2ea6 100644
 --- a/pkg/workload/evict.go
 +++ b/pkg/workload/evict.go
 @@ -246,6 +246,9 @@ func ReleaseQuotaAfterEviction(wl *kueue.Workload, evCond *metav1.Condition, req
@@ -195,7 +195,7 @@ index ce742ee7..3d37d2ea 100644
  }
  
 diff --git a/pkg/workload/partial_preemption.go b/pkg/workload/partial_preemption.go
-index 0fa809af..dc283abe 100644
+index 32d0aa89a..1c6ec7fd7 100644
 --- a/pkg/workload/partial_preemption.go
 +++ b/pkg/workload/partial_preemption.go
 @@ -80,9 +80,18 @@ func isMultiKueueWorker(wl *kueue.Workload) bool {
@@ -222,7 +222,7 @@ index 0fa809af..dc283abe 100644
  
 diff --git a/pkg/workload/pods_ready_staleness.go b/pkg/workload/pods_ready_staleness.go
 new file mode 100644
-index 00000000..90d7dcca
+index 000000000..90d7dcca8
 --- /dev/null
 +++ b/pkg/workload/pods_ready_staleness.go
 @@ -0,0 +1,121 @@
@@ -349,7 +349,7 @@ index 00000000..90d7dcca
 +}
 diff --git a/pkg/controller/core/workload_controller_podsready_staleness_test.go b/pkg/controller/core/workload_controller_podsready_staleness_test.go
 new file mode 100644
-index 00000000..abc5103b
+index 000000000..abc5103b3
 --- /dev/null
 +++ b/pkg/controller/core/workload_controller_podsready_staleness_test.go
 @@ -0,0 +1,206 @@
@@ -561,7 +561,7 @@ index 00000000..abc5103b
 +}
 diff --git a/pkg/controller/jobframework/reconciler_podsready_staleness_test.go b/pkg/controller/jobframework/reconciler_podsready_staleness_test.go
 new file mode 100644
-index 00000000..dd7b2455
+index 000000000..dd7b24554
 --- /dev/null
 +++ b/pkg/controller/jobframework/reconciler_podsready_staleness_test.go
 @@ -0,0 +1,438 @@
@@ -1005,7 +1005,7 @@ index 00000000..dd7b2455
 +}
 diff --git a/pkg/workload/pods_ready_staleness_test.go b/pkg/workload/pods_ready_staleness_test.go
 new file mode 100644
-index 00000000..7b213402
+index 000000000..7b2134021
 --- /dev/null
 +++ b/pkg/workload/pods_ready_staleness_test.go
 @@ -0,0 +1,387 @@
@@ -1398,7 +1398,7 @@ index 00000000..7b213402
 +}
 diff --git a/test/integration/singlecluster/controller/jobs/job/job_podsready_previous_admission_test.go b/test/integration/singlecluster/controller/jobs/job/job_podsready_previous_admission_test.go
 new file mode 100644
-index 00000000..ae474c09
+index 000000000..ae474c09c
 --- /dev/null
 +++ b/test/integration/singlecluster/controller/jobs/job/job_podsready_previous_admission_test.go
 @@ -0,0 +1,222 @@

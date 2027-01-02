@@ -4,13 +4,13 @@
 [![Release Please](https://github.com/simonepri/elastic-kueue-kuberay-patches/actions/workflows/release-please.yaml/badge.svg)](https://github.com/simonepri/elastic-kueue-kuberay-patches/actions/workflows/release-please.yaml)
 [![License](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](license)
 <!-- renovate: datasource=github-releases depName=kubernetes-sigs/kueue -->
-[![Tested on Kueue](https://img.shields.io/badge/tested%20on%20kueue-v0.21.1-blue)](https://github.com/kubernetes-sigs/kueue/releases/tag/v0.21.1)
+[![Tested on Kueue](https://img.shields.io/badge/tested%20on%20kueue-v0.21.2-blue)](https://github.com/kubernetes-sigs/kueue/releases/tag/v0.21.2)
 <!-- renovate: datasource=github-releases depName=ray-project/kuberay -->
 [![Tested on KubeRay](https://img.shields.io/badge/tested%20on%20kuberay-v1.8.0-blue)](https://github.com/ray-project/kuberay/releases/tag/v1.8.0)
 <!-- renovate: datasource=github-releases depName=kubernetes-sigs/karpenter -->
-[![Tested on Karpenter](https://img.shields.io/badge/tested%20on%20karpenter-v1.15.3-blue)](https://github.com/kubernetes-sigs/karpenter/releases/tag/v1.15.3)
+[![Tested on Karpenter](https://img.shields.io/badge/tested%20on%20karpenter-v1.16.0-blue)](https://github.com/kubernetes-sigs/karpenter/releases/tag/v1.16.0)
 <!-- renovate: datasource=github-releases depName=interlink-hq/interLink -->
-[![Tested on interLink](https://img.shields.io/badge/tested%20on%20interlink-0.6.3-blue)](https://github.com/interlink-hq/interLink/releases/tag/v0.6.3)
+[![Tested on interLink](https://img.shields.io/badge/tested%20on%20interlink-0.6.4-blue)](https://github.com/interlink-hq/interLink/releases/tag/v0.6.4)
 <!-- renovate: datasource=github-releases depName=ray-project/ray -->
 [![Tested on Ray](https://img.shields.io/badge/tested%20on%20ray-2.61.0-blue)](https://github.com/ray-project/ray/releases/tag/ray-2.61.0)
 
@@ -139,8 +139,6 @@ Review the [upstream v0.21.0 release notes](https://github.com/kubernetes-sigs/k
 
 | # | Patch File | Kind & Severity | Upstream Problem / Failure Mode | Solution | Validating Tests |
 | :-: | :--- | :--- | :--- | :--- | :--- |
-| **0001** | [`0001-fix-guard-terminated-reason-nil-dereference-in-check-pods-status.patch`](patches/interlink/0001-fix-guard-terminated-reason-nil-dereference-in-check-pods-status.patch) | **Fix: P0 (Critical)** | Virtual kubelet crashes with nil pointer dereference when checking pods status on failed remote containers. | Adds nil guard before accessing terminated container status reasons. | `pkg/virtualkubelet/execute_terminated_reason_test.go` |
-| **0002** | [`0002-fix-route-container-status-updates-to-matching-container-name.patch`](patches/interlink/0002-fix-route-container-status-updates-to-matching-container-name.patch) | **Fix: P1 (High)** | Container status updates are incorrectly overwritten by mismatched container names. | Matches container status by exact container name before applying updates. | `pkg/virtualkubelet/execute_container_status_test.go` |
 | **0003** | [`0003-feat-forward-image-pull-secrets-to-plugin-in-create-request.patch`](patches/interlink/0003-feat-forward-image-pull-secrets-to-plugin-in-create-request.patch) | **Feat: P1 (High)** | Image pull secrets are not forwarded in container create requests to remote providers. | Serializes and forwards pod imagePullSecrets in the provider create payload. | `pkg/virtualkubelet/execute_image_pull_secrets_test.go` |
 | **0004** | [`0004-feat-resolve-downward-api-env-fieldrefs-for-node-topology-labels.patch`](patches/interlink/0004-feat-resolve-downward-api-env-fieldrefs-for-node-topology-labels.patch) | **Feat: P1 (High)** | Downward API environment variables referencing node labels and topology are unresolved. | Resolves downward API fieldRefs for node topology and labels before dispatching pods. | `pkg/virtualkubelet/execute_env_fieldref_test.go` |
 | **0005** | [`0005-feat-report-remote-pod-ip-from-plugin-status-response.patch`](patches/interlink/0005-feat-report-remote-pod-ip-from-plugin-status-response.patch) | **Feat: P2 (Medium)** | Remote pod IP addresses reported by provider plugins are dropped from status. | Extracts remote pod IP from provider status response and populates PodStatus.PodIP. | `pkg/virtualkubelet/execute_pod_ip_test.go` |

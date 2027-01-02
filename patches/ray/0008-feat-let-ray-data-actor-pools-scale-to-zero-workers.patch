@@ -234,10 +234,10 @@ index 0000000..f09f745
 +
 +    return None
 diff --git a/python/ray/data/_internal/cluster_autoscaler/rate_based_cluster_autoscaler.py b/python/ray/data/_internal/cluster_autoscaler/rate_based_cluster_autoscaler.py
-index 8ab7d70..f34b3ad 100644
+index 7fe7fe8..093da63 100644
 --- a/python/ray/data/_internal/cluster_autoscaler/rate_based_cluster_autoscaler.py
 +++ b/python/ray/data/_internal/cluster_autoscaler/rate_based_cluster_autoscaler.py
-@@ -539,7 +539,10 @@ class RateBasedClusterAutoscaler(ClusterAutoscaler):
+@@ -548,7 +548,10 @@ class RateBasedClusterAutoscaler(ClusterAutoscaler):
                  op.min_scheduling_resources().copy(object_store_memory=0)
              )
  
@@ -249,7 +249,7 @@ index 8ab7d70..f34b3ad 100644
                  bundle_count = 0
  
              elif op in allocations:
-@@ -581,7 +584,7 @@ class RateBasedClusterAutoscaler(ClusterAutoscaler):
+@@ -590,7 +593,7 @@ class RateBasedClusterAutoscaler(ClusterAutoscaler):
      def _compute_throughput_rates(self) -> Dict[SupportsClusterAutoscaling, float]:
          throughput_rates = {}
          for op in self._non_shuffle_ops:
@@ -259,10 +259,10 @@ index 8ab7d70..f34b3ad 100644
  
              if (
 diff --git a/python/ray/data/_internal/cluster_autoscaler/supports_cluster_autoscaling.py b/python/ray/data/_internal/cluster_autoscaler/supports_cluster_autoscaling.py
-index 60ea00b..8ea40e2 100644
+index 606f490..7276a8e 100644
 --- a/python/ray/data/_internal/cluster_autoscaler/supports_cluster_autoscaling.py
 +++ b/python/ray/data/_internal/cluster_autoscaler/supports_cluster_autoscaling.py
-@@ -71,6 +71,10 @@ class SupportsClusterAutoscaling(Protocol):
+@@ -79,6 +79,10 @@ class SupportsClusterAutoscaling(Protocol):
          """Maximum bundle count to request for this op, or None if uncapped."""
          ...
  
@@ -335,10 +335,10 @@ index 47bc45b..94a809a 100644
          self.max_concurrent_calls_per_actor = max_concurrent_calls_per_actor
          self.num_workers = 0
 diff --git a/python/ray/data/_internal/execution/interfaces/physical_operator.py b/python/ray/data/_internal/execution/interfaces/physical_operator.py
-index ecf8163..41bd496 100644
+index f256454..ddbd324 100644
 --- a/python/ray/data/_internal/execution/interfaces/physical_operator.py
 +++ b/python/ray/data/_internal/execution/interfaces/physical_operator.py
-@@ -1323,6 +1323,10 @@ class PhysicalOperator(Operator):
+@@ -1332,6 +1332,10 @@ class PhysicalOperator(Operator):
          """Return the maximum bundle count to request for this op, or None."""
          return None
  
@@ -350,10 +350,10 @@ index ecf8163..41bd496 100644
          """Returns ```True``` if this operator can be fused with other operators."""
          return False
 diff --git a/python/ray/data/_internal/execution/operators/actor_pool_map_operator.py b/python/ray/data/_internal/execution/operators/actor_pool_map_operator.py
-index bd209b3..758d318 100644
+index 90aa7b3..49993a2 100644
 --- a/python/ray/data/_internal/execution/operators/actor_pool_map_operator.py
 +++ b/python/ray/data/_internal/execution/operators/actor_pool_map_operator.py
-@@ -351,34 +351,36 @@ class ActorPoolMapOperator(MapOperator, ReportsExtraResourceUsage):
+@@ -376,34 +376,36 @@ class ActorPoolMapOperator(MapOperator, ReportsExtraResourceUsage):
          )
  
          self._actor_cls = ray.remote(**self._ray_remote_args)(self._map_worker_cls)
@@ -413,7 +413,7 @@ index bd209b3..758d318 100644
      def can_add_input(self) -> bool:
          """NOTE: PLEASE READ CAREFULLY
  
-@@ -625,6 +627,16 @@ class ActorPoolMapOperator(MapOperator, ReportsExtraResourceUsage):
+@@ -739,6 +741,16 @@ class ActorPoolMapOperator(MapOperator, ReportsExtraResourceUsage):
          max_size = self._actor_pool.max_size()
          return int(max_size) if math.isfinite(max_size) else None
  
@@ -431,11 +431,11 @@ index bd209b3..758d318 100644
          # In case there are still enqueued bundles remaining, try to
          # dispatch tasks.
 diff --git a/python/ray/data/context.py b/python/ray/data/context.py
-index d95549d..6f3d483 100644
+index 64125d5..064901f 100644
 --- a/python/ray/data/context.py
 +++ b/python/ray/data/context.py
-@@ -444,6 +444,11 @@ DEFAULT_ACTOR_POOL_MAX_UPSCALING_DELTA: Optional[int] = env_integer(
-     None,
+@@ -454,6 +454,11 @@ DEFAULT_REQUEST_FALLBACK_RETRY_S: float = env_float(
+     1200.0,
  )
  
 +DEFAULT_ACTOR_POOL_ZERO_IDLE_TIMEOUT_S: float = env_float(
@@ -446,19 +446,19 @@ index d95549d..6f3d483 100644
  
  # Disable dynamic output queue size backpressure by default.
  DEFAULT_ENABLE_DYNAMIC_OUTPUT_QUEUE_SIZE_BACKPRESSURE: bool = env_bool(
-@@ -588,6 +593,9 @@ class AutoscalingConfig:
-             This limits how many actors can be added at once to prevent resource contention
-             and scheduling pressure. Defaults to ``None``, leaving the delta bounded only by
-             the operator's resource budget and the pool's ``max_size``.
+@@ -605,6 +610,9 @@ class AutoscalingConfig:
+         request_fallback_retry_s: Seconds before a ``fallback_strategy`` entry that
+             stayed pending is requested again (doubles on each repeat, capped at six
+             times this value). Defaults to 1200.0.
 +        actor_pool_zero_idle_timeout_s: Seconds a ``min_size=0`` actor pool may stay
 +            completely idle (no tasks in flight, no queued demand, no pending actors)
 +            before releasing all workers. Defaults to 60.0.
      """
  
      actor_pool_util_upscaling_threshold: float = (
-@@ -604,6 +612,9 @@ class AutoscalingConfig:
-         int
-     ] = DEFAULT_ACTOR_POOL_MAX_UPSCALING_DELTA
+@@ -630,6 +638,9 @@ class AutoscalingConfig:
+     # on each repeat, capped at six times this value).
+     request_fallback_retry_s: float = DEFAULT_REQUEST_FALLBACK_RETRY_S
  
 +    # Idle timeout before a min_size=0 actor pool releases all workers
 +    actor_pool_zero_idle_timeout_s: float = DEFAULT_ACTOR_POOL_ZERO_IDLE_TIMEOUT_S
@@ -1117,7 +1117,7 @@ index 0000000..cb0e122
 +
 +    sys.exit(pytest.main(["-v", __file__]))
 diff --git a/python/ray/data/tests/test_rate_based_cluster_autoscaler.py b/python/ray/data/tests/test_rate_based_cluster_autoscaler.py
-index c059355..6d7091f 100644
+index 03f70d9..0ed16c1 100644
 --- a/python/ray/data/tests/test_rate_based_cluster_autoscaler.py
 +++ b/python/ray/data/tests/test_rate_based_cluster_autoscaler.py
 @@ -100,6 +100,7 @@ def _make_fake_op(
@@ -1128,16 +1128,16 @@ index c059355..6d7091f 100644
  ) -> MagicMock:
      """Create a fake that implements the ``SupportsClusterAutoscaling`` protocol."""
      op = MagicMock(spec=spec) if spec is not None else MagicMock(spec=[])
-@@ -124,6 +125,7 @@ def _make_fake_op(
-         return_value={} if label_selector is None else label_selector
+@@ -130,6 +131,7 @@ def _make_fake_op(
      )
+     op.update_request_fallback = MagicMock()
      op.get_max_bundle_count = MagicMock(return_value=max_bundle_count)
 +    op.is_idle_at_zero = MagicMock(return_value=idle_at_zero)
      return op
  
  
-@@ -1641,6 +1643,58 @@ def test_request_without_selectors_calls_coordinator_unchanged():
-     assert coordinator.label_selectors[-1] is None
+@@ -1736,6 +1738,58 @@ def test_no_fallback_op_low_utilization_keeps_identical_request():
+     assert coordinator.label_selectors[-1] == high_sels
  
  
 +def test_idle_zero_min_op_contributes_no_bundles():

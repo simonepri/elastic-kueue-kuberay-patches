@@ -1,0 +1,129 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Simone Primarosa <simone.primarosa@gmail.com>
+Date: Mon, 1 Jan 2024 00:00:00 +0000
+Subject: [PATCH] fix: charge a growing topology-aware job once
+
+While a replacement slice waits next to the slice it replaces, quota is charged once for the pods they share, but topology capacity is charged for both. A growing job on a full topology then never fits, although only its added pods need room.
+
+Count the larger of the two slices per topology domain, as for quota, when ElasticJobsViaWorkloadSlicesWithTAS is enabled.
+---
+diff --git a/pkg/cache/scheduler/workload_slice_tracker.go b/pkg/cache/scheduler/workload_slice_tracker.go
+index 196118046..8d7a2fb95 100644
+--- a/pkg/cache/scheduler/workload_slice_tracker.go
++++ b/pkg/cache/scheduler/workload_slice_tracker.go
+@@ -24,6 +24,8 @@ import (
+ 	"k8s.io/apimachinery/pkg/util/sets"
+ 
+ 	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
++	"sigs.k8s.io/kueue/pkg/features"
++	utiltas "sigs.k8s.io/kueue/pkg/util/tas"
+ 	"sigs.k8s.io/kueue/pkg/workload"
+ )
+ 
+@@ -36,11 +38,12 @@ type sliceChainKey struct {
+ }
+ 
+ // sliceChainOf returns the chain of workload slice wi. It returns false for Workloads that are not
+-// slices, and for TAS slices, whose Pods a newer slice may not cover on the same nodes.
++// slices, and for TAS slices without ElasticJobsViaWorkloadSlicesWithTAS, whose Pods a newer slice
++// may not cover on the same nodes.
+ func sliceChainOf(wi *workload.Info) (sliceChainKey, bool) {
+ 	owner := metav1.GetControllerOfNoCopy(wi.Obj)
+ 	name := wi.Obj.Annotations[kueue.WorkloadSliceNameAnnotation]
+-	if owner == nil || name == "" || wi.IsUsingTAS() {
++	if owner == nil || name == "" || (wi.IsUsingTAS() && !features.Enabled(features.ElasticJobsViaWorkloadSlicesWithTAS)) {
+ 		return sliceChainKey{}, false
+ 	}
+ 	return sliceChainKey{namespace: wi.Obj.Namespace, controller: owner.UID, sliceName: name}, true
+@@ -49,8 +52,11 @@ func sliceChainOf(wi *workload.Info) (sliceChainKey, bool) {
+ // covers reports whether slice a covers slice b: it charges at least b's usage, and either more of
+ // some resource or the same and was created after b. So the larger of two slices is charged, also
+ // when a replacement shrinks. Slices that each charge more of some resource, and slices with the
+-// same usage created in the same second, stay charged.
++// same usage created in the same second, stay charged. So do slices placed on other domains.
+ func covers(a, b *workload.Info) bool {
++	if !coversTopology(a, b) {
++		return false
++	}
+ 	ua, ub := a.ResourceUsage().Assigned, b.ResourceUsage().Assigned
+ 	for fr, q := range ub {
+ 		if ua[fr].Cmp(q) < 0 {
+@@ -65,6 +71,31 @@ func covers(a, b *workload.Info) bool {
+ 	return a.Obj.CreationTimestamp.After(b.Obj.CreationTimestamp.Time)
+ }
+ 
++// coversTopology reports whether a holds every topology domain that b holds, with at least as many
++// Pods of the same PodSet. A replacement that keeps the running Pods in place does.
++func coversTopology(a, b *workload.Info) bool {
++	for i := range b.TotalRequests {
++		old := &b.TotalRequests[i]
++		if old.TopologyRequest == nil {
++			continue
++		}
++		j := slices.IndexFunc(a.TotalRequests, func(r workload.PodSetResources) bool { return r.Name == old.Name })
++		if j < 0 || a.TotalRequests[j].TopologyRequest == nil {
++			return false
++		}
++		held := make(map[utiltas.TopologyDomainID]int32)
++		for _, d := range a.TotalRequests[j].TopologyRequest.DomainRequests {
++			held[utiltas.DomainID(d.Values)] += d.Count
++		}
++		for _, d := range old.TopologyRequest.DomainRequests {
++			if held[utiltas.DomainID(d.Values)] < d.Count {
++				return false
++			}
++		}
++	}
++	return true
++}
++
+ // workloadSliceTracker tracks the workload slices of a ClusterQueue by chain. A slice that another
+ // slice of its chain covers is not charged: the covering slice's usage covers its Pods.
+ type workloadSliceTracker struct {
+diff --git a/pkg/cache/scheduler/workload_slice_test.go b/pkg/cache/scheduler/workload_slice_test.go
+index 15e39379f..ddb18bc29 100644
+--- a/pkg/cache/scheduler/workload_slice_test.go
++++ b/pkg/cache/scheduler/workload_slice_test.go
+@@ -81,8 +81,8 @@ func TestReplacedWorkloadSliceUsage(t *testing.T) {
+ 	replacesOtherNamespace := replacement.Clone().Annotation(constants.WorkloadSliceReplacementForAnnotation, "other-ns/old").Obj()
+ 	selfReplacing := small.Clone().Name("self").UID("self").Creation(now).
+ 		Annotation(constants.WorkloadSliceReplacementForAnnotation, "ns/self").Obj()
+-	// TAS slices keep charging every slice: a newer slice may be placed on other nodes than the
+-	// running Pods of an older one.
++	// A TAS slice covers an older one only on the nodes that the older one holds: a newer slice may
++	// be placed on other nodes than the running Pods of an older one.
+ 	tasOld := old.Clone().PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 1).
+ 		Request(corev1.ResourceCPU, "2").UnconstrainedTopologyRequest().Obj()).
+ 		ReserveQuotaAt(utiltestingapi.MakeAdmission("cq").PodSets(utiltestingapi.MakePodSetAssignment(kueue.DefaultPodSetName).
+@@ -97,6 +97,9 @@ func TestReplacedWorkloadSliceUsage(t *testing.T) {
+ 			TopologyAssignment(utiltestingapi.MakeTopologyAssignment([]string{corev1.LabelHostname}).
+ 				Domain(utiltestingapi.MakeTopologyDomainAssignment([]string{"node"}, 1).Obj()).Obj()).Obj()).Obj(), now).
+ 		Obj()
++	tasNewElsewhere := tasNew.DeepCopy()
++	tasNewElsewhere.Status.Admission.PodSetAssignments[0].TopologyAssignment = utiltestingapi.MakeTopologyAssignment([]string{corev1.LabelHostname}).
++		Domain(utiltestingapi.MakeTopologyDomainAssignment([]string{"other-node"}, 1).Obj()).Obj()
+ 	shrinkingNew := small.Clone().Name("new").UID("new").Creation(now.Add(-2*time.Second)).
+ 		Annotation(constants.WorkloadSliceReplacementForAnnotation, "ns/old").Obj()
+ 	unownedOld := oldSlice.DeepCopy()
+@@ -114,6 +117,21 @@ func TestReplacedWorkloadSliceUsage(t *testing.T) {
+ 		featureGates map[featuregate.Feature]bool
+ 		steps        []step
+ 	}{
++		"a TAS replacement on the nodes of the old slice is charged once": {
++			featureGates: map[featuregate.Feature]bool{features.ElasticJobsViaWorkloadSlicesWithTAS: true},
++			steps: []step{
++				{add: tasOld, wantCPU: "2", wantWorkloads: []workload.Reference{"ns/old"}},
++				{add: tasNew, wantCPU: "3", wantWorkloads: []workload.Reference{"ns/new"}},
++				{del: tasNew, wantCPU: "2", wantWorkloads: []workload.Reference{"ns/old"}},
++			},
++		},
++		"a TAS replacement on other nodes is charged next to the old slice": {
++			featureGates: map[featuregate.Feature]bool{features.ElasticJobsViaWorkloadSlicesWithTAS: true},
++			steps: []step{
++				{add: tasOld, wantCPU: "2", wantWorkloads: []workload.Reference{"ns/old"}},
++				{add: tasNewElsewhere, wantCPU: "5", wantWorkloads: []workload.Reference{"ns/new", "ns/old"}},
++			},
++		},
+ 		"the old slice finishes first": {
+ 			steps: []step{
+ 				{add: oldSlice, wantCPU: "2", wantWorkloads: []workload.Reference{"ns/old"}},

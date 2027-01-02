@@ -1,6 +1,6 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Simone Primarosa <simone.primarosa@gmail.com>
-Date: Sat, 7 Nov 2026 12:00:00 +01:00
+Date: Mon, 1 Jan 2024 00:00:00 +0000
 Subject: [PATCH] feat: simulate job and workload admission via visibility subresource
 
 External orchestrators and autoscalers cannot predict whether a proposed workload will be admitted, queued, or rejected without actually creating Kubernetes resources and mutating cluster state.
@@ -1726,10 +1726,10 @@ index 000000000..ed9fc116a
 +	return nil
 +}
 diff --git a/pkg/features/kube_features.go b/pkg/features/kube_features.go
-index 68d948185..e6a41c07f 100644
+index d41acb0a1..97ca8581e 100644
 --- a/pkg/features/kube_features.go
 +++ b/pkg/features/kube_features.go
-@@ -219,6 +219,7 @@ const (
+@@ -228,6 +228,7 @@ const (
  	// Enables elastic SparkApplications with dynamic allocation via workload slices.
  	ElasticJobsViaWorkloadSlicesForSparkApplication featuregate.Feature = "ElasticJobsViaWorkloadSlicesForSparkApplication"
  	ElasticJobsViaWorkloadSlicesFlavorSplit         featuregate.Feature = "ElasticJobsViaWorkloadSlicesFlavorSplit"
@@ -1737,7 +1737,7 @@ index 68d948185..e6a41c07f 100644
  
  	// owner: @pbundyra
  	// kep: https://github.com/kubernetes-sigs/kueue/tree/main/keps/2724-topology-aware-scheduling
-@@ -1206,6 +1207,7 @@ var defaultFeatureGateDependencies = map[featuregate.Feature][]featuregate.Featu
+@@ -1216,6 +1217,7 @@ var defaultFeatureGateDependencies = map[featuregate.Feature][]featuregate.Featu
  	KueueDRAExcludeDeviceClasses:                        {KueueDRAIntegration},
  	ConfigurablePreemptionLimits:                        {ConfigurablePreemptions},
  	FairSharingPreemptWithinClusterQueueFallback:        {FairSharingVerifyFinalTargets},
@@ -1745,7 +1745,7 @@ index 68d948185..e6a41c07f 100644
  }
  
  // defaultVersionedFeatureGates consists of all known Kueue-specific feature keys.
-@@ -1306,6 +1308,9 @@ var defaultVersionedFeatureGates = map[featuregate.Feature]featuregate.Versioned
+@@ -1319,6 +1321,9 @@ var defaultVersionedFeatureGates = map[featuregate.Feature]featuregate.Versioned
  	ElasticJobsViaWorkloadSlicesFlavorSplit: {
  		{Version: version.MustParse("0.20"), Default: false, PreRelease: featuregate.Alpha},
  	},
@@ -1756,7 +1756,7 @@ index 68d948185..e6a41c07f 100644
  		{Version: version.MustParse("0.13"), Default: false, PreRelease: featuregate.Alpha},
  		{Version: version.MustParse("0.14"), Default: true, PreRelease: featuregate.Beta},
 diff --git a/pkg/scheduler/scheduler.go b/pkg/scheduler/scheduler.go
-index 6b1070f9b..da7a6501a 100644
+index 396d36b8e..27b73081e 100644
 --- a/pkg/scheduler/scheduler.go
 +++ b/pkg/scheduler/scheduler.go
 @@ -397,13 +397,9 @@ func (s *Scheduler) schedule(ctx context.Context) wait.SpeedSignal {

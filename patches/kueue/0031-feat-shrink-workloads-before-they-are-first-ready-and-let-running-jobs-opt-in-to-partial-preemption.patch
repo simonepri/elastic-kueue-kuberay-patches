@@ -1,6 +1,6 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Simone Primarosa <simone.primarosa@gmail.com>
-Date: Thu, 17 Dec 2026 12:00:00 +0100
+Date: Mon, 1 Jan 2024 00:00:00 +0000
 Subject: [PATCH] feat: shrink workloads before they are first ready and let running jobs opt in to partial preemption
 
 Upstream partial preemption skips a Workload that has not reached PodsReady since admission, so a job still waiting for its nodes or pods is evicted whole by a preemptor it could have shrunk for. Upstream also treats the kueue.x-k8s.io/partial-preemption opt-in as immutable on a running job, so a job created before partial preemption was enabled can never opt in.
@@ -56,26 +56,27 @@ index 7c67958dd..c7259c10a 100644
  	}
  	return nil
 diff --git a/pkg/workload/partial_preemption_extensions.go b/pkg/workload/partial_preemption_extensions.go
-index edde34990..aaf270910 100644
+index b979afb6b..74a3314d2 100644
 --- a/pkg/workload/partial_preemption_extensions.go
 +++ b/pkg/workload/partial_preemption_extensions.go
-@@ -32,9 +32,12 @@ import (
+@@ -32,10 +32,12 @@ import (
  const PartialPreemptionTimeout = 5 * time.Minute
  
  // PartialPreemptionPodSets returns the PodSets of wl that can be shrunk under partial
 -// preemption, in Spec.PodSets order. When PartialPreemptionExtensions is disabled, it
 -// delegates to upstream PartialPreemptionPodSet (single non-TAS PodSet only). When
--// enabled, multiple shrinkable PodSets and TAS PodSets are allowed.
+-// enabled, several PodSets can shrink, and one that upstream cannot shrink does not
+-// keep the others whole.
 +// preemption, in Spec.PodSets order, delegating to upstream PartialPreemptionPodSet
-+// when PartialPreemptionExtensions is disabled. With extensions enabled, multiple
-+// PodSets, TAS PodSets, and Workloads not yet PodsReady since admission stay shrinkable
-+// because Ray readiness judges a shrunk job by its retained pods and the
-+// waitForPodsReady start timeout still runs from admission; evicted and MultiKueue
-+// Workloads remain excluded.
++// when PartialPreemptionExtensions is disabled. With extensions enabled, several
++// PodSets can shrink, and one that upstream cannot shrink does not keep the others
++// whole. Workloads not yet PodsReady since admission stay shrinkable because Ray
++// readiness judges a shrunk job by its retained pods and the waitForPodsReady start
++// timeout still runs from admission; evicted and MultiKueue Workloads remain excluded.
  func PartialPreemptionPodSets(wl *kueue.Workload, requests []PodSetResources) []kueue.PodSetReference {
  	if wl == nil {
  		return nil
-@@ -46,7 +49,7 @@ func PartialPreemptionPodSets(wl *kueue.Workload, requests []PodSetResources) []
+@@ -47,7 +49,7 @@ func PartialPreemptionPodSets(wl *kueue.Workload, requests []PodSetResources) []
  		}
  		return []kueue.PodSetReference{ps}
  	}
@@ -468,10 +469,10 @@ index d4437127b..c777ac05d 100644
  	const workers kueue.PodSetReference = "workers-group-0"
  	now := time.Now().Truncate(time.Second)
 diff --git a/pkg/workload/partial_preemption_extensions_test.go b/pkg/workload/partial_preemption_extensions_test.go
-index 1e170f9ee..b2b105b2b 100644
+index 493ec0449..4faac6069 100644
 --- a/pkg/workload/partial_preemption_extensions_test.go
 +++ b/pkg/workload/partial_preemption_extensions_test.go
-@@ -216,9 +216,9 @@ func TestPartialPreemptionPodSets(t *testing.T) {
+@@ -231,9 +231,9 @@ func TestPartialPreemptionPodSets(t *testing.T) {
  			},
  			want: nil,
  		},
@@ -483,7 +484,7 @@ index 1e170f9ee..b2b105b2b 100644
  			wl: func() *kueue.Workload {
  				wl := makeWorkload(true, makePodSet("workers", 4, ptr.To[int32](0)))
  				wl.Status.Conditions = []metav1.Condition{
-@@ -241,6 +241,31 @@ func TestPartialPreemptionPodSets(t *testing.T) {
+@@ -256,6 +256,31 @@ func TestPartialPreemptionPodSets(t *testing.T) {
  			},
  			want: nil,
  		},
@@ -515,7 +516,7 @@ index 1e170f9ee..b2b105b2b 100644
  		"gate on: PodsReady false WaitForRecovery allowed": {
  			partialPreemption: true,
  			extensions:        true,
-@@ -266,9 +291,9 @@ func TestPartialPreemptionPodSets(t *testing.T) {
+@@ -281,9 +306,9 @@ func TestPartialPreemptionPodSets(t *testing.T) {
  			},
  			want: []kueue.PodSetReference{"workers"},
  		},
@@ -527,7 +528,7 @@ index 1e170f9ee..b2b105b2b 100644
  			ignorePreviousAdmission: true,
  			wl: func() *kueue.Workload {
  				wl := makeWorkload(true, makePodSet("workers", 4, ptr.To[int32](0)))
-@@ -292,6 +317,32 @@ func TestPartialPreemptionPodSets(t *testing.T) {
+@@ -307,6 +332,32 @@ func TestPartialPreemptionPodSets(t *testing.T) {
  			},
  			want: nil,
  		},

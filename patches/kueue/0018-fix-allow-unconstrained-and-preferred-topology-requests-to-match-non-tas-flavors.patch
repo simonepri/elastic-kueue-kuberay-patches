@@ -1,6 +1,6 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Simone Primarosa <simone.primarosa@gmail.com>
-Date: Mon, 9 Nov 2026 12:00:00 +01:00
+Date: Mon, 1 Jan 2024 00:00:00 +0000
 Subject: [PATCH] fix: allow unconstrained and preferred topology requests to match non-tas flavors
 
 Workloads specifying unconstrained topology or preferred topology levels are rejected when evaluated against non-TAS resource flavors, preventing fallback to non-topology capacity in heterogeneous queues.
@@ -10,7 +10,7 @@ In Kueue's TAS flavor assigner, any workload with a topology request (even uncon
 Allow PodSets with unconstrained or soft topology requests to match non-TAS resource flavors by checking for hard required topology constraints before rejecting flavors lacking a topology. Enable non-TAS fallback for soft topology requests with TASNonTASFlavorFallback.
 ---
 diff --git a/pkg/features/kube_features.go b/pkg/features/kube_features.go
-index e6a41c07f..3dc24b6d8 100644
+index 97ca8581e..130c1cf49 100644
 --- a/pkg/features/kube_features.go
 +++ b/pkg/features/kube_features.go
 @@ -30,6 +30,9 @@ import (
@@ -23,7 +23,7 @@ index e6a41c07f..3dc24b6d8 100644
  	// TASPreemptionRetry searches topology placements after ordinary preemption fails.
  	TASPreemptionRetry featuregate.Feature = "TASPreemptionRetry"
  
-@@ -1162,6 +1165,7 @@ func init() {
+@@ -1171,6 +1174,7 @@ func init() {
  // older configs fail validation merely because they disabled TAS or failed-node
  // replacement.
  var defaultFeatureGateDependencies = map[featuregate.Feature][]featuregate.Feature{
@@ -31,7 +31,7 @@ index e6a41c07f..3dc24b6d8 100644
  	TASPreemptionRetry:                                  {TopologyAwareScheduling},
  	ElasticJobsViaWorkloadSlicesFlavorPlacement:         {ElasticJobsViaWorkloadSlicesFlavorChangeFromZero},
  	ElasticJobsViaWorkloadSlicesRayTemplateRestamp:      {ElasticJobsViaWorkloadSlices},
-@@ -1217,6 +1221,7 @@ var defaultFeatureGateDependencies = map[featuregate.Feature][]featuregate.Featu
+@@ -1227,6 +1231,7 @@ var defaultFeatureGateDependencies = map[featuregate.Feature][]featuregate.Featu
  // Entries are separated from each other with blank lines to avoid sweeping gofmt changes
  // when adding or removing one entry.
  var defaultVersionedFeatureGates = map[featuregate.Feature]featuregate.VersionedSpecs{
@@ -40,7 +40,7 @@ index e6a41c07f..3dc24b6d8 100644
  	ElasticJobsViaWorkloadSlicesFlavorPlacement:    {{Version: version.MustParse("0.21"), Default: false, PreRelease: featuregate.Alpha}},
  	ElasticJobsViaWorkloadSlicesRayTemplateRestamp: {{Version: version.MustParse("0.21"), Default: false, PreRelease: featuregate.Alpha}},
 diff --git a/pkg/scheduler/flavorassigner/tas_flavorassigner.go b/pkg/scheduler/flavorassigner/tas_flavorassigner.go
-index 4c413a8b7..8e0204294 100644
+index e249dc1a9..c499e9eb6 100644
 --- a/pkg/scheduler/flavorassigner/tas_flavorassigner.go
 +++ b/pkg/scheduler/flavorassigner/tas_flavorassigner.go
 @@ -17,6 +17,7 @@ limitations under the License.
@@ -63,7 +63,7 @@ index 4c413a8b7..8e0204294 100644
  				a.psError(psAssignment, err)
  				continue
  			} else if psTASRequest != nil {
-@@ -197,6 +201,12 @@ func checkPodSetAndFlavorMatchForTAS(
+@@ -196,6 +200,12 @@ func checkPodSetAndFlavorMatchForTAS(
  				// This flavor may still provide quota-only resources using ResourceTransformations.
  				return nil
  			}
@@ -76,7 +76,7 @@ index 4c413a8b7..8e0204294 100644
  			return new(fmt.Sprintf("Flavor %q does not support TopologyAwareScheduling", flavor.Name))
  		}
  		s := cq.TASFlavors[kueue.ResourceFlavorReference(flavor.Name)]
-@@ -277,3 +287,29 @@ func getPreviousTopologyAssignment(replaceWorkloadSlice *workload.Info, podSetNa
+@@ -276,3 +286,29 @@ func getPreviousTopologyAssignment(replaceWorkloadSlice *workload.Info, podSetNa
  	}
  	return nil
  }
@@ -262,3 +262,220 @@ index 000000000..282cbbff3
 +		})
 +	}
 +}
+diff --git a/test/integration/singlecluster/tas/tas_elastic_mixed_flavors_test.go b/test/integration/singlecluster/tas/tas_elastic_mixed_flavors_test.go
+new file mode 100644
+index 000000000..b0f7a3c61
+--- /dev/null
++++ b/test/integration/singlecluster/tas/tas_elastic_mixed_flavors_test.go
+@@ -0,0 +1,211 @@
++/*
++Copyright The Kubernetes Authors.
++
++Licensed under the Apache License, Version 2.0 (the "License");
++you may not use this file except in compliance with the License.
++You may obtain a copy of the License at
++
++    http://www.apache.org/licenses/LICENSE-2.0
++
++Unless required by applicable law or agreed to in writing, software
++distributed under the License is distributed on an "AS IS" BASIS,
++WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++See the License for the specific language governing permissions and
++limitations under the License.
++*/
++
++package tas
++
++import (
++	"context"
++
++	"github.com/onsi/ginkgo/v2"
++	"github.com/onsi/gomega"
++	corev1 "k8s.io/api/core/v1"
++	"k8s.io/apimachinery/pkg/api/resource"
++	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
++	"sigs.k8s.io/controller-runtime/pkg/client"
++	"sigs.k8s.io/controller-runtime/pkg/manager"
++
++	config "sigs.k8s.io/kueue/apis/config/v1beta2"
++	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
++	"sigs.k8s.io/kueue/pkg/constants"
++	"sigs.k8s.io/kueue/pkg/controller/elasticjobs"
++	"sigs.k8s.io/kueue/pkg/features"
++	utiltesting "sigs.k8s.io/kueue/pkg/util/testing"
++	utiltestingapi "sigs.k8s.io/kueue/pkg/util/testing/v1beta2"
++	testingnode "sigs.k8s.io/kueue/pkg/util/testingjobs/node"
++	testingpod "sigs.k8s.io/kueue/pkg/util/testingjobs/pod"
++	"sigs.k8s.io/kueue/pkg/workload"
++	"sigs.k8s.io/kueue/pkg/workloadslicing"
++	"sigs.k8s.io/kueue/test/util/behavioral"
++	"sigs.k8s.io/kueue/test/util/behavioral/integration"
++)
++
++// One job with a PodSet on a flavor with a topology (existing machines) and a PodSet on a
++// flavor without one, whose machines an admission check buys.
++var _ = ginkgo.Describe("Elastic job across a flavor with and one without a topology", func() {
++	const (
++		nodeGroup = "node-group"
++		gated     = kueue.ElasticJobSchedulingGate + "," + kueue.TopologySchedulingGate + "/"
++	)
++
++	ginkgo.It("should grow the PodSet without a topology and keep the placement of the other", func() {
++		features.SetFeatureGateDuringTest(ginkgo.GinkgoTB(), features.ElasticJobsViaWorkloadSlicesWithTAS, true)
++		features.SetFeatureGateDuringTest(ginkgo.GinkgoTB(), features.ElasticJobsViaWorkloadSlicesReplaceAtAdmission, true)
++		features.SetFeatureGateDuringTest(ginkgo.GinkgoTB(), features.TASNonTASFlavorFallback, true)
++		fwk.StartManagerForSpec(ctx, cfg, func(ctx context.Context, mgr manager.Manager) {
++			managerSetup()(ctx, mgr)
++			controllersCfg := &config.Configuration{}
++			mgr.GetScheme().Default(controllersCfg)
++			name, err := elasticjobs.SetupWithManager(mgr, controllersCfg, nil, nil)
++			gomega.Expect(err).NotTo(gomega.HaveOccurred(), "controller", name)
++		})
++		ns := behavioral.CreateNamespaceFromPrefixWithLog(ctx, k8sClient, "elastic-mixed-")
++		ginkgo.DeferCleanup(func() {
++			gomega.Expect(forceDeleteNamespace(ctx, k8sClient, ns)).To(gomega.Succeed())
++		})
++
++		// The running PodSet fills both racks, so the growth only fits when its unchanged
++		// part is not charged a second time.
++		nodes := make([]corev1.Node, 0, 2)
++		for _, rack := range []string{"r1", "r2"} {
++			nodes = append(nodes, *testingnode.MakeNode("mixed-"+rack).
++				Label(nodeGroup, "placed").Label(utiltesting.DefaultRackTopologyLevel, rack).
++				StatusAllocatable(corev1.ResourceList{
++					corev1.ResourceCPU: resource.MustParse("1"), corev1.ResourcePods: resource.MustParse("10"),
++				}).Ready().Obj())
++		}
++		integration.CreateNodesWithStatus(ctx, k8sClient, nodes)
++		for i := range nodes {
++			ginkgo.DeferCleanup(func() { behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, &nodes[i], true) })
++		}
++		topology := utiltestingapi.MakeTopology("mixed").Levels(utiltesting.DefaultRackTopologyLevel).Obj()
++		behavioral.MustCreate(ctx, k8sClient, topology)
++		ginkgo.DeferCleanup(func() { behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, topology, true) })
++		placed := utiltestingapi.MakeResourceFlavor("mixed-placed").NodeLabel(nodeGroup, "placed").TopologyName(topology.Name).Obj()
++		behavioral.MustCreate(ctx, k8sClient, placed)
++		ginkgo.DeferCleanup(func() { behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, placed, true) })
++		bought := utiltestingapi.MakeResourceFlavor("mixed-bought").NodeLabel(nodeGroup, "bought").Obj()
++		behavioral.MustCreate(ctx, k8sClient, bought)
++		ginkgo.DeferCleanup(func() { behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, bought, true) })
++		check := utiltestingapi.MakeAdmissionCheck("mixed-buy").ControllerName("test").Obj()
++		behavioral.MustCreate(ctx, k8sClient, check)
++		ginkgo.DeferCleanup(func() { behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, check, true) })
++		behavioral.SetAdmissionCheckActive(ctx, k8sClient, check, metav1.ConditionTrue)
++		clusterQueue := utiltestingapi.MakeClusterQueue("mixed").
++			ResourceGroup(
++				*utiltestingapi.MakeFlavorQuotas(placed.Name).Resource(corev1.ResourceCPU, "2").Obj(),
++				*utiltestingapi.MakeFlavorQuotas(bought.Name).Resource(corev1.ResourceCPU, "3").Obj(),
++			).
++			AdmissionCheckStrategy(*utiltestingapi.MakeAdmissionCheckStrategyRule(
++				kueue.AdmissionCheckReference(check.Name), kueue.ResourceFlavorReference(bought.Name)).Obj()).
++			Obj()
++		behavioral.CreateClusterQueuesAndWaitForActive(ctx, k8sClient, clusterQueue)
++		ginkgo.DeferCleanup(func() { behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, clusterQueue, true) })
++		localQueue := utiltestingapi.MakeLocalQueue("queue", ns.Name).ClusterQueue(clusterQueue.Name).Obj()
++		behavioral.CreateLocalQueuesAndWaitForActive(ctx, k8sClient, localQueue)
++		ginkgo.DeferCleanup(func() { behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, localQueue, true) })
++
++		ginkgo.DeferCleanup(func() {
++			gomega.Expect(behavioral.DeleteWorkloadsInNamespace(ctx, k8sClient, ns)).To(gomega.Succeed())
++		})
++
++		slice := func(name string, elastic int) *utiltestingapi.WorkloadWrapper {
++			return utiltestingapi.MakeWorkload(name, ns.Name).Queue(kueue.LocalQueueName(localQueue.Name)).
++				Annotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
++				Annotation(kueue.WorkloadSliceNameAnnotation, "job").
++				Annotation(workloadslicing.FlavorPlacementOnPodsAnnotation, "true").
++				PodSets(
++					*utiltestingapi.MakePodSet("fixed", 2).Request(corev1.ResourceCPU, "1").
++						NodeSelector(map[string]string{nodeGroup: "placed"}).
++						UnconstrainedTopologyRequest().Obj(),
++					*utiltestingapi.MakePodSet("elastic", elastic).Request(corev1.ResourceCPU, "1").
++						NodeSelector(map[string]string{nodeGroup: "bought"}).
++						UnconstrainedTopologyRequest().Obj(),
++				)
++		}
++		// Both groups started at zero on the flavor with a topology, so the job's templates
++		// carry both gates.
++		pod := func(name, podSet string) *corev1.Pod {
++			return testingpod.MakePod(name, ns.Name).
++				Annotation(kueue.WorkloadAnnotation, "job").
++				Annotation(kueue.WorkloadSliceNameAnnotation, "job").
++				Label(constants.PodSetLabel, podSet).Request(corev1.ResourceCPU, "1").
++				Annotation(kueue.PodSetUnconstrainedTopologyAnnotation, "true").
++				Gate(kueue.ElasticJobSchedulingGate, kueue.TopologySchedulingGate).Obj()
++		}
++		get := func(g gomega.Gomega, wl *kueue.Workload) *kueue.Workload {
++			got := &kueue.Workload{}
++			g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(wl), got)).To(gomega.Succeed())
++			return got
++		}
++
++		job := slice("job", 1).Obj()
++		var placement *kueue.TopologyAssignment
++		ginkgo.By("admitting the job once the machines of the second flavor exist", func() {
++			behavioral.MustCreate(ctx, k8sClient, job)
++			behavioral.ExpectWorkloadsToHaveQuotaReservation(ctx, k8sClient, clusterQueue.Name, job)
++			behavioral.SetWorkloadsAdmissionCheck(ctx, k8sClient, job, kueue.AdmissionCheckReference(check.Name), kueue.CheckStateReady, true)
++			behavioral.ExpectWorkloadsToBeAdmitted(ctx, k8sClient, job)
++			assignments := get(gomega.Default, job).Status.Admission.PodSetAssignments
++			placement = assignments[0].TopologyAssignment
++			gomega.Expect(placement).NotTo(gomega.BeNil())
++			gomega.Expect(assignments[1].TopologyAssignment).To(gomega.BeNil())
++			gomega.Expect(assignments[1].DelayedTopologyRequest).To(gomega.BeNil())
++		})
++
++		running := map[string]string{"fixed-0": "/r1", "fixed-1": "/r2", "elastic-0": "/"}
++		pods := func(g gomega.Gomega) map[string]string {
++			return behavioral.ActivePodGateAndTopologyStates(ctx, g, k8sClient, ns.Name, utiltesting.DefaultRackTopologyLevel)
++		}
++		ginkgo.By("releasing the pods of both PodSets", func() {
++			behavioral.MustCreate(ctx, k8sClient, pod("fixed-0", "fixed"))
++			behavioral.MustCreate(ctx, k8sClient, pod("elastic-0", "elastic"))
++			gomega.Eventually(func(g gomega.Gomega) {
++				g.Expect(pods(g)).To(gomega.HaveKeyWithValue("fixed-0", gomega.HavePrefix("/r")))
++			}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
++			if pods(gomega.Default)["fixed-0"] == "/r2" {
++				running["fixed-0"], running["fixed-1"] = "/r2", "/r1"
++			}
++			behavioral.MustCreate(ctx, k8sClient, pod("fixed-1", "fixed"))
++			gomega.Eventually(func(g gomega.Gomega) {
++				g.Expect(pods(g)).To(gomega.Equal(running))
++			}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
++		})
++
++		growth := slice("job-growth", 3).
++			Annotation(workloadslicing.WorkloadSliceReplacementFor, string(workload.Key(job))).Obj()
++		ginkgo.By("growing the PodSet whose machines are bought", func() {
++			behavioral.MustCreate(ctx, k8sClient, growth)
++			behavioral.MustCreate(ctx, k8sClient, pod("elastic-1", "elastic"))
++			behavioral.MustCreate(ctx, k8sClient, pod("elastic-2", "elastic"))
++			behavioral.ExpectWorkloadsToHaveQuotaReservation(ctx, k8sClient, clusterQueue.Name, growth)
++			waiting := map[string]string{
++				"elastic-1": gated, "elastic-2": gated,
++			}
++			for name, state := range running {
++				waiting[name] = state
++			}
++			gomega.Consistently(func(g gomega.Gomega) {
++				g.Expect(workload.IsAdmitted(get(g, job))).To(gomega.BeTrue())
++				g.Expect(workload.IsFinished(get(g, job))).To(gomega.BeFalse())
++				g.Expect(workload.IsAdmitted(get(g, growth))).To(gomega.BeFalse())
++				g.Expect(pods(g)).To(gomega.Equal(waiting))
++			}, behavioral.ConsistentDuration, behavioral.ShortInterval).Should(gomega.Succeed())
++		})
++
++		ginkgo.By("admitting the growth once its machines exist", func() {
++			behavioral.SetWorkloadsAdmissionCheck(ctx, k8sClient, growth, kueue.AdmissionCheckReference(check.Name), kueue.CheckStateReady, true)
++			behavioral.ExpectWorkloadsToBeAdmitted(ctx, k8sClient, growth)
++			assignments := get(gomega.Default, growth).Status.Admission.PodSetAssignments
++			gomega.Expect(assignments[0].TopologyAssignment).To(gomega.Equal(placement))
++			gomega.Expect(assignments[1].TopologyAssignment).To(gomega.BeNil())
++			gomega.Expect(assignments[1].Count).To(gomega.HaveValue(gomega.Equal(int32(3))))
++			running["elastic-1"], running["elastic-2"] = "/", "/"
++			gomega.Eventually(func(g gomega.Gomega) {
++				g.Expect(pods(g)).To(gomega.Equal(running))
++			}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
++		})
++	})
++})

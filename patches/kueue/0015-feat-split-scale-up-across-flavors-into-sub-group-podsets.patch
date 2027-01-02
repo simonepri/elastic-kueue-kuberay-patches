@@ -1,11 +1,13 @@
-From f18c682000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Simone Primarosa <simone.primarosa@gmail.com>
-Date: Sun, 8 Nov 2026 10:48:45 +0100
+Date: Mon, 1 Jan 2024 00:00:00 +0000
 Subject: [PATCH] feat: split scale-up across flavors into sub-group podsets
 
 When an elastic workload scales up, the scheduler assigns flavors per PodSet. If a worker group's original flavor lacks sufficient available capacity in the ClusterQueue, the entire scale-up request is blocked even when alternative flavors have ample capacity. Workload slices cannot split an existing PodSet across different flavors because all pods in a PodSet share the same flavor assignment.
 
 Split elastic worker groups into sub-group PodSets with deterministic numeric suffixes upon scheduler refusal. Each split entry preserves the original group's template and properties while allowing independent flavor assignment and ungate tracking. Update workload slicing, flavor assignment, preemption scoring, and pod admission ungating to reconcile split entries transparently without altering the parent job specification. ElasticJobsViaWorkloadSlicesFlavorSplit requires per-pod flavor placement; RayJob update restamping uses ElasticJobsViaWorkloadSlicesRayTemplateRestamp.
+
+Split a growth that waits for another attempt as well, and count split entries together when slices are compared with the job.
 ---
 diff --git a/charts/kueue/templates/webhook/manifests.yaml b/charts/kueue/templates/webhook/manifests.yaml
 index 725baae53..63c9f58a1 100644
@@ -54,33 +56,33 @@ index f55513a89..a89be7f5c 100644
      outputDir: ./charts/kueue/templates/map/
      removeComments: true
 diff --git a/pkg/controller/elasticjobs/elastic_flavor_placement.go b/pkg/controller/elasticjobs/elastic_flavor_placement.go
-index 4c3b2af27..3f9089037 100644
+index 9939e3fa1..08f1a53df 100644
 --- a/pkg/controller/elasticjobs/elastic_flavor_placement.go
 +++ b/pkg/controller/elasticjobs/elastic_flavor_placement.go
-@@ -53,7 +53,7 @@ func (r *elasticJobUngater) admissionUpdate(ctx context.Context, wl *kueue.Workl
- // deferFlavorPlacementToPods in the job framework), because a PodSet that had no
- // Pods may move to another flavor, and only the Pods can follow it.
+@@ -55,7 +55,7 @@ func (r *elasticJobUngater) admissionUpdate(ctx context.Context, wl *kueue.Workl
+ // template may carry the topology gate of an earlier flavor, which nobody else removes when
+ // the current one has no topology.
  func addFlavorPlacement(ctx context.Context, c client.Client, wl *kueue.Workload, podSetName kueue.PodSetReference, update *podAdmissionUpdate) error {
 -	if !workloadslicing.FlavorPlacementOnPods(wl) || wl.Status.Admission == nil {
 +	if wl.Status.Admission == nil {
  		return nil
  	}
  	psIdx := slices.IndexFunc(wl.Spec.PodSets, func(ps kueue.PodSet) bool { return ps.Name == podSetName })
-@@ -61,6 +61,9 @@ func addFlavorPlacement(ctx context.Context, c client.Client, wl *kueue.Workload
+@@ -63,6 +63,9 @@ func addFlavorPlacement(ctx context.Context, c client.Client, wl *kueue.Workload
  	if psIdx == -1 || psaIdx == -1 {
  		return nil
  	}
 +	if !workloadslicing.FlavorPlacementOnPods(wl) && !workloadslicing.IsSplitEntry(&wl.Spec.PodSets[psIdx]) {
 +		return nil
 +	}
- 	info, err := podset.FromAssignment(ctx, c, &wl.Status.Admission.PodSetAssignments[psaIdx], &wl.Spec.PodSets[psIdx])
+ 	assignment := &wl.Status.Admission.PodSetAssignments[psaIdx]
+ 	info, err := podset.FromAssignment(ctx, c, assignment, &wl.Spec.PodSets[psIdx])
  	if err != nil {
- 		return fmt.Errorf("reading the ResourceFlavors of PodSet %q: %w", podSetName, err)
 diff --git a/pkg/controller/elasticjobs/elastic_job_ungater.go b/pkg/controller/elasticjobs/elastic_job_ungater.go
-index 3555d5c37..d90d0a02b 100644
+index e87c59de3..f7749a680 100644
 --- a/pkg/controller/elasticjobs/elastic_job_ungater.go
 +++ b/pkg/controller/elasticjobs/elastic_job_ungater.go
-@@ -146,7 +146,7 @@ func (r *elasticJobUngater) Reconcile(ctx context.Context, req reconcile.Request
+@@ -145,7 +145,7 @@ func (r *elasticJobUngater) Reconcile(ctx context.Context, req reconcile.Request
  		return reconcile.Result{}, errPendingUngateOps
  	}
  
@@ -89,7 +91,7 @@ index 3555d5c37..d90d0a02b 100644
  	if err != nil {
  		return reconcile.Result{}, err
  	}
-@@ -178,11 +178,18 @@ func (r *elasticJobUngater) Reconcile(ctx context.Context, req reconcile.Request
+@@ -177,11 +177,18 @@ func (r *elasticJobUngater) Reconcile(ctx context.Context, req reconcile.Request
  		var ungated bool
  		e := utilclient.Patch(ctx, r.client, pod, func() (bool, error) {
  			podSetName := utilpod.PodSetName(pod)
@@ -108,7 +110,7 @@ index 3555d5c37..d90d0a02b 100644
  			if err != nil {
  				return false, err
  			}
-@@ -306,12 +313,11 @@ func addTolerations(pod *corev1.Pod, tolerations []corev1.Toleration) bool {
+@@ -310,12 +317,11 @@ func addTolerations(pod *corev1.Pod, tolerations []corev1.Toleration) bool {
  // podsToUngate lists the slice's Pods once and returns the Pods to ungate plus the per-PodSet count
  // of already-ungated non-terminal Pods (which consume quota). The caller feeds that count to
  // releaseReclaimedQuota, so a reconcile lists the Pods only once.
@@ -123,7 +125,7 @@ index 3555d5c37..d90d0a02b 100644
  	}
  
  	gatedPerPodSet := make(map[kueue.PodSetReference][]*corev1.Pod)
-@@ -328,13 +334,13 @@ func (r *elasticJobUngater) podsToUngate(ctx context.Context, wl *kueue.Workload
+@@ -332,13 +338,13 @@ func (r *elasticJobUngater) podsToUngate(ctx context.Context, wl *kueue.Workload
  				var err error
  				update, err = r.admissionUpdate(ctx, wl, ps)
  				if err != nil {
@@ -139,7 +141,7 @@ index 3555d5c37..d90d0a02b 100644
  				} else if recycled {
  					continue
  				}
-@@ -352,7 +358,11 @@ func (r *elasticJobUngater) podsToUngate(ctx context.Context, wl *kueue.Workload
+@@ -356,7 +362,11 @@ func (r *elasticJobUngater) podsToUngate(ctx context.Context, wl *kueue.Workload
  	granted := workload.ExtractGrantedPodSetCounts(wl)
  	steps := workload.PodSetCountSteps(wl)
  	var gated []*corev1.Pod
@@ -151,7 +153,7 @@ index 3555d5c37..d90d0a02b 100644
  		// While a partial-preemption request is in flight, cap ungating at the target so Pods
  		// recreated above it stay gated.
  		ungateCap := granted[ps]
-@@ -383,7 +393,16 @@ func (r *elasticJobUngater) podsToUngate(ctx context.Context, wl *kueue.Workload
+@@ -387,7 +397,16 @@ func (r *elasticJobUngater) podsToUngate(ctx context.Context, wl *kueue.Workload
  		)
  		gated = append(gated, toUngate...)
  	}
@@ -565,7 +567,7 @@ index fe5dea3dc..c911bbd60 100644
  	}
  	steps := PodSetCountSteps(job)
 diff --git a/pkg/controller/jobframework/reconciler.go b/pkg/controller/jobframework/reconciler.go
-index 0e69636c2..11e306763 100644
+index 8738eaba8..1f4e99ad3 100644
 --- a/pkg/controller/jobframework/reconciler.go
 +++ b/pkg/controller/jobframework/reconciler.go
 @@ -2430,6 +2430,14 @@ func ConstructWorkload(ctx context.Context, c client.Client, job GenericJob, lab
@@ -583,7 +585,7 @@ index 0e69636c2..11e306763 100644
  	extra := ""
  	var previous *kueue.Workload
  	if ElasticPartialScaleUpEnabled(job) {
-@@ -2716,7 +2724,7 @@ func getPodSetsInfoFromStatus(ctx context.Context, c client.Client, w *kueue.Wor
+@@ -2714,7 +2722,7 @@ func getPodSetsInfoFromStatus(ctx context.Context, c client.Client, w *kueue.Wor
  		addCapacityBufferGate(&info)
  		podSetsInfo[i] = info
  	}
@@ -592,7 +594,7 @@ index 0e69636c2..11e306763 100644
  }
  
  // The CapacityBuffer check cannot set scheduling gates through PodSetUpdate,
-@@ -3028,7 +3036,7 @@ func GetPodSetsInfoFromWorkload(wl *kueue.Workload) []podset.PodSetInfo {
+@@ -3026,7 +3034,7 @@ func GetPodSetsInfoFromWorkload(wl *kueue.Workload) []podset.PodSetInfo {
  		return nil
  	}
  
@@ -778,10 +780,10 @@ index f24b44ebc..fc4594836 100644
  }
  
 diff --git a/pkg/features/kube_features.go b/pkg/features/kube_features.go
-index 39bb0ec2d..68d948185 100644
+index d75e2600f..d41acb0a1 100644
 --- a/pkg/features/kube_features.go
 +++ b/pkg/features/kube_features.go
-@@ -218,6 +218,7 @@ const (
+@@ -227,6 +227,7 @@ const (
  	//
  	// Enables elastic SparkApplications with dynamic allocation via workload slices.
  	ElasticJobsViaWorkloadSlicesForSparkApplication featuregate.Feature = "ElasticJobsViaWorkloadSlicesForSparkApplication"
@@ -789,15 +791,15 @@ index 39bb0ec2d..68d948185 100644
  
  	// owner: @pbundyra
  	// kep: https://github.com/kubernetes-sigs/kueue/tree/main/keps/2724-topology-aware-scheduling
-@@ -1183,6 +1184,7 @@ var defaultFeatureGateDependencies = map[featuregate.Feature][]featuregate.Featu
- 	TASRecomputeAssignmentWithinSchedulingCycle:         {TopologyAwareScheduling},
+@@ -1193,6 +1194,7 @@ var defaultFeatureGateDependencies = map[featuregate.Feature][]featuregate.Featu
  	ElasticJobsViaWorkloadSlicesWithTAS:                 {ElasticJobsViaWorkloadSlices, TopologyAwareScheduling},
+ 	ElasticJobsViaWorkloadSlicesReplaceAtAdmission:      {ElasticJobsViaWorkloadSlices},
  	ElasticJobsViaWorkloadSlicesFlavorChangeFromZero:    {ElasticJobsViaWorkloadSlices},
 +	ElasticJobsViaWorkloadSlicesFlavorSplit:             {ElasticJobsViaWorkloadSlicesFlavorChangeFromZero, ElasticJobsViaWorkloadSlicesFlavorPlacement},
  	MultiKueueRayInTreeAutoscaling:                      {MultiKueue, ElasticJobsViaWorkloadSlices},
  	KueueDRAIntegrationExtendedResource:                 {KueueDRAIntegration},
  	KueueDRAIntegrationPartitionableDevices:             {KueueDRAIntegration},
-@@ -1301,6 +1303,9 @@ var defaultVersionedFeatureGates = map[featuregate.Feature]featuregate.Versioned
+@@ -1314,6 +1316,9 @@ var defaultVersionedFeatureGates = map[featuregate.Feature]featuregate.Versioned
  	ElasticJobsViaWorkloadSlicesForSparkApplication: {
  		{Version: version.MustParse("0.21"), Default: false, PreRelease: featuregate.Alpha},
  	},
@@ -918,10 +920,10 @@ index 6476fa2ce..42676ccb3 100644
  			}
 diff --git a/pkg/workloadslicing/flavor_split.go b/pkg/workloadslicing/flavor_split.go
 new file mode 100644
-index 000000000..2cc0914c6
+index 000000000..7503df6f1
 --- /dev/null
 +++ b/pkg/workloadslicing/flavor_split.go
-@@ -0,0 +1,458 @@
+@@ -0,0 +1,464 @@
 +/*
 +Copyright The Kubernetes Authors.
 +
@@ -1015,6 +1017,11 @@ index 000000000..2cc0914c6
 +		}
 +	}
 +	return folded
++}
++
++// jobCountsOf returns the counts of wl per job PodSet.
++func jobCountsOf(wl *kueue.Workload) workload.PodSetsCounts {
++	return FoldSplitCounts(wl.Spec.PodSets, workload.ExtractPodSetCountsFromWorkload(wl))
 +}
 +
 +// entryCountsForJob maps the job's count of each PodSet onto the entries of podSets. A PodSet
@@ -1270,9 +1277,10 @@ index 000000000..2cc0914c6
 +// growth (flavorassigner.GrowthFitsOtherFlavorReason), and the slices place
 +// flavors on the pods, so a split entry's pods can follow its flavor. A probe refused for any
 +// other reason, such as a single-flavor ClusterQueue without room or a hold while partial
-+// preemption releases quota, is not split, because another flavor would not help it.
++// preemption releases quota, is not split, because another flavor would not help it. Neither is
++// one that waits for its requeue after an eviction, until the scheduler tries it again.
 +func splitTriedProbe(probe, replaced *kueue.Workload) bool {
-+	if workload.HasQuotaReservation(probe) || workload.IsEvicted(probe) ||
++	if workload.HasQuotaReservation(probe) ||
 +		!FlavorPlacementOnPods(probe) || !FlavorPlacementOnPods(replaced) ||
 +		workload.HasPendingPreemptionRetainedCount(replaced) {
 +		return false
@@ -1381,14 +1389,16 @@ index 000000000..2cc0914c6
 +}
 +
 diff --git a/pkg/workloadslicing/manager.go b/pkg/workloadslicing/manager.go
-index 321bb4ad1..dd380b34a 100644
+index e6b90a502..130206c78 100644
 --- a/pkg/workloadslicing/manager.go
 +++ b/pkg/workloadslicing/manager.go
-@@ -21,13 +21,17 @@ import (
- 	"fmt"
+@@ -22,15 +22,19 @@ import (
  	"slices"
  
+ 	corev1 "k8s.io/api/core/v1"
 +	apierrors "k8s.io/apimachinery/pkg/api/errors"
+ 	apimeta "k8s.io/apimachinery/pkg/api/meta"
+ 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
  	"k8s.io/apimachinery/pkg/runtime/schema"
  	"k8s.io/client-go/tools/events"
 +	"k8s.io/client-go/util/retry"
@@ -1402,16 +1412,25 @@ index 321bb4ad1..dd380b34a 100644
  	"sigs.k8s.io/kueue/pkg/metrics"
  	"sigs.k8s.io/kueue/pkg/util/roletracker"
  	"sigs.k8s.io/kueue/pkg/workload"
-@@ -56,7 +60,7 @@ func (r *Manager) EnsureWorkloadSlices(
+@@ -66,7 +70,7 @@ func (r *Manager) EnsureWorkloadSlices(
  	opts ...EnsureOption,
  ) (*kueue.Workload, bool, error) {
  	options := newEnsureOptions(opts)
 -	jobPodSetsCounts := workload.ExtractPodSetCounts(jobPodSets)
 +	jobBaseCounts := workload.ExtractPodSetCounts(jobPodSets)
  
- 	workloads, err := FindNotFinishedWorkloads(ctx, r.Client, jobObject, jobObjectGVK)
+ 	all, err := FindWorkloads(ctx, r.Client, jobObject, jobObjectGVK)
  	if err != nil {
-@@ -88,6 +92,15 @@ func (r *Manager) EnsureWorkloadSlices(
+@@ -96,7 +100,7 @@ func (r *Manager) EnsureWorkloadSlices(
+ 				}
+ 			}
+ 		}
+-		if wl, err = normalizeActiveSlices(ctx, r.Client, r.Clock, workloads, jobPodSetsCounts, func(replacement *kueue.Workload) {
++		if wl, err = normalizeActiveSlices(ctx, r.Client, r.Clock, workloads, jobBaseCounts, func(replacement *kueue.Workload) {
+ 			r.reportScaleUpRejected(jobObject, replacement)
+ 		}); err != nil || wl == nil {
+ 			return nil, true, err
+@@ -104,6 +108,15 @@ func (r *Manager) EnsureWorkloadSlices(
  	}
  
  	wlCounts := workload.ExtractPodSetCountsFromWorkload(wl)
@@ -1427,7 +1446,18 @@ index 321bb4ad1..dd380b34a 100644
  
  	if !jobPodSetsCounts.HasSamePodSetKeys(wlCounts) {
  		return nil, false, nil
-@@ -114,9 +127,61 @@ func (r *Manager) EnsureWorkloadSlices(
+@@ -113,6 +126,10 @@ func (r *Manager) EnsureWorkloadSlices(
+ 	// requeue while wl keeps the job running. Its reservation is released here,
+ 	// since the job reconciler only does so after stopping the job.
+ 	if retrying := retryingReplacementOf(wl, workloads); retrying != nil {
++		// The scheduler may already have tried the requeued replacement again and refused it.
++		if err := r.splitRefusedProbe(ctx, jobObject, workloads, retrying, options); err != nil {
++			return nil, true, err
++		}
+ 		return wl, true, r.releaseRetryingReplacementQuota(ctx, retrying)
+ 	}
+ 
+@@ -144,9 +161,61 @@ func (r *Manager) EnsureWorkloadSlices(
  		}
  	}
  
@@ -1487,9 +1517,9 @@ index 321bb4ad1..dd380b34a 100644
 +}
 +
  // evictedSliceOwningPods returns the first evicted slice that still holds quota, since it
- // can own running Pods, skipping slices already replaced by an admitted slice.
- func evictedSliceOwningPods(workloads []kueue.Workload) *kueue.Workload {
-@@ -151,6 +216,13 @@ func (r *Manager) resizeExistingSlice(
+ // can own running Pods, skipping slices already replaced by an admitted slice and
+ // replacements evicted before admission whose predecessor is kept: those never owned
+@@ -181,6 +250,13 @@ func (r *Manager) resizeExistingSlice(
  	if !workload.HasQuotaReservation(wl) || ScaledDown(wlCounts, jobCounts) {
  		workload.ApplyPodSetCounts(wl, jobCounts)
  		syncInitialMinCounts(wl, jobPodSets)
@@ -1543,6 +1573,36 @@ index 5ca98c6fc..110271700 100644
  		want = ""
  	}
  	if current == want {
+diff --git a/pkg/workloadslicing/workloadslicing.go b/pkg/workloadslicing/workloadslicing.go
+index a0d1e8146..0bfcf9c6e 100644
+--- a/pkg/workloadslicing/workloadslicing.go
++++ b/pkg/workloadslicing/workloadslicing.go
+@@ -489,8 +489,8 @@ func (c sliceChain) admittedAncestorOf(wl *kueue.Workload) *kueue.Workload {
+ // later one in creation order.
+ func (c sliceChain) newer(a, b *kueue.Workload) bool {
+ 	if c.jobCounts != nil {
+-		aMatches := c.jobCounts.EqualTo(workload.ExtractPodSetCountsFromWorkload(a))
+-		bMatches := c.jobCounts.EqualTo(workload.ExtractPodSetCountsFromWorkload(b))
++		aMatches := c.jobCounts.EqualTo(jobCountsOf(a))
++		bMatches := c.jobCounts.EqualTo(jobCountsOf(b))
+ 		if aMatches != bMatches {
+ 			return aMatches
+ 		}
+@@ -780,12 +780,13 @@ func RejectedScaleUpOf(admitted *kueue.Workload, counts workload.PodSetsCounts,
+ 		return nil
+ 	}
+ 	admittedKey := workload.Key(admitted)
++	counts = FoldSplitCounts(admitted.Spec.PodSets, counts)
+ 	for i := range workloads {
+ 		wl := &workloads[i]
+ 		finished := apimeta.FindStatusCondition(wl.Status.Conditions, kueue.WorkloadFinished)
+ 		replaced := ReplacementForKey(wl)
+ 		if finished != nil && finished.Status == metav1.ConditionTrue && finished.Reason == WorkloadSliceScaleUpRejected &&
+-			replaced != nil && *replaced == admittedKey && counts.EqualTo(workload.ExtractPodSetCountsFromWorkload(wl)) {
++			replaced != nil && *replaced == admittedKey && counts.EqualTo(jobCountsOf(wl)) {
+ 			return wl
+ 		}
+ 	}
 diff --git a/pkg/controller/elasticjobs/ungate_split_entries_test.go b/pkg/controller/elasticjobs/ungate_split_entries_test.go
 new file mode 100644
 index 000000000..b836918d5
@@ -2664,10 +2724,10 @@ index 000000000..3f6762156
 +}
 diff --git a/pkg/workloadslicing/flavor_split_test.go b/pkg/workloadslicing/flavor_split_test.go
 new file mode 100644
-index 000000000..0d15ddea1
+index 000000000..6a43956a7
 --- /dev/null
 +++ b/pkg/workloadslicing/flavor_split_test.go
-@@ -0,0 +1,608 @@
+@@ -0,0 +1,638 @@
 +/*
 +Copyright The Kubernetes Authors.
 +
@@ -3115,6 +3175,8 @@ index 000000000..0d15ddea1
 +		// wantName is the slice EnsureWorkloadSlices returns, "" for a new one.
 +		wantName   string
 +		wantCounts workload.PodSetsCounts
++		// wantProbeCounts, if set, are the stored counts of a probe that is not returned.
++		wantProbeCounts workload.PodSetsCounts
 +	}{
 +		"a split slice matching the job is returned unchanged": {
 +			objs:       []client.Object{slice(plainPodSet("workers", 8), splitPodSet("workers", "workers--2", 4)).Obj()},
@@ -3164,6 +3226,24 @@ index 000000000..0d15ddea1
 +			jobCount:   12,
 +			wantName:   "probe",
 +			wantCounts: workload.PodSetsCounts{"workers": 8, "workers--2": 4},
++		},
++		"a waiting probe the scheduler refused again after an eviction is split": {
++			gate: true,
++			objs: []client.Object{
++				slice(plainPodSet("workers", 8)).Obj(),
++				func() *kueue.Workload {
++					wl := refused(plainPodSet("workers", 12))
++					wl.Status.Conditions = append(wl.Status.Conditions, metav1.Condition{
++						Type: kueue.WorkloadEvicted, Status: metav1.ConditionTrue,
++						Reason: kueue.WorkloadEvictedByAdmissionCheck, LastTransitionTime: metav1.NewTime(now),
++					})
++					return wl
++				}(),
++			},
++			jobCount:        12,
++			wantName:        "slice",
++			wantCounts:      workload.PodSetsCounts{"workers": 8},
++			wantProbeCounts: workload.PodSetsCounts{"workers": 8, "workers--2": 4},
 +		},
 +		"a multihost probe without recorded steps is not split": {
 +			gate:          true,
@@ -3241,6 +3321,7 @@ index 000000000..0d15ddea1
 +			features.SetFeatureGatesDuringTest(t, map[featuregate.Feature]bool{
 +				features.ElasticJobsViaWorkloadSlicesFlavorChangeFromZero: tc.gate,
 +				features.ElasticJobsViaWorkloadSlicesFlavorSplit:          tc.gate,
++				features.ElasticJobsViaWorkloadSlicesReplaceAtAdmission:   true,
 +				features.PartialPreemption:                                tc.gate,
 +			})
 +			ctx, _ := utiltesting.ContextWithLog(t)
@@ -3272,6 +3353,15 @@ index 000000000..0d15ddea1
 +			}
 +			if diff := cmp.Diff(tc.wantCounts, workload.ExtractPodSetCountsFromWorkload(&stored)); diff != "" {
 +				t.Errorf("Stored counts (-want,+got):\n%s", diff)
++			}
++			if tc.wantProbeCounts == nil {
++				return
++			}
++			if err := clnt.Get(ctx, types.NamespacedName{Namespace: job.Namespace, Name: "probe"}, &stored); err != nil {
++				t.Fatalf("Get(probe) error: %v", err)
++			}
++			if diff := cmp.Diff(tc.wantProbeCounts, workload.ExtractPodSetCountsFromWorkload(&stored)); diff != "" {
++				t.Errorf("Stored probe counts (-want,+got):\n%s", diff)
 +			}
 +		})
 +	}

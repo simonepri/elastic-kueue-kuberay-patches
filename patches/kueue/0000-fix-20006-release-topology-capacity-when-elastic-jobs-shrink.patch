@@ -1,0 +1,1590 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Simone Primarosa <simone.primarosa@gmail.com>
+Date: Mon, 1 Jan 2024 00:00:00 +0000
+Subject: [PATCH] fix: release topology capacity when elastic jobs shrink
+
+An elastic job that shrinks keeps the topology domains of the pods that left. Kueue then treats the machines that disappear as failures of the job, and can stop the whole job.
+
+Backport kubernetes-sigs/kueue#20006: partial preemption may shrink a PodSet with a topology assignment, and the topology ungater trims the assignment and releases its quota once the pods are gone. It needs the upstream gate ElasticJobsViaWorkloadSlicesWithTAS. Drop this patch when the pinned Kueue contains the change.
+---
+diff --git a/keps/975-partial-preemption/README.md b/keps/975-partial-preemption/README.md
+index 19f33cc9a..d5e45d787 100644
+--- a/keps/975-partial-preemption/README.md
++++ b/keps/975-partial-preemption/README.md
+@@ -29,6 +29,7 @@
+     - [Example](#example)
+   - [Shrinking the PodSet](#shrinking-the-podset)
+   - [Growing back](#growing-back)
++  - [Topology-Aware Scheduling](#topology-aware-scheduling)
+   - [Validation](#validation)
+   - [Handling](#handling)
+   - [Interactions](#interactions)
+@@ -126,6 +127,9 @@ until the preemptor fits. If it still does not fit, the second pass whole-evicts
+ then raises shrunk victims back as far as the preemptor allows. There is no priority-band rule in
+ Alpha. Classical preemption and Fair Sharing are both supported.
+ 
++For a Workload placed with Topology-Aware Scheduling (TAS), the shrink frees the topology domains of
++the Pods that leave, so a preemptor with a topology request can be placed on them.
++
+ ### User Stories
+ 
+ #### Story 1: Preempting a Spark application loses all of its executors
+@@ -264,9 +268,10 @@ KubeRay deletes the Ray cluster, and when the RayJob is admitted again, the clus
+   including the ones the shrink spared. The next cycle can then evict a lower-priority Workload
+   anyway, and repeated scale-down and regrow can cause quota oscillation. Alpha does not resolve
+   this interaction; Beta will define priority-aware coordination between preemption and regrowth.
+-- **Freed quota is not a freed node.** Kueue picks the Pods to evict without looking at nodes, so it
+-  can free a little on several nodes. Quota then fits the preemptor, but kube-scheduler may not be
+-  able to place it. Node-aware Pod selection is future work.
++- **Freed quota is not a freed node.** Without TAS, Kueue picks the Pods to evict without looking at
++  nodes, so it can free a little on several nodes. Quota then fits the preemptor, but kube-scheduler
++  may not be able to place it. Node-aware Pod selection is future work. With TAS, the preemptor runs
++  on the nodes that the shrink frees (see [Topology-Aware Scheduling](#topology-aware-scheduling)).
+ - **Downgrade.** Older versions ignore `partialPreemption` and ungate up to the admitted count,
+    which is the count quota is charged at, so they don't over-use quota. An in-flight shrink stops:
+    the victim's replacement Pods are ungated back up to its admitted count.
+@@ -283,6 +288,8 @@ KubeRay deletes the Ray cluster, and when the RayJob is admitted again, the clus
+ - **Target** — a PodSet's `partialPreemption.retainedCount`, the count Kueue shrinks it to.
+ - **In-flight victim** — a preemption candidate with a pending `partialPreemption.retainedCount`,
+   whose PodSet still has Pods above that target.
++- **Reduced placement** — for a PodSet with a topology assignment, the topology domains and Pod
++  counts that a shrink keeps.
+ - **Request phase** — Kueue sets the target and evicts the Pods above it; quota stays charged.
+ - **Release phase** — no Pod above the target is left, so Kueue releases their quota by lowering the
+   PodSet's admitted count (`status.admission.podSetAssignments[].count`) to the target. The
+@@ -484,8 +491,11 @@ Workload carries the opt-in annotation with value `"true"` and is elastic, and a
+ has `partialPreemption.minRetainedCount` below its effective used count. In Alpha, at most one PodSet per
+ Workload may be above its configured minimum and therefore be shrinkable; PodSets at or below their
+ minimum do not count toward this limit. A Workload with multiple shrinkable PodSets is evicted whole
+-(supporting multiple shrinkable PodSets is a Beta criterion). The shrinkable PodSet must not have a
+-topology assignment. Otherwise the candidate falls back to whole eviction. The used count comes from
++(supporting multiple shrinkable PodSets is a Beta criterion). A shrinkable PodSet with a topology
++assignment is eligible only when the `ElasticJobsViaWorkloadSlicesWithTAS` gate is enabled and the
++PodSet does not request topology slices of more than one Pod (see
++[Topology-Aware Scheduling](#topology-aware-scheduling)).
++Otherwise the candidate falls back to whole eviction. The used count comes from
+ the Workload's usage; an existing lower `partialPreemption.retainedCount` is used as the effective
+ count for simulation. With `waitForPodsReady` enabled, a Workload that has not yet reached PodsReady
+ is evicted whole rather than shrunk. In Alpha, a Workload with the
+@@ -606,6 +616,38 @@ its whole size fits.
+   Priority-aware coordination is deferred to Beta.
+ - A later partial preemption may lower the target of the admitted Workload again.
+ 
++### Topology-Aware Scheduling
++
++When an eligible PodSet has a topology assignment (see [Eligibility](#eligibility)), the shrink
++frees the topology domains of the Pods that leave, and Kueue releases them together with the quota:
++
++1. **Simulation.** The reduced placement keeps the first Pods of the PodSet's topology assignment,
++   up to the target, and frees the rest. The last domain it keeps can be freed in part. TAS lists
++   the domains of an assignment in topology order (for example block, then rack, then node), so the
++   freed domains are close together. Kueue places the preemptor as if each shrunk victim already had
++   its reduced placement, so the preemptor never uses what the victims keep.
++2. **Which Pods leave.** Every integration evicts first the Pods outside the reduced placement, then
++   follows its own order: an Indexed Job evicts its highest indexes, a SparkApplication its newest
++   executors, and RayCluster, RayJob and RayService follow [Shrinking the
++   PodSet](#shrinking-the-podset). The Job controller recreates an evicted index behind the
++   elastic-job gate, so a low index that runs outside the reduced placement can leave.
++3. **Release.** Once no Pod above the target is left, including terminating ones, Kueue rebuilds the
++   PodSet's topology assignment from the nodes that the remaining Pods run on, and lowers the
++   admitted count in the same update. A preemptor never finds the quota free while the domains still
++   look used. As for an elastic scale-down (KEP-77), the release waits while the Workload has an
++   unhealthy node.
++4. **Replacements.** While the shrink is in progress, Pods that the job's controller recreates get
++   no topology domain, so they cannot take a freed domain. They keep the `kueue.x-k8s.io/topology`
++   scheduling gate, next to the elastic-job gate, until the Workload grows back.
++5. **Growing back.** The scale-up slice keeps the running Pods in their domains and places only the
++   new Pods, as for any elastic scale-up with TAS (KEP-77). The replacements get their domains from
++   it.
++
++Eligibility requires `ElasticJobsViaWorkloadSlicesWithTAS` because the release reuses its elastic
++scale-down. That scale-down does not release part of a topology slice yet, which is why a PodSet
++that requests slices of more than one Pod (`kueue.x-k8s.io/podset-slice-size`, or a size in
++`kueue.x-k8s.io/podset-slice-required-topology-constraints`, above 1) is not eligible.
++
+ ### Validation
+ 
+ status.admission is immutable after admission by default. When the PartialPreemption feature gate is
+@@ -643,6 +685,9 @@ The `PartialPreemption` gate depends on `ElasticJobsViaWorkloadSlices`.
+ - **Gate turned off while a target is set:** Kueue stops setting partial-preemption targets and
+   evicting Pods to reach them. The next preemption cycle ignores any remaining target and uses the
+   regular full-eviction path for that Workload.
++- **`ElasticJobsViaWorkloadSlicesWithTAS` turned off while a PodSet with a topology assignment has a
++  target:** Kueue releases the quota of the removed Pods but not their domains. A preemptor that
++  needs those domains can evict the Workload whole.
+ - **Downgrade:** see [Risks and Mitigations](#risks-and-mitigations).
+ 
+ ### Interactions
+@@ -656,12 +701,12 @@ The `PartialPreemption` gate depends on `ElasticJobsViaWorkloadSlices`.
+ | `WaitForPodsReady` | Partial preemption does not shrink a Workload before it first becomes ready. For count-based readiness, the expected PodSet count is `min(spec.count, admitted.count, partialPreemption.retainedCount)`, omitting the target when unset, so shrinking does not trigger a recovery timeout solely because fewer Pods are retained. See [Integrations](#integrations). |
+ | `PrioritizePreemptorWorkloads` | Recommended, so the waiting preemptor is considered before the victim's scale-up slice. |
+ | `ConfigurablePreemptions` | In Alpha, victims selected by a `PreemptionConfig` rule are evicted whole. Shrinking them is a Beta criterion. |
+-| `RecomputeAssignmentUponPreemptionTargetsOverlap` | May be enabled together with `PartialPreemption` in Alpha, but overlap recomputation may use lower quota usage than the victims will actually retain after partial preemption. Full support for their interaction is deferred to Beta (see [Overlap recomputation](FUTURE_WORK.md#overlap-recomputation)). |
++| `RecomputeAssignmentUponPreemptionTargetsOverlap` | May be enabled together with `PartialPreemption` in Alpha, but overlap recomputation may use lower quota usage than the victims will actually retain after partial preemption, and treat the topology domains they keep as free. Full support for their interaction is deferred to Beta (see [Overlap recomputation](FUTURE_WORK.md#overlap-recomputation)). |
+ | Fair Sharing | Supported in Alpha. |
+ | `AdmissionFairSharing` | No change: partial preemption keeps the existing candidate order, including the LocalQueue-usage key. |
+ | `PriorityBoost` | No change: candidate ordering uses the effective priority. |
+ | Preemption limits (KEP-16925, proposed) | A shrink counts as one preemption of the victim. |
+-| Topology-Aware Scheduling | In Alpha, a PodSet with a topology assignment is not eligible, so partial preemption never applies to such a PodSet. |
++| Topology-Aware Scheduling | With `ElasticJobsViaWorkloadSlicesWithTAS`, a shrink frees the topology domains of the Pods that leave; without it, a PodSet with a topology assignment is evicted whole. See [Topology-Aware Scheduling](#topology-aware-scheduling). |
+ | MultiKueue | Not supported in Alpha: a worker cluster evicts a Workload with the `kueue.x-k8s.io/multikueue-origin` label whole (see [Eligibility](#eligibility)). Supporting it, including how the manager learns about a release on the worker, is a Beta criterion. |
+ | `ElasticJobsViaWorkloadSlicesForProvisioningRequests` | No change for the shrink. The scale-up slice requests only the increment, as for any scale-up. |
+ 
+@@ -737,6 +782,10 @@ make this code solid enough prior to committing the changes necessary to impleme
+   skipped.
+ - The ungater cap at the target, and the release condition.
+ - Webhook validation of the new fields and annotations, with the gate on and off.
++- With TAS: eligibility with `ElasticJobsViaWorkloadSlicesWithTAS` on and off and with topology
++  slices; the reduced placement; the preemptor placed next to a shrunk victim; which Pods each
++  integration evicts; the quota and the domains released in one update; and no domain given to a replacement
++  while the shrink is in progress.
+ 
+ #### Integration tests
+ 
+@@ -753,6 +802,8 @@ make this code solid enough prior to committing the changes necessary to impleme
+   lower-priority Workload that the shrink spared.
+ - The gate is turned off with a target set.
+ - WaitForPodsReady does not evict a shrunk Workload.
++- With TAS, a preemptor that requires one rack is admitted on the domains that a shrunk victim
++  frees, and the victim's topology assignment drops them when its quota is released.
+ 
+ #### e2e tests
+ 
+@@ -760,6 +811,8 @@ make this code solid enough prior to committing the changes necessary to impleme
+   the same head Pod. The evicted worker's SIGTERM drain runs.
+ - SparkApplication with dynamic allocation and decommissioning: shrink and grow back without
+   restarting the driver.
++- In the TAS suite, an Indexed Job and a RayCluster: shrink to free one rack for a preemptor, release,
++  and grow back.
+ 
+ ### Graduation Criteria
+ 
+@@ -771,13 +824,15 @@ make this code solid enough prior to committing the changes necessary to impleme
+   is not enough. Fill-back raises shrunk victims to the largest count that still lets the
+   preemptor fit.
+ - Classical preemption and Fair Sharing are both supported.
++- PodSets with a topology assignment, with `ElasticJobsViaWorkloadSlicesWithTAS`.
+ - The tests in the Test Plan.
+ - Docs on opting in, setting the partial-preemption minimum, and the recommended Ray and Spark settings.
+ 
+ #### Beta
+ 
+ - The gate is enabled by default, and all reported bugs are fixed.
+-- Support PodSets with a topology assignment, and MultiKueue.
++- Support MultiKueue.
++- Shrink PodSets that request topology slices of more than one Pod.
+ - Shrink victims selected by `PreemptionConfig` rules.
+ - Cover JobSet and the other elastic integrations.
+ - Support multiple shrinkable PodSets per Workload (see [Multiple PodSets per Workload](FUTURE_WORK.md#multiple-podsets-per-workload)).
+@@ -809,6 +864,7 @@ make this code solid enough prior to committing the changes necessary to impleme
+   `retainedCount`); `retainedCount` is no longer cleared after release — completion is detected
+   by `count <= retainedCount`.
+ - 2026-11-16: Fair Sharing support moved from Beta to Alpha.
++- 2026-11-23: support for PodSets with a topology assignment moved from Beta to Alpha.
+ 
+ ## Drawbacks
+ 
+diff --git a/keps/975-partial-preemption/kep.yaml b/keps/975-partial-preemption/kep.yaml
+index ec2eb59b6..0e27117f3 100644
+--- a/keps/975-partial-preemption/kep.yaml
++++ b/keps/975-partial-preemption/kep.yaml
+@@ -29,6 +29,7 @@ see-also:
+   - "/keps/78-dynamically-reclaiming-resources"
+   - "/keps/83-workload-preemption"
+   - "/keps/13396-configurable-preemptions"
++  - "/keps/2724-topology-aware-scheduling"
+ 
+ # The target maturity stage in the current dev cycle for this KEP.
+ stage: alpha
+@@ -36,7 +37,7 @@ stage: alpha
+ # The most recent milestone for which work toward delivery of this KEP has been
+ # done. This can be the current (upcoming) milestone, if it is being actively
+ # worked on.
+-latest-milestone: "v0.21"
++latest-milestone: "v0.22"
+ 
+ # The milestone at which this feature was, or is targeted to be, at each stage.
+ milestone:
+diff --git a/pkg/cache/scheduler/snapshot.go b/pkg/cache/scheduler/snapshot.go
+index adedd23aa..a34db8243 100644
+--- a/pkg/cache/scheduler/snapshot.go
++++ b/pkg/cache/scheduler/snapshot.go
+@@ -682,8 +682,20 @@ func (s *Snapshot) SimulateRemovals(ctx context.Context, log logr.Logger, worklo
+ 	for _, w := range workloads {
+ 		replacements = append(replacements, WorkloadReplacement{Full: w})
+ 	}
++	return s.SimulateReplacements(ctx, log, replacements)
++}
++
++// SimulateReplacements is SimulateRemovals for preemption targets: a workload that partial
++// preemption shrinks keeps its Reduced usage and its Pods in the scheduling simulator.
++func (s *Snapshot) SimulateReplacements(ctx context.Context, log logr.Logger, replacements []WorkloadReplacement) func() {
++	evicted := make([]*workload.Info, 0, len(replacements))
++	for _, replacement := range replacements {
++		if replacement.Reduced == nil {
++			evicted = append(evicted, replacement.Full)
++		}
++	}
+ 	revertUsage := s.SimulateWorkloadRemoval(replacements)
+-	revertPods := s.SimulatePodRemoval(ctx, log, workloads)
++	revertPods := s.SimulatePodRemoval(ctx, log, evicted)
+ 	return func() {
+ 		revertPods()
+ 		revertUsage()
+diff --git a/pkg/controller/elasticjobs/elastic_job_ungater.go b/pkg/controller/elasticjobs/elastic_job_ungater.go
+index b2c0bd37d..50efc7d2c 100644
+--- a/pkg/controller/elasticjobs/elastic_job_ungater.go
++++ b/pkg/controller/elasticjobs/elastic_job_ungater.go
+@@ -49,7 +49,6 @@ import (
+ 	"sigs.k8s.io/kueue/pkg/controller/core"
+ 	"sigs.k8s.io/kueue/pkg/features"
+ 	"sigs.k8s.io/kueue/pkg/metrics"
+-	"sigs.k8s.io/kueue/pkg/resources"
+ 	utilclient "sigs.k8s.io/kueue/pkg/util/client"
+ 	"sigs.k8s.io/kueue/pkg/util/expectations"
+ 	utillogging "sigs.k8s.io/kueue/pkg/util/logging"
+@@ -362,7 +361,10 @@ func (r *elasticJobUngater) releaseReclaimedQuota(ctx context.Context, wl *kueue
+ 		updated := false
+ 		for i := range wl.Status.Admission.PodSetAssignments {
+ 			psa := &wl.Status.Admission.PodSetAssignments[i]
+-			if psa.PartialPreemption == nil || psa.PartialPreemption.RetainedCount == nil {
++			// The topology ungater releases a PodSet with a topology assignment together with
++			// the domains of the Pods that left.
++			if psa.PartialPreemption == nil || psa.PartialPreemption.RetainedCount == nil ||
++				(psa.TopologyAssignment != nil && features.Enabled(features.ElasticJobsViaWorkloadSlicesWithTAS)) {
+ 				continue
+ 			}
+ 			target := *psa.PartialPreemption.RetainedCount
+@@ -373,12 +375,7 @@ func (r *elasticJobUngater) releaseReclaimedQuota(ctx context.Context, wl *kueue
+ 			if newCount >= admitCount {
+ 				continue
+ 			}
+-			// Scale resourceUsage in proportion to the count so count and usage stay consistent.
+-			req := resources.NewRequestsFromResourceList(psa.ResourceUsage)
+-			req.Divide(int64(admitCount))
+-			req.Mul(int64(newCount))
+-			psa.ResourceUsage = req.ToResourceList(resources.NewResourceFormatter())
+-			psa.Count = new(newCount)
++			workload.ReleasePodSetQuota(psa, newCount)
+ 			updated = true
+ 		}
+ 		return updated, nil
+diff --git a/pkg/controller/jobframework/partial_preemption.go b/pkg/controller/jobframework/partial_preemption.go
+index 72aea0d85..0f36528d2 100644
+--- a/pkg/controller/jobframework/partial_preemption.go
++++ b/pkg/controller/jobframework/partial_preemption.go
+@@ -29,6 +29,7 @@ import (
+ 	policyv1 "k8s.io/api/policy/v1"
+ 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+ 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
++	"k8s.io/apimachinery/pkg/util/sets"
+ 	"k8s.io/klog/v2"
+ 	ctrl "sigs.k8s.io/controller-runtime"
+ 	"sigs.k8s.io/controller-runtime/pkg/client"
+@@ -40,6 +41,7 @@ import (
+ 	cmputil "sigs.k8s.io/kueue/pkg/util/cmp"
+ 	"sigs.k8s.io/kueue/pkg/util/parallelize"
+ 	utilpod "sigs.k8s.io/kueue/pkg/util/pod"
++	utiltas "sigs.k8s.io/kueue/pkg/util/tas"
+ 	"sigs.k8s.io/kueue/pkg/workload"
+ 	"sigs.k8s.io/kueue/pkg/workloadslicing"
+ )
+@@ -155,8 +157,8 @@ func ParsePartialPreemptionMinRetainedCount(annotations map[string]string) (*int
+ }
+ 
+ // PodsAboveTargets returns the Pods to evict so that each PodSet keeps at most its target of
+-// ungated, non-terminating Pods. Unscheduled Pods go first, then the lowest pod-deletion-cost,
+-// then the newest.
++// ungated, non-terminating Pods. Pods outside the topology domains that the PodSet keeps go
++// first, then unscheduled Pods, then the lowest pod-deletion-cost, then the newest.
+ func PodsAboveTargets(ctx context.Context, c client.Client, wl *kueue.Workload, targets map[kueue.PodSetReference]int32) ([]*corev1.Pod, error) {
+ 	pods, err := workloadslicing.ListPodsForWorkloadSlice(ctx, c, wl.Namespace, workloadslicing.SliceName(wl))
+ 	if err != nil {
+@@ -173,6 +175,7 @@ func PodsAboveTargets(ctx context.Context, c client.Client, wl *kueue.Workload,
+ 		candidates = append(candidates, p)
+ 	}
+ 	slices.SortFunc(candidates, compareForEviction)
++	SortOutsideKeptDomainsFirst(wl, candidates, targets)
+ 	var toEvict []*corev1.Pod
+ 	for _, p := range candidates {
+ 		ps := utilpod.PodSetName(p)
+@@ -184,6 +187,41 @@ func PodsAboveTargets(ctx context.Context, c client.Client, wl *kueue.Workload,
+ 	return toEvict, nil
+ }
+ 
++// SortOutsideKeptDomainsFirst moves to the front of pods, which lists Pods in eviction order, the
++// Pods outside the topology domains that the shrink of their PodSet keeps: the domains of the first
++// target Pods of the assignment (see TruncateAssignment), which the scheduler simulated. The last
++// Pods take the kept slots first. It keeps the order of pods otherwise.
++func SortOutsideKeptDomainsFirst(wl *kueue.Workload, pods []*corev1.Pod, targets map[kueue.PodSetReference]int32) {
++	if wl.Status.Admission == nil {
++		return
++	}
++	outside := sets.New[*corev1.Pod]()
++	for _, psa := range wl.Status.Admission.PodSetAssignments {
++		target, ok := targets[psa.Name]
++		if !ok || psa.TopologyAssignment == nil {
++			continue
++		}
++		kept := make(map[utiltas.TopologyDomainID]int32)
++		for _, domain := range utiltas.TruncateAssignment(utiltas.InternalFrom(psa.TopologyAssignment), target).Domains {
++			kept[utiltas.DomainID(domain.Values)] = domain.Count
++		}
++		for _, p := range slices.Backward(pods) {
++			if kueue.PodSetReference(p.Labels[constants.PodSetLabel]) != psa.Name {
++				continue
++			}
++			domain := utiltas.DomainID(utiltas.LevelValues(psa.TopologyAssignment.Levels, p.Spec.NodeSelector))
++			if kept[domain] > 0 {
++				kept[domain]--
++			} else {
++				outside.Insert(p)
++			}
++		}
++	}
++	slices.SortStableFunc(pods, func(a, b *corev1.Pod) int {
++		return cmputil.CompareBool(!outside.Has(a), !outside.Has(b))
++	})
++}
++
+ // compareForEviction orders Pods so that the ones to evict first come first.
+ func compareForEviction(a, b *corev1.Pod) int {
+ 	return cmp.Or(
+diff --git a/pkg/controller/jobs/job/job_controller.go b/pkg/controller/jobs/job/job_controller.go
+index fde1cf378..b0e3b315e 100644
+--- a/pkg/controller/jobs/job/job_controller.go
++++ b/pkg/controller/jobs/job/job_controller.go
+@@ -543,9 +543,9 @@ func GetWorkloadNameForJob(jobName string, jobUID types.UID) string {
+ 	return jobframework.GetWorkloadNameForOwnerWithGVK(jobName, jobUID, gvk)
+ }
+ 
+-// PodsToReclaim implements jobframework.JobWithPartialPreemption. An Indexed Job keeps the lowest
+-// `target` completion indexes and evicts the highest; a non-Indexed Job evicts its youngest Pods.
+-// Terminating or gated Pods are skipped.
++// PodsToReclaim implements jobframework.JobWithPartialPreemption. It evicts first the Pods outside
++// the topology domains that the shrink keeps; then an Indexed Job evicts its highest completion
++// indexes, and a non-Indexed Job its youngest Pods. Terminating or gated Pods are skipped.
+ func (j *Job) PodsToReclaim(ctx context.Context, c client.Client, wl *kueue.Workload, targets map[kueue.PodSetReference]int32) ([]*corev1.Pod, error) {
+ 	target, ok := targets[kueue.DefaultPodSetName]
+ 	if !ok {
+@@ -571,17 +571,18 @@ func (j *Job) PodsToReclaim(ctx context.Context, c client.Client, wl *kueue.Work
+ 		completionIndex[p] = jobCompletionIndex(p)
+ 	}
+ 	slices.SortFunc(running, func(a, b *corev1.Pod) int {
+-		// Keep the lowest completion indexes, evict the highest. Non-Indexed Pods (math.MaxInt) sort
+-		// last; break ties by evicting the youngest.
+-		if c := cmp.Compare(completionIndex[a], completionIndex[b]); c != 0 {
+-			return c
+-		}
+-		return b.CreationTimestamp.Compare(a.CreationTimestamp.Time)
++		// Evict the highest completion indexes first. Non-Indexed Pods (math.MaxInt) sort first;
++		// break ties by evicting the youngest.
++		return cmp.Or(
++			cmp.Compare(completionIndex[b], completionIndex[a]),
++			b.CreationTimestamp.Compare(a.CreationTimestamp.Time),
++		)
+ 	})
+-	return running[target:], nil
++	jobframework.SortOutsideKeptDomainsFirst(wl, running, targets)
++	return running[:int32(len(running))-target], nil
+ }
+ 
+-// jobCompletionIndex reads the completion-index annotation; an unparseable index sorts last.
++// jobCompletionIndex reads the completion-index annotation; an unparseable index is evicted first.
+ func jobCompletionIndex(p *corev1.Pod) int {
+ 	if v, ok := p.Annotations[batchv1.JobCompletionIndexAnnotation]; ok {
+ 		if idx, err := strconv.Atoi(v); err == nil {
+diff --git a/pkg/controller/jobs/sparkapplication/sparkapplication_controller.go b/pkg/controller/jobs/sparkapplication/sparkapplication_controller.go
+index c88a72f49..fe8d87658 100644
+--- a/pkg/controller/jobs/sparkapplication/sparkapplication_controller.go
++++ b/pkg/controller/jobs/sparkapplication/sparkapplication_controller.go
+@@ -626,9 +626,9 @@ func (j *SparkApplication) listExecutorPods(ctx context.Context, c client.Client
+ }
+ 
+ // PodsToReclaim implements jobframework.JobWithPartialPreemption. It evicts executors only, never
+-// the driver, starting with the youngest. Terminating, terminated or gated
+-// executors are skipped.
+-func (j *SparkApplication) PodsToReclaim(ctx context.Context, c client.Client, _ *kueue.Workload, targets map[kueue.PodSetReference]int32) ([]*corev1.Pod, error) {
++// the driver: first the ones outside the topology domains that the shrink keeps, then the youngest.
++// Terminating, terminated or gated executors are skipped.
++func (j *SparkApplication) PodsToReclaim(ctx context.Context, c client.Client, wl *kueue.Workload, targets map[kueue.PodSetReference]int32) ([]*corev1.Pod, error) {
+ 	target, ok := targets[executorPodSetName]
+ 	if !ok {
+ 		return nil, nil
+@@ -649,9 +649,10 @@ func (j *SparkApplication) PodsToReclaim(ctx context.Context, c client.Client, _
+ 		return nil, nil
+ 	}
+ 	slices.SortFunc(running, func(a, b *corev1.Pod) int {
+-		return a.CreationTimestamp.Compare(b.CreationTimestamp.Time)
++		return b.CreationTimestamp.Compare(a.CreationTimestamp.Time)
+ 	})
+-	return running[target:], nil
++	jobframework.SortOutsideKeptDomainsFirst(wl, running, targets)
++	return running[:int32(len(running))-target], nil
+ }
+ 
+ // podSetPreemptionMinRetainedCount returns the partial-preemption floor read from the
+diff --git a/pkg/controller/tas/topology_ungater.go b/pkg/controller/tas/topology_ungater.go
+index 21b91b2d1..e0cbde306 100644
+--- a/pkg/controller/tas/topology_ungater.go
++++ b/pkg/controller/tas/topology_ungater.go
+@@ -32,6 +32,7 @@ import (
+ 	"k8s.io/client-go/util/workqueue"
+ 	"k8s.io/klog/v2"
+ 	"k8s.io/utils/clock"
++	"k8s.io/utils/ptr"
+ 	ctrl "sigs.k8s.io/controller-runtime"
+ 	"sigs.k8s.io/controller-runtime/pkg/builder"
+ 	"sigs.k8s.io/controller-runtime/pkg/client"
+@@ -260,6 +261,12 @@ func (r *topologyUngater) podsToUngateForPodSet(
+ 		err = fmt.Errorf("listing Pods for PodSet %s: %w", psa.Name, err)
+ 		return nil, utillogging.ErrorWithValues(err, "podSet", psa.Name)
+ 	}
++	if _, pending := workload.PendingPreemptionRetainedCount(wl, psa.Name); pending {
++		// Give no domain to Pods recreated above the target until the freed domains are released.
++		pods = slices.DeleteFunc(pods, func(p *corev1.Pod) bool {
++			return utilpod.HasGate(p, kueue.ElasticJobSchedulingGate) && utilpod.HasGate(p, kueue.TopologySchedulingGate)
++		})
++	}
+ 	gatedPodsToDomains, err := assignGatedPodsToDomains(log, psa, pods, psReq, rankOffset, lendFreeCapacity)
+ 	if err != nil {
+ 		return nil, err
+@@ -359,7 +366,12 @@ func (r *topologyUngater) reconcileElasticShrink(ctx context.Context, wl *kueue.
+ 		if psa.TopologyAssignment == nil {
+ 			continue
+ 		}
+-		trimmed, err := r.trimPodSetTopologyAssignment(ctx, wl, psa, counts[psa.Name], psNameToTopologyRequest[psa.Name], rankOffsets[psa.Name])
++		count := counts[psa.Name]
++		target, partiallyPreempted := workload.PendingPreemptionRetainedCount(wl, psa.Name)
++		if partiallyPreempted {
++			count = min(count, target)
++		}
++		trimmed, err := r.trimPodSetTopologyAssignment(ctx, wl, psa, count, partiallyPreempted, psNameToTopologyRequest[psa.Name], rankOffsets[psa.Name])
+ 		if errors.Is(err, errShrinkNodeNotFound) {
+ 			// A PodSet whose survivor Node is gone stays whole, and the error requests a retry.
+ 			nodeNotFoundErr = errors.Join(nodeNotFoundErr, err)
+@@ -385,12 +397,12 @@ func (r *topologyUngater) reconcileElasticShrink(ctx context.Context, wl *kueue.
+ // trimPodSetTopologyAssignment releases the topology capacity that the remaining Pods of psa no longer need.
+ // It keeps psa whole while its Pods cannot be accounted to the assignment, and reports whether it trimmed psa.
+ func (r *topologyUngater) trimPodSetTopologyAssignment(ctx context.Context, wl *kueue.Workload, psa *kueue.PodSetAssignment,
+-	count int32, psReq *kueue.PodSetTopologyRequest, rankOffset int32) (bool, error) {
++	count int32, partiallyPreempted bool, psReq *kueue.PodSetTopologyRequest, rankOffset int32) (bool, error) {
+ 	log := ctrl.LoggerFrom(ctx)
+ 	sliceSize := utiltas.OutermostSliceSize(psReq)
+ 	// A slice PodSet keeps whole slices, so it rounds the count up to the slice size.
+ 	// An unset slice size (0) is treated as unsliced.
+-	sliced := count > 0 && sliceSize > 1
++	sliced := count > 0 && utiltas.HasMultiPodSlices(psReq)
+ 	keep := count
+ 	if sliced {
+ 		keep = (count + sliceSize - 1) / sliceSize * sliceSize
+@@ -404,7 +416,11 @@ func (r *topologyUngater) trimPodSetTopologyAssignment(ctx context.Context, wl *
+ 	if err != nil {
+ 		return false, err
+ 	}
+-	pods = slices.DeleteFunc(pods, utilpod.IsTerminated)
++	// Pods recreated above a partial-preemption target keep both gates and hold no domain.
++	pods = slices.DeleteFunc(pods, func(p *corev1.Pod) bool {
++		return utilpod.IsTerminated(p) || partiallyPreempted &&
++			utilpod.HasGate(p, kueue.ElasticJobSchedulingGate) && utilpod.HasGate(p, kueue.TopologySchedulingGate)
++	})
+ 	// Include terminating Pods until they disappear or become terminal.
+ 	// Fewer Pods may be a transient observation before replacements arrive.
+ 	if len(pods) != int(count) {
+@@ -431,6 +447,11 @@ func (r *topologyUngater) trimPodSetTopologyAssignment(ctx context.Context, wl *
+ 	} else {
+ 		psa.TopologyAssignment = utiltas.V1Beta2From(assignment)
+ 	}
++	// Release the quota of the Pods that left with their domains, so a preemptor never
++	// finds the quota free while the domains are still held.
++	if partiallyPreempted && ptr.Deref(psa.Count, count) > count {
++		workload.ReleasePodSetQuota(psa, count)
++	}
+ 	return true, nil
+ }
+ 
+diff --git a/pkg/scheduler/assignment/native/native.go b/pkg/scheduler/assignment/native/native.go
+index b27b549d9..b0795d3da 100644
+--- a/pkg/scheduler/assignment/native/native.go
++++ b/pkg/scheduler/assignment/native/native.go
+@@ -165,11 +165,9 @@ func (p *nativePlanner) updateAssignmentForTAS(
+ 		log = log.WithValues("workload", klog.KRef(p.wl.Obj.Namespace, p.wl.Obj.Name))
+ 
+ 		if len(targets) > 0 {
+-			var targetWorkloads []*workload.Info
+-			for _, target := range targets {
+-				targetWorkloads = append(targetWorkloads, target.WorkloadInfo)
+-			}
+-			revertRemoval := p.snapshot.SimulateRemovals(ctx, log, targetWorkloads)
++			// Place the workload where the targets leave room: a target that partial
++			// preemption shrinks keeps some of its domains.
++			revertRemoval := p.snapshot.SimulateReplacements(ctx, log, preemption.WorkloadReplacements(targets))
+ 			tasResult = asgn.FindTopologyAssignments(
+ 				ctx,
+ 				cq,
+diff --git a/pkg/util/tas/tas.go b/pkg/util/tas/tas.go
+index 6b64eb63c..e0933a608 100644
+--- a/pkg/util/tas/tas.go
++++ b/pkg/util/tas/tas.go
+@@ -224,3 +224,9 @@ func OutermostSliceSize(tr *kueue.PodSetTopologyRequest) int32 {
+ 	}
+ 	return max(constraints[0].Size, 0)
+ }
++
++// HasMultiPodSlices reports whether the PodSet places its Pods in slices of more than one Pod.
++// The topology ungater then keeps whole slices when the PodSet shrinks.
++func HasMultiPodSlices(tr *kueue.PodSetTopologyRequest) bool {
++	return OutermostSliceSize(tr) > 1
++}
+diff --git a/pkg/util/tas/tas_assignment.go b/pkg/util/tas/tas_assignment.go
+index 82c8c85f3..3cc1bb159 100644
+--- a/pkg/util/tas/tas_assignment.go
++++ b/pkg/util/tas/tas_assignment.go
+@@ -560,33 +560,26 @@ func TruncateAssignment(ta *TopologyAssignment, newCount int32) *TopologyAssignm
+ 	if ta == nil {
+ 		return nil
+ 	}
+-	if newCount <= 0 {
+-		return &TopologyAssignment{Levels: ta.Levels, Domains: nil}
+-	}
+-
+-	result := &TopologyAssignment{
++	return &TopologyAssignment{
+ 		Levels:  ta.Levels,
+-		Domains: make([]TopologyDomainAssignment, 0, len(ta.Domains)),
++		Domains: TruncateDomains(ta.Domains, newCount, func(d *TopologyDomainAssignment) *int32 { return &d.Count }),
+ 	}
++}
+ 
+-	remaining := newCount
+-	for _, domain := range ta.Domains {
+-		if remaining <= 0 {
++// TruncateDomains returns the domains of the first count Pods, with the last one cut to the Pods
++// that remain. podCount returns the address of a domain's Pod count.
++func TruncateDomains[D any](domains []D, count int32, podCount func(*D) *int32) []D {
++	var kept []D
++	for _, d := range domains {
++		if count <= 0 {
+ 			break
+ 		}
+-		if domain.Count <= remaining {
+-			result.Domains = append(result.Domains, domain)
+-			remaining -= domain.Count
+-		} else {
+-			result.Domains = append(result.Domains, TopologyDomainAssignment{
+-				Values: domain.Values,
+-				Count:  remaining,
+-			})
+-			remaining = 0
+-		}
++		n := podCount(&d)
++		*n = min(*n, count)
++		count -= *n
++		kept = append(kept, d)
+ 	}
+-
+-	return result
++	return kept
+ }
+ 
+ // ComputeUsagePerDomain calculates resource usage per topology domain from an assignment,
+diff --git a/pkg/webhooks/workload_webhook.go b/pkg/webhooks/workload_webhook.go
+index 60905323f..b06b1b5c0 100644
+--- a/pkg/webhooks/workload_webhook.go
++++ b/pkg/webhooks/workload_webhook.go
+@@ -564,16 +564,14 @@ func validateAdmissionUpdate(newObj, oldObj *kueue.Workload, path *field.Path) f
+ 			// Kueue owns the target and may lower it to request further scale-down.
+ 			op.PartialPreemption = np.PartialPreemption
+ 			// On release, count and resourceUsage may decrease only for a pending
+-			// request, only down to the retained count, and in proportion to each
+-			// other: the expected usage is the per-Pod usage times the new count, the
+-			// same scaling releaseReclaimedQuota applies. An unchanged count may not
+-			// rewrite resourceUsage; anything else is rejected as immutable below.
++			// request, only down to the retained count, and as ReleasePodSetQuota
++			// scales them. An unchanged count may not rewrite resourceUsage; anything
++			// else is rejected as immutable below.
+ 			newCount := ptr.Deref(np.Count, 0)
+ 			if hasPendingPartialPreemption && newCount < oldCount && newCount >= oldRetained {
+-				expectedUsage := resources.NewRequestsFromResourceList(op.ResourceUsage)
+-				expectedUsage.Divide(int64(oldCount))
+-				expectedUsage.Mul(int64(newCount))
+-				if resources.Equal(resources.NewRequestsFromResourceList(np.ResourceUsage), expectedUsage) {
++				expected := op.DeepCopy()
++				workload.ReleasePodSetQuota(expected, newCount)
++				if resources.Equal(resources.NewRequestsFromResourceList(np.ResourceUsage), resources.NewRequestsFromResourceList(expected.ResourceUsage)) {
+ 					op.Count = np.Count
+ 					op.ResourceUsage = np.ResourceUsage
+ 				}
+diff --git a/pkg/workload/partial_preemption.go b/pkg/workload/partial_preemption.go
+index 32d0aa89a..45411a64a 100644
+--- a/pkg/workload/partial_preemption.go
++++ b/pkg/workload/partial_preemption.go
+@@ -26,7 +26,9 @@ import (
+ 	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
+ 	"sigs.k8s.io/kueue/pkg/constants"
+ 	"sigs.k8s.io/kueue/pkg/features"
++	"sigs.k8s.io/kueue/pkg/resources"
+ 	"sigs.k8s.io/kueue/pkg/util/api"
++	"sigs.k8s.io/kueue/pkg/util/tas"
+ )
+ 
+ // IsPartialPreemptionJob reports the cheap eligibility gate for partial preemption:
+@@ -65,7 +67,7 @@ func PartialPreemptionPodSet(wl *kueue.Workload, requests []PodSetResources) (ku
+ 			if psr.Name != ps.Name || psr.Count <= *ps.PartialPreemption.MinRetainedCount {
+ 				continue
+ 			}
+-			if psr.TopologyRequest != nil || shrinkablePodSet != "" {
++			if (psr.TopologyRequest != nil && !canShrinkTopology(ps)) || shrinkablePodSet != "" {
+ 				return "", false
+ 			}
+ 			shrinkablePodSet = ps.Name
+@@ -86,26 +88,56 @@ func hasReachedPodsReady(wl *kueue.Workload) bool {
+ 		cond.Reason == kueue.WorkloadWaitForRecovery
+ }
+ 
++// canShrinkTopology reports whether partial preemption can shrink a PodSet with a topology
++// assignment. The topology ungater releases the domains of the Pods that leave, as it does for
++// an elastic scale-down. The shrink simulation keeps the first Pods of the assignment, but the
++// ungater keeps whole slices, so a PodSet with slices of more than one Pod is evicted whole.
++func canShrinkTopology(ps *kueue.PodSet) bool {
++	return features.Enabled(features.ElasticJobsViaWorkloadSlicesWithTAS) && !tas.HasMultiPodSlices(ps.TopologyRequest)
++}
++
++// ReleasePodSetQuota lowers the admitted count of psa to count and scales its resource usage
++// with it.
++func ReleasePodSetQuota(psa *kueue.PodSetAssignment, count int32) {
++	req := resources.NewRequestsFromResourceList(psa.ResourceUsage)
++	req.Divide(int64(ptr.Deref(psa.Count, count)))
++	req.Mul(int64(count))
++	psa.ResourceUsage = req.ToResourceList(resources.NewResourceFormatter())
++	psa.Count = new(count)
++}
++
+ // HasPendingPreemptionRetainedCount reports whether any admitted PodSet still has an in-flight
+ // partial-preemption request above its current effective count.
+ func HasPendingPreemptionRetainedCount(wl *kueue.Workload) bool {
+-	if !IsPartialPreemptionJob(wl) || wl.Status.Admission == nil {
++	if wl.Status.Admission == nil {
+ 		return false
+ 	}
+-	effectiveCounts := PodSetsCountsAfterReclaim(wl)
+ 	for i := range wl.Status.Admission.PodSetAssignments {
+-		psa := &wl.Status.Admission.PodSetAssignments[i]
+-		if psa.PartialPreemption == nil || psa.PartialPreemption.RetainedCount == nil {
+-			continue
+-		}
+-		effective := min(effectiveCounts[psa.Name], ptr.Deref(psa.Count, effectiveCounts[psa.Name]))
+-		if effective > *psa.PartialPreemption.RetainedCount {
++		if _, pending := PendingPreemptionRetainedCount(wl, wl.Status.Admission.PodSetAssignments[i].Name); pending {
+ 			return true
+ 		}
+ 	}
+ 	return false
+ }
+ 
++// PendingPreemptionRetainedCount returns the partial-preemption target of the named PodSet, and
++// whether the PodSet still has an in-flight request above its current effective count.
++func PendingPreemptionRetainedCount(wl *kueue.Workload, podSetName kueue.PodSetReference) (int32, bool) {
++	if !IsPartialPreemptionJob(wl) || wl.Status.Admission == nil {
++		return 0, false
++	}
++	for i := range wl.Status.Admission.PodSetAssignments {
++		psa := &wl.Status.Admission.PodSetAssignments[i]
++		if psa.Name != podSetName || psa.PartialPreemption == nil || psa.PartialPreemption.RetainedCount == nil {
++			continue
++		}
++		count := PodSetsCountsAfterReclaim(wl)[psa.Name]
++		target := *psa.PartialPreemption.RetainedCount
++		return target, min(count, ptr.Deref(psa.Count, count)) > target
++	}
++	return 0, false
++}
++
+ // PreemptionRetainedCount returns the requested partial-preemption target count for the named PodSet.
+ func PreemptionRetainedCount(wl *kueue.Workload, podSetName kueue.PodSetReference) (int32, bool) {
+ 	if wl.Status.Admission == nil {
+diff --git a/pkg/workload/workload.go b/pkg/workload/workload.go
+index 59ca65479..7625609ac 100644
+--- a/pkg/workload/workload.go
++++ b/pkg/workload/workload.go
+@@ -270,19 +270,29 @@ func (t *TopologyDomainRequests) TotalRequests() resources.Requests {
+ 	return t.SinglePodRequests.ScaledUp(int64(t.Count))
+ }
+ 
+-func (p *PodSetResources) ScaledTo(newCount int32) *PodSetResources {
+-	if p.TopologyRequest != nil {
+-		return p
++// keepFirst returns the domain requests of the first count Pods, the ones that
++// TruncateAssignment keeps, or nil if t is nil.
++func (t *TopologyRequest) keepFirst(count int32) *TopologyRequest {
++	if t == nil {
++		return nil
++	}
++	return &TopologyRequest{
++		Levels:         t.Levels,
++		DomainRequests: tas.TruncateDomains(t.DomainRequests, count, func(dr *TopologyDomainRequests) *int32 { return &dr.Count }),
+ 	}
++}
++
++func (p *PodSetResources) ScaledTo(newCount int32) *PodSetResources {
+ 	var req resources.Requests
+ 	if p.Requests != nil {
+ 		req = p.Requests.Clone()
+ 	}
+ 	ret := &PodSetResources{
+-		Name:     p.Name,
+-		Requests: req,
+-		Count:    p.Count,
+-		Flavors:  maps.Clone(p.Flavors),
++		Name:            p.Name,
++		Requests:        req,
++		Count:           p.Count,
++		Flavors:         maps.Clone(p.Flavors),
++		TopologyRequest: p.TopologyRequest.keepFirst(newCount),
+ 	}
+ 	if p.PerPodRequests != nil {
+ 		ret.PerPodRequests = p.PerPodRequests.Clone()
+diff --git a/pkg/controller/elasticjobs/elastic_job_ungater_test.go b/pkg/controller/elasticjobs/elastic_job_ungater_test.go
+index ca1266053..1bc88eca3 100644
+--- a/pkg/controller/elasticjobs/elastic_job_ungater_test.go
++++ b/pkg/controller/elasticjobs/elastic_job_ungater_test.go
+@@ -1839,6 +1839,8 @@ func TestUngaterReleasesReclaimedQuota(t *testing.T) {
+ 	cases := map[string]struct {
+ 		target            int32
+ 		ungatedPods       int
++		topology          bool
++		elasticTAS        bool
+ 		wantAdmittedCount int32
+ 	}{
+ 		"live pods exceed the admitted count":          {target: 2, ungatedPods: 6, wantAdmittedCount: 5},
+@@ -1846,12 +1848,24 @@ func TestUngaterReleasesReclaimedQuota(t *testing.T) {
+ 		"partial drain lowers the admitted count":      {target: 2, ungatedPods: 3, wantAdmittedCount: 3},
+ 		"drained to target lowers count to the target": {target: 2, ungatedPods: 2, wantAdmittedCount: 2},
+ 		"live pods drop below the target":              {target: 2, ungatedPods: 1, wantAdmittedCount: 2},
++		// The topology ungater releases the quota together with the domains.
++		"leaves a PodSet with a topology assignment to the topology ungater": {
++			target: 2, ungatedPods: 2, topology: true, elasticTAS: true, wantAdmittedCount: 5,
++		},
++		"releases a PodSet with a topology assignment without ElasticJobsViaWorkloadSlicesWithTAS": {
++			target: 2, ungatedPods: 2, topology: true, wantAdmittedCount: 2,
++		},
+ 	}
+ 
+ 	for name, tc := range cases {
+ 		t.Run(name, func(t *testing.T) {
++			features.SetFeatureGateDuringTest(t, features.ElasticJobsViaWorkloadSlicesWithTAS, tc.elasticTAS)
+ 			ctx, _ := utiltesting.ContextWithLog(t)
+ 			wl := makeWorkload(tc.target)
++			if tc.topology {
++				wl.Status.Admission.PodSetAssignments[0].TopologyAssignment = utiltestingapi.MakeTopologyAssignment([]string{corev1.LabelHostname}).
++					Domains(utiltestingapi.MakeTopologyDomainAssignment([]string{"node"}, specCount).Obj()).Obj()
++			}
+ 			pods := makeUngatedPods(tc.ungatedPods)
+ 
+ 			clientBuilder := utiltesting.NewClientBuilder().
+diff --git a/pkg/controller/jobframework/partial_preemption_test.go b/pkg/controller/jobframework/partial_preemption_test.go
+index f0c93dbdb..bf63fca31 100644
+--- a/pkg/controller/jobframework/partial_preemption_test.go
++++ b/pkg/controller/jobframework/partial_preemption_test.go
+@@ -27,6 +27,7 @@ import (
+ 	"sigs.k8s.io/kueue/pkg/constants"
+ 	"sigs.k8s.io/kueue/pkg/controller/core/indexer"
+ 	"sigs.k8s.io/kueue/pkg/controller/jobframework"
++	utiltas "sigs.k8s.io/kueue/pkg/util/tas"
+ 	utiltesting "sigs.k8s.io/kueue/pkg/util/testing"
+ 	utiltestingapi "sigs.k8s.io/kueue/pkg/util/testing/v1beta2"
+ 	testingpod "sigs.k8s.io/kueue/pkg/util/testingjobs/pod"
+@@ -42,6 +43,7 @@ func TestPodsAboveTargets(t *testing.T) {
+ 		StatusConditions(corev1.PodCondition{Type: corev1.PodScheduled, Status: corev1.ConditionTrue})
+ 
+ 	cases := map[string]struct {
++		wl      *kueue.Workload
+ 		pods    []*corev1.Pod
+ 		targets map[kueue.PodSetReference]int32
+ 		want    []string
+@@ -77,6 +79,50 @@ func TestPodsAboveTargets(t *testing.T) {
+ 			targets: map[kueue.PodSetReference]int32{"cpu": 1, "gpu": 1},
+ 			want:    []string{"gpu-new", "cpu-new", "gpu-mid"},
+ 		},
++		"evicts first the Pods outside the topology domains that the PodSet keeps": {
++			wl: utiltestingapi.MakeWorkload("wl", "ns").
++				Admission(utiltestingapi.MakeAdmission("cq").PodSets(
++					utiltestingapi.MakePodSetAssignment("workers").Count(3).
++						TopologyAssignment(utiltestingapi.MakeTopologyAssignment([]string{corev1.LabelHostname}).
++							Domain(utiltas.TopologyDomainAssignment{Values: []string{"node-a"}, Count: 1}).
++							Domain(utiltas.TopologyDomainAssignment{Values: []string{"node-b"}, Count: 1}).
++							Domain(utiltas.TopologyDomainAssignment{Values: []string{"node-c"}, Count: 1}).
++							Obj()).
++						Obj(),
++				).Obj()).
++				Obj(),
++			pods: []*corev1.Pod{
++				worker.Clone().Name("new-on-a").CreationTimestamp(now.Add(-time.Hour)).NodeSelector(corev1.LabelHostname, "node-a").Obj(),
++				worker.Clone().Name("on-b").CreationTimestamp(now.Add(-2*time.Hour)).NodeSelector(corev1.LabelHostname, "node-b").Obj(),
++				worker.Clone().Name("old-on-c").CreationTimestamp(now.Add(-3*time.Hour)).NodeSelector(corev1.LabelHostname, "node-c").Obj(),
++			},
++			targets: map[kueue.PodSetReference]int32{"workers": 1},
++			want:    []string{"on-b", "old-on-c"},
++		},
++		"keeps part of a domain, and tells apart racks of the same name in different blocks": {
++			wl: utiltestingapi.MakeWorkload("wl", "ns").
++				Admission(utiltestingapi.MakeAdmission("cq").PodSets(
++					utiltestingapi.MakePodSetAssignment("workers").Count(4).
++						TopologyAssignment(utiltestingapi.MakeTopologyAssignment([]string{utiltesting.DefaultBlockTopologyLevel, utiltesting.DefaultRackTopologyLevel}).
++							Domain(utiltas.TopologyDomainAssignment{Values: []string{"b1", "r1"}, Count: 2}).
++							Domain(utiltas.TopologyDomainAssignment{Values: []string{"b2", "r1"}, Count: 2}).
++							Obj()).
++						Obj(),
++				).Obj()).
++				Obj(),
++			pods: []*corev1.Pod{
++				worker.Clone().Name("cheap-in-b1").CreationTimestamp(now.Add(-4*time.Hour)).Annotation(corev1.PodDeletionCost, "-10").
++					NodeSelector(utiltesting.DefaultBlockTopologyLevel, "b1").NodeSelector(utiltesting.DefaultRackTopologyLevel, "r1").Obj(),
++				worker.Clone().Name("in-b1").CreationTimestamp(now.Add(-3*time.Hour)).
++					NodeSelector(utiltesting.DefaultBlockTopologyLevel, "b1").NodeSelector(utiltesting.DefaultRackTopologyLevel, "r1").Obj(),
++				worker.Clone().Name("old-in-b2").CreationTimestamp(now.Add(-2*time.Hour)).
++					NodeSelector(utiltesting.DefaultBlockTopologyLevel, "b2").NodeSelector(utiltesting.DefaultRackTopologyLevel, "r1").Obj(),
++				worker.Clone().Name("new-in-b2").CreationTimestamp(now.Add(-time.Hour)).
++					NodeSelector(utiltesting.DefaultBlockTopologyLevel, "b2").NodeSelector(utiltesting.DefaultRackTopologyLevel, "r1").Obj(),
++			},
++			targets: map[kueue.PodSetReference]int32{"workers": 3},
++			want:    []string{"new-in-b2"},
++		},
+ 	}
+ 	for name, tc := range cases {
+ 		t.Run(name, func(t *testing.T) {
+@@ -90,7 +136,11 @@ func TestPodsAboveTargets(t *testing.T) {
+ 				WithLists(&corev1.PodList{Items: objs}).
+ 				Build()
+ 
+-			got, err := jobframework.PodsAboveTargets(ctx, cl, wl, tc.targets)
++			workload := wl
++			if tc.wl != nil {
++				workload = tc.wl
++			}
++			got, err := jobframework.PodsAboveTargets(ctx, cl, workload, tc.targets)
+ 			if err != nil {
+ 				t.Fatalf("PodsAboveTargets() error: %v", err)
+ 			}
+diff --git a/pkg/controller/jobs/job/job_controller_test.go b/pkg/controller/jobs/job/job_controller_test.go
+index a7d5dc257..ae0d0ea7e 100644
+--- a/pkg/controller/jobs/job/job_controller_test.go
++++ b/pkg/controller/jobs/job/job_controller_test.go
+@@ -5779,8 +5779,25 @@ func TestJobPodsToReclaim(t *testing.T) {
+ 		}
+ 		return p.Obj()
+ 	}
++	created := time.Now().Truncate(time.Second)
++	basePod := testingpod.MakePod("", ns).
++		Annotation(kueue.WorkloadSliceNameAnnotation, "wl").
++		Label(constants.PodSetLabel, string(kueue.DefaultPodSetName))
++	// The shrink to two Pods keeps the domain n1, and frees n2.
++	tasWl := utiltestingapi.MakeWorkload("wl", ns).
++		ReserveQuotaAt(utiltestingapi.MakeAdmission("cq").
++			PodSets(utiltestingapi.MakePodSetAssignment(kueue.DefaultPodSetName).
++				Count(3).
++				TopologyAssignment(utiltestingapi.MakeTopologyAssignment([]string{corev1.LabelHostname}).
++					Domain(utiltestingapi.MakeTopologyDomainAssignment([]string{"n1"}, 2).Obj()).
++					Domain(utiltestingapi.MakeTopologyDomainAssignment([]string{"n2"}, 1).Obj()).
++					Obj()).
++				Obj()).
++			Obj(), created).
++		Obj()
+ 
+ 	cases := map[string]struct {
++		wl        *kueue.Workload
+ 		pods      []*corev1.Pod
+ 		target    int32
+ 		wantNames []string
+@@ -5794,7 +5811,25 @@ func TestJobPodsToReclaim(t *testing.T) {
+ 				makePod("p4", 4, false, false),
+ 			},
+ 			target:    2,
+-			wantNames: []string{"p2", "p3", "p4"},
++			wantNames: []string{"p4", "p3", "p2"},
++		},
++		"evicts first a low index outside the topology domains that the shrink keeps": {
++			wl: tasWl,
++			pods: []*corev1.Pod{
++				basePod.Clone().Name("p0").Annotation(batchv1.JobCompletionIndexAnnotation, "0").NodeSelector(corev1.LabelHostname, "n2").Obj(),
++				basePod.Clone().Name("p1").Annotation(batchv1.JobCompletionIndexAnnotation, "1").NodeSelector(corev1.LabelHostname, "n1").Obj(),
++				basePod.Clone().Name("p2").Annotation(batchv1.JobCompletionIndexAnnotation, "2").NodeSelector(corev1.LabelHostname, "n1").Obj(),
++			},
++			target:    2,
++			wantNames: []string{"p0"},
++		},
++		"a non-Indexed Job evicts its youngest Pods": {
++			pods: []*corev1.Pod{
++				basePod.Clone().Name("old").CreationTimestamp(created).Obj(),
++				basePod.Clone().Name("young").CreationTimestamp(created.Add(time.Second)).Obj(),
++			},
++			target:    1,
++			wantNames: []string{"young"},
+ 		},
+ 		"skips gated and terminated pods": {
+ 			pods: []*corev1.Pod{
+@@ -5826,7 +5861,11 @@ func TestJobPodsToReclaim(t *testing.T) {
+ 			}
+ 			kClient := builder.Build()
+ 
+-			got, err := (*Job)(job).PodsToReclaim(ctx, kClient, wl, map[kueue.PodSetReference]int32{kueue.DefaultPodSetName: tc.target})
++			caseWl := wl
++			if tc.wl != nil {
++				caseWl = tc.wl
++			}
++			got, err := (*Job)(job).PodsToReclaim(ctx, kClient, caseWl, map[kueue.PodSetReference]int32{kueue.DefaultPodSetName: tc.target})
+ 			if err != nil {
+ 				t.Fatalf("PodsToReclaim: %v", err)
+ 			}
+diff --git a/pkg/controller/jobs/sparkapplication/sparkapplication_controller_test.go b/pkg/controller/jobs/sparkapplication/sparkapplication_controller_test.go
+index 05baec8ea..938630510 100644
+--- a/pkg/controller/jobs/sparkapplication/sparkapplication_controller_test.go
++++ b/pkg/controller/jobs/sparkapplication/sparkapplication_controller_test.go
+@@ -2615,7 +2615,22 @@ func TestPodsToReclaim(t *testing.T) {
+ 		Label(sparkcommon.LabelSubmissionID, "sub-1").
+ 		StatusPhase(corev1.PodRunning)
+ 
++	wl := utiltestingapi.MakeWorkload("wl", "ns").Obj()
++	// The shrink to two executors keeps the domain n1, and frees n2.
++	tasWl := utiltestingapi.MakeWorkload("wl", "ns").
++		ReserveQuotaAt(utiltestingapi.MakeAdmission("cq").
++			PodSets(utiltestingapi.MakePodSetAssignment(executorPodSetName).
++				Count(3).
++				TopologyAssignment(utiltestingapi.MakeTopologyAssignment([]string{corev1.LabelHostname}).
++					Domain(utiltestingapi.MakeTopologyDomainAssignment([]string{"n1"}, 2).Obj()).
++					Domain(utiltestingapi.MakeTopologyDomainAssignment([]string{"n2"}, 1).Obj()).
++					Obj()).
++				Obj()).
++			Obj(), created).
++		Obj()
++
+ 	testCases := map[string]struct {
++		wl        *kueue.Workload
+ 		pods      []*corev1.Pod
+ 		targets   map[kueue.PodSetReference]int32
+ 		wantNames []string
+@@ -2629,7 +2644,17 @@ func TestPodsToReclaim(t *testing.T) {
+ 				executorPod(2).Obj(),
+ 			},
+ 			targets:   map[kueue.PodSetReference]int32{executorPodSetName: 2},
+-			wantNames: []string{"exec-3", "exec-10"},
++			wantNames: []string{"exec-10", "exec-3"},
++		},
++		"evicts first an old executor outside the topology domains that the shrink keeps": {
++			wl: tasWl,
++			pods: []*corev1.Pod{
++				executorPod(1).Label(constants.PodSetLabel, string(executorPodSetName)).NodeSelector(corev1.LabelHostname, "n2").Obj(),
++				executorPod(2).Label(constants.PodSetLabel, string(executorPodSetName)).NodeSelector(corev1.LabelHostname, "n1").Obj(),
++				executorPod(3).Label(constants.PodSetLabel, string(executorPodSetName)).NodeSelector(corev1.LabelHostname, "n1").Obj(),
++			},
++			targets:   map[kueue.PodSetReference]int32{executorPodSetName: 2},
++			wantNames: []string{"exec-1"},
+ 		},
+ 		"skips gated, terminating and terminated executors": {
+ 			pods: []*corev1.Pod{
+@@ -2666,7 +2691,11 @@ func TestPodsToReclaim(t *testing.T) {
+ 				builder = builder.WithObjects(pod)
+ 			}
+ 
+-			got, err := (*SparkApplication)(sparkApp).PodsToReclaim(ctx, builder.Build(), nil, tc.targets)
++			caseWl := wl
++			if tc.wl != nil {
++				caseWl = tc.wl
++			}
++			got, err := (*SparkApplication)(sparkApp).PodsToReclaim(ctx, builder.Build(), caseWl, tc.targets)
+ 			if err != nil {
+ 				t.Fatalf("PodsToReclaim() returned error: %v", err)
+ 			}
+diff --git a/pkg/controller/tas/topology_ungater_test.go b/pkg/controller/tas/topology_ungater_test.go
+index b57ab97b7..4d8f12bef 100644
+--- a/pkg/controller/tas/topology_ungater_test.go
++++ b/pkg/controller/tas/topology_ungater_test.go
+@@ -4416,6 +4416,18 @@ func TestTopologyUngater_ElasticJobs_Reconciler(t *testing.T) {
+ 			TopologyAssignment(utiltestingapi.MakeTopologyAssignment([]string{corev1.LabelHostname}).
+ 				Domains(utiltestingapi.MakeTopologyDomainAssignment([]string{"n1"}, 1).Obj()).Obj()).Obj(),
+ 	).Obj()
++	// Partial preemption keeps 2 of the 4 Pods: the survivors on n2.
++	partiallyPreempted := replacement.Clone().
++		Annotation(constants.PartialPreemptionAnnotation, "true").
++		PodSets(*utiltestingapi.MakePodSet("workers", 4).Obj()).
++		ReserveQuotaAt(utiltestingapi.MakeAdmission("cq").PodSets(
++			utiltestingapi.MakePodSetAssignment("workers").Count(4).ResourceUsage(corev1.ResourceCPU, "4").
++				PartialPreemptionRetainedCount(2).TopologyAssignment(originalAssignment).Obj(),
++		).Obj(), now).AdmittedAt(true, now)
++	// A Pod recreated above the target waits for both gates, without a domain.
++	recreated := basePod.Clone().Name("recreated").UID("recreated").Gate(kueue.ElasticJobSchedulingGate).TopologySchedulingGate()
++	// A Pod that got a domain on n1 while it still had the elastic gate.
++	held := basePod.Clone().Name("held").UID("held").NodeSelector(corev1.LabelHostname, "n1").Gate(kueue.ElasticJobSchedulingGate)
+ 
+ 	// Each host holds two slots, so a slice of four Pods spans two hosts.
+ 	sliceNodes := []corev1.Node{
+@@ -4472,6 +4484,7 @@ func TestTopologyUngater_ElasticJobs_Reconciler(t *testing.T) {
+ 		nodes                   []corev1.Node
+ 		podListErrs             map[kueue.PodSetReference]error
+ 		elasticTAS              bool
++		partialPreemption       bool
+ 		disableReclaimable      bool
+ 		wantTopologyAssignments map[string]*kueue.TopologyAssignment
+ 		wantAdmissions          map[string]*kueue.Admission
+@@ -5114,11 +5127,75 @@ func TestTopologyUngater_ElasticJobs_Reconciler(t *testing.T) {
+ 				*runningPod.Clone().Obj(),
+ 			},
+ 		},
++		"partial preemption shrink releases the domains and the quota of the Pods that left": {
++			workloads:         []kueue.Workload{*origin.Clone().Obj(), *partiallyPreempted.Clone().Obj()},
++			pods:              []corev1.Pod{*survivor.Clone().Obj(), *secondSurvivor.Clone().Obj(), *recreated.Clone().Obj()},
++			wantPods:          []corev1.Pod{*survivor.Clone().Obj(), *secondSurvivor.Clone().Obj(), *recreated.Clone().Obj()},
++			nodes:             shrinkNodes,
++			elasticTAS:        true,
++			partialPreemption: true,
++			wantAdmissions: map[string]*kueue.Admission{"replacement": utiltestingapi.MakeAdmission("cq").PodSets(
++				utiltestingapi.MakePodSetAssignment("workers").Count(2).ResourceUsage(corev1.ResourceCPU, "2").
++					PartialPreemptionRetainedCount(2).TopologyAssignment(survivorAssignment).Obj(),
++			).Obj()},
++		},
++		"partial preemption gives no Pod the domain of a Pod that holds it behind the elastic gate": {
++			workloads: []kueue.Workload{*origin.Clone().Obj(), *partiallyPreempted.Clone().
++				PodSets(*utiltestingapi.MakePodSet("workers", 3).Obj()).
++				ReserveQuotaAt(utiltestingapi.MakeAdmission("cq").PodSets(
++					utiltestingapi.MakePodSetAssignment("workers").Count(3).PartialPreemptionRetainedCount(2).
++						TopologyAssignment(utiltestingapi.MakeTopologyAssignment([]string{corev1.LabelHostname}).
++							Domains(utiltestingapi.MakeTopologyDomainAssignment([]string{"n1"}, 1).Obj(),
++								utiltestingapi.MakeTopologyDomainAssignment([]string{"n2"}, 2).Obj()).Obj()).Obj(),
++				).Obj(), now).AdmittedAt(true, now).Obj()},
++			pods: []corev1.Pod{
++				*survivor.Clone().Obj(),
++				*secondSurvivor.Clone().Obj(),
++				*held.Clone().Obj(),
++				*basePod.Clone().Name("waiting").UID("waiting").TopologySchedulingGate().Obj(),
++			},
++			wantPods: []corev1.Pod{
++				*survivor.Clone().Obj(),
++				*secondSurvivor.Clone().Obj(),
++				*held.Clone().Obj(),
++				*basePod.Clone().Name("waiting").UID("waiting").TopologySchedulingGate().Obj(),
++			},
++			nodes:             shrinkNodes,
++			elasticTAS:        true,
++			partialPreemption: true,
++		},
++		"partial preemption gives a recreated Pod no domain while a Pod above the target is still running": {
++			workloads:         []kueue.Workload{*origin.Clone().Obj(), *partiallyPreempted.Clone().Obj()},
++			pods:              []corev1.Pod{*survivor.Clone().Obj(), *secondSurvivor.Clone().Obj(), *extraPod.Clone().Obj(), *recreated.Clone().Obj()},
++			wantPods:          []corev1.Pod{*survivor.Clone().Obj(), *secondSurvivor.Clone().Obj(), *extraPod.Clone().Obj(), *recreated.Clone().Obj()},
++			nodes:             shrinkNodes,
++			elasticTAS:        true,
++			partialPreemption: true,
++			wantAdmissions:    map[string]*kueue.Admission{"replacement": partiallyPreempted.Status.Admission},
++		},
++		"partial preemption shrink keeps the domain of a Pod that holds it behind the elastic gate": {
++			workloads:         []kueue.Workload{*origin.Clone().Obj(), *partiallyPreempted.Clone().Obj()},
++			pods:              []corev1.Pod{*survivor.Clone().Obj(), *secondSurvivor.Clone().Obj(), *held.Clone().Obj()},
++			wantPods:          []corev1.Pod{*survivor.Clone().Obj(), *secondSurvivor.Clone().Obj(), *held.Clone().Obj()},
++			nodes:             shrinkNodes,
++			elasticTAS:        true,
++			partialPreemption: true,
++			wantAdmissions:    map[string]*kueue.Admission{"replacement": partiallyPreempted.Status.Admission},
++		},
++		"shrink keeps the domain of a Pod that holds it behind the elastic gate": {
++			workloads:               []kueue.Workload{*origin.Clone().Obj(), *shrinking.Clone().Obj()},
++			pods:                    []corev1.Pod{*survivor.Clone().Obj(), *secondSurvivor.Clone().Obj(), *held.Clone().Obj()},
++			wantPods:                []corev1.Pod{*survivor.Clone().Obj(), *secondSurvivor.Clone().Obj(), *held.Clone().Obj()},
++			nodes:                   shrinkNodes,
++			elasticTAS:              true,
++			wantTopologyAssignments: map[string]*kueue.TopologyAssignment{"replacement": originalAssignment},
++		},
+ 	}
+ 
+ 	for name, tc := range testCases {
+ 		t.Run(name, func(t *testing.T) {
+ 			features.SetFeatureGateDuringTest(t, features.ElasticJobsViaWorkloadSlicesWithTAS, tc.elasticTAS)
++			features.SetFeatureGateDuringTest(t, features.PartialPreemption, tc.partialPreemption)
+ 			features.SetFeatureGateDuringTest(t, features.ReclaimablePods, !tc.disableReclaimable)
+ 			ctx, log := utiltesting.ContextWithLog(t)
+ 
+diff --git a/pkg/scheduler/preemption/partial_preemption_test.go b/pkg/scheduler/preemption/partial_preemption_test.go
+index 5ac77be9f..fa5137dcc 100644
+--- a/pkg/scheduler/preemption/partial_preemption_test.go
++++ b/pkg/scheduler/preemption/partial_preemption_test.go
+@@ -694,6 +694,26 @@ func TestPartialPreemption(t *testing.T) {
+ 		Message:            "Requested scale-down by an earlier scheduling cycle",
+ 		LastTransitionTime: metav1.NewTime(now),
+ 	}
++	// A TAS victim of 5 Pods on two racks, and the ClusterQueue it runs in.
++	tasClusterQueue := utiltestingapi.MakeClusterQueue("standalone").
++		ResourceGroup(*utiltestingapi.MakeFlavorQuotas("default").Resource(corev1.ResourceCPU, "6").Obj()).
++		Preemption(kueue.ClusterQueuePreemption{WithinClusterQueue: kueue.PreemptionPolicyLowerPriority}).
++		Obj()
++	tasPodSet := utiltestingapi.MakePodSet("main", 5).Request(corev1.ResourceCPU, "1").PartialPreemptionMinRetainedCount(1)
++	tasVictim := utiltestingapi.MakeWorkload("victim", "").
++		Annotation(constants.PartialPreemptionAnnotation, "true").
++		Priority(0).
++		PodSets(*tasPodSet.Clone().RequiredTopologyRequest("rack").Obj()).
++		ReserveQuotaAt(utiltestingapi.MakeAdmission("standalone").
++			PodSets(utiltestingapi.MakePodSetAssignment("main").
++				Assignment(corev1.ResourceCPU, "default", "5").
++				Count(5).
++				TopologyAssignment(utiltestingapi.MakeTopologyAssignment([]string{"rack"}).
++					Domain(utiltestingapi.MakeTopologyDomainAssignment([]string{"r1"}, 3).Obj()).
++					Domain(utiltestingapi.MakeTopologyDomainAssignment([]string{"r2"}, 2).Obj()).
++					Obj()).
++				Obj()).
++			Obj(), now)
+ 
+ 	cases := map[string]struct {
+ 		featureGates map[featuregate.Feature]bool
+@@ -952,34 +972,35 @@ func TestPartialPreemption(t *testing.T) {
+ 			incoming:    utiltestingapi.MakeWorkload("in", "").Priority(1).Request(corev1.ResourceCPU, "4").Obj(),
+ 			wantTargets: []planTarget{evict("victim")},
+ 		},
+-		"TAS victim is wholly evicted": {
+-			featureGates: map[featuregate.Feature]bool{features.PartialPreemption: true},
+-			clusterQueues: []*kueue.ClusterQueue{
+-				utiltestingapi.MakeClusterQueue("standalone").
+-					ResourceGroup(*utiltestingapi.MakeFlavorQuotas("default").Resource(corev1.ResourceCPU, "6").Obj()).
+-					Preemption(kueue.ClusterQueuePreemption{WithinClusterQueue: kueue.PreemptionPolicyLowerPriority}).
+-					Obj(),
++		"TAS victim is wholly evicted without ElasticJobsViaWorkloadSlicesWithTAS": {
++			featureGates: map[featuregate.Feature]bool{
++				features.PartialPreemption:                   true,
++				features.ElasticJobsViaWorkloadSlicesWithTAS: false,
+ 			},
+-			admitted: []*kueue.Workload{
+-				utiltestingapi.MakeWorkload("victim", "").
+-					Annotation(constants.PartialPreemptionAnnotation, "true").
+-					Priority(0).
+-					PodSets(*utiltestingapi.MakePodSet("main", 5).
+-						Request(corev1.ResourceCPU, "1").
+-						PartialPreemptionMinRetainedCount(1).
+-						RequiredTopologyRequest("rack").
+-						Obj()).
+-					ReserveQuotaAt(utiltestingapi.MakeAdmission("standalone").
+-						PodSets(utiltestingapi.MakePodSetAssignment("main").
+-							Assignment(corev1.ResourceCPU, "default", "5").
+-							Count(5).
+-							TopologyAssignment(utiltestingapi.MakeTopologyAssignment([]string{"rack"}).Obj()).
+-							Obj()).
+-						Obj(), now).
+-					Obj(),
++			clusterQueues: []*kueue.ClusterQueue{tasClusterQueue.DeepCopy()},
++			admitted:      []*kueue.Workload{tasVictim.Clone().Obj()},
++			incoming:      utiltestingapi.MakeWorkload("in", "").Priority(1).Request(corev1.ResourceCPU, "4").Obj(),
++			wantTargets:   []planTarget{evict("victim")},
++		},
++		"TAS victim shrinks with ElasticJobsViaWorkloadSlicesWithTAS": {
++			featureGates: map[featuregate.Feature]bool{
++				features.PartialPreemption:                   true,
++				features.ElasticJobsViaWorkloadSlicesWithTAS: true,
+ 			},
+-			incoming:    utiltestingapi.MakeWorkload("in", "").Priority(1).Request(corev1.ResourceCPU, "4").Obj(),
+-			wantTargets: []planTarget{evict("victim")},
++			clusterQueues: []*kueue.ClusterQueue{tasClusterQueue.DeepCopy()},
++			admitted:      []*kueue.Workload{tasVictim.Clone().Obj()},
++			incoming:      utiltestingapi.MakeWorkload("in", "").Priority(1).Request(corev1.ResourceCPU, "4").Obj(),
++			wantTargets:   []planTarget{shrink("victim", 2)},
++		},
++		"TAS victim that requests slices of more than one Pod is wholly evicted": {
++			featureGates: map[featuregate.Feature]bool{
++				features.PartialPreemption:                   true,
++				features.ElasticJobsViaWorkloadSlicesWithTAS: true,
++			},
++			clusterQueues: []*kueue.ClusterQueue{tasClusterQueue.DeepCopy()},
++			admitted:      []*kueue.Workload{tasVictim.Clone().PodSets(*tasPodSet.Clone().SliceRequiredTopologyRequest("rack").SliceSizeTopologyRequest(2).Obj()).Obj()},
++			incoming:      utiltestingapi.MakeWorkload("in", "").Priority(1).Request(corev1.ResourceCPU, "4").Obj(),
++			wantTargets:   []planTarget{evict("victim")},
+ 		},
+ 		"multiple shrinkable PodSets are wholly evicted": {
+ 			featureGates: map[featuregate.Feature]bool{features.PartialPreemption: true},
+diff --git a/pkg/scheduler/scheduler_partialpreemption_test.go b/pkg/scheduler/scheduler_partialpreemption_test.go
+index 14e24ce5d..8770238b6 100644
+--- a/pkg/scheduler/scheduler_partialpreemption_test.go
++++ b/pkg/scheduler/scheduler_partialpreemption_test.go
+@@ -31,6 +31,7 @@ import (
+ 	"sigs.k8s.io/kueue/pkg/constants"
+ 	"sigs.k8s.io/kueue/pkg/features"
+ 	utiltestingapi "sigs.k8s.io/kueue/pkg/util/testing/v1beta2"
++	testingnode "sigs.k8s.io/kueue/pkg/util/testingjobs/node"
+ 	"sigs.k8s.io/kueue/pkg/workload"
+ )
+ 
+@@ -64,6 +65,50 @@ func TestScheduleForPartialPreemption(t *testing.T) {
+ 		ReclaimWithinCohort: kueue.PreemptionPolicyAny,
+ 	}
+ 
++	// The TAS case runs on two racks, r1 and r2, of one node each, x1 and x2, with
++	// two CPUs per node.
++	rackTopology := *utiltestingapi.MakeTopology("rack").Levels("rack", corev1.LabelHostname).Obj()
++	tasFlavor := *utiltestingapi.MakeResourceFlavor("tas").NodeLabel("tas-node", "true").TopologyName("rack").Obj()
++	baseNode := testingnode.MakeNode("").
++		Label("tas-node", "true").
++		StatusAllocatable(corev1.ResourceList{
++			corev1.ResourceCPU:  resource.MustParse("2"),
++			corev1.ResourcePods: resource.MustParse("10"),
++		}).
++		Ready()
++	rackNodes := []corev1.Node{
++		*baseNode.Clone().Name("x1").Label("rack", "r1").Label(corev1.LabelHostname, "x1").Obj(),
++		*baseNode.Clone().Name("x2").Label("rack", "r2").Label(corev1.LabelHostname, "x2").Obj(),
++	}
++	tasVictimTopologyAssignment := utiltestingapi.MakeTopologyAssignment([]string{corev1.LabelHostname}).
++		Domain(utiltestingapi.MakeTopologyDomainAssignment([]string{"x1"}, 2).Obj()).
++		Domain(utiltestingapi.MakeTopologyDomainAssignment([]string{"x2"}, 2).Obj()).
++		Obj()
++	tasVictimAdmission := utiltestingapi.MakeAdmission("a").
++		PodSets(utiltestingapi.MakePodSetAssignment("main").
++			Assignment(corev1.ResourceCPU, "tas", "4").
++			Count(4).
++			TopologyAssignment(tasVictimTopologyAssignment).
++			Obj()).
++		Obj()
++	tasVictim := utiltestingapi.MakeWorkload("v", "default").
++		Queue("a").
++		Annotation(constants.PartialPreemptionAnnotation, "true").
++		Priority(0).
++		PodSets(*utiltestingapi.MakePodSet("main", 4).
++			Request(corev1.ResourceCPU, "1").
++			PartialPreemptionMinRetainedCount(2).
++			PreferredTopologyRequest("rack").
++			Obj())
++	tasIncoming := utiltestingapi.MakeWorkload("in", "default").
++		UID("wl-in").
++		Queue("a").
++		Priority(1).
++		PodSets(*utiltestingapi.MakePodSet("main", 2).
++			Request(corev1.ResourceCPU, "1").
++			RequiredTopologyRequest("rack").
++			Obj())
++
+ 	cases := map[string]scheduleTestCase{
+ 		"a victim shrinks only as far as the workload needs": {
+ 			featureGates: map[featuregate.Feature]bool{features.PartialPreemption: true},
+@@ -769,6 +814,79 @@ func TestScheduleForPartialPreemption(t *testing.T) {
+ 				"a": {"default/in"},
+ 			},
+ 		},
++		// a [4]  VVvv          <- in: 2 Pods in one rack
++		//
++		// x1 (r1)  VV   the Pods that v keeps
++		// x2 (r2)  vv   the Pods that v releases
++		//
++		// "in" is placed on r2, the rack that the shrink frees. Placed as if v were
++		// evicted whole, it would take r1, which v keeps, and not fit.
++		"TAS: the workload is placed on the rack that the shrink of the victim frees": {
++			featureGates: map[featuregate.Feature]bool{
++				features.PartialPreemption:                   true,
++				features.ElasticJobsViaWorkloadSlicesWithTAS: true,
++			},
++			additionalResourceFlavors: []kueue.ResourceFlavor{tasFlavor},
++			topologies:                []kueue.Topology{rackTopology},
++			nodes:                     rackNodes,
++			additionalClusterQueues: []kueue.ClusterQueue{
++				*utiltestingapi.MakeClusterQueue("a").
++					ResourceGroup(*utiltestingapi.MakeFlavorQuotas("tas").Resource(corev1.ResourceCPU, "4").Obj()).
++					Preemption(cohortPreemption).
++					Obj(),
++			},
++			workloads: []kueue.Workload{
++				*tasVictim.Clone().ReserveQuotaAt(tasVictimAdmission.DeepCopy(), now).Obj(),
++				*tasIncoming.Clone().Obj(),
++			},
++			wantWorkloads: []kueue.Workload{
++				*tasIncoming.Clone().
++					Condition(metav1.Condition{
++						Type:               kueue.WorkloadQuotaReserved,
++						Status:             metav1.ConditionFalse,
++						Reason:             kueue.WorkloadQuotaReservedReasonWaitingForPreemptedWorkloads,
++						Message:            "couldn't assign flavors to pod set main: insufficient unused quota for cpu in flavor tas, 2 more needed. Pending the preemption of 1 workload(s)",
++						LastTransitionTime: metav1.NewTime(now),
++					}).
++					Condition(metav1.Condition{
++						Type:               kueue.WorkloadAdmitted,
++						Status:             metav1.ConditionFalse,
++						Reason:             kueue.WorkloadAdmittedReasonNoReservation,
++						Message:            "The workload has no reservation",
++						LastTransitionTime: metav1.NewTime(now),
++					}).
++					ResourceRequests(kueue.PodSetRequest{
++						Name: "main",
++						Resources: corev1.ResourceList{
++							corev1.ResourceCPU: resource.MustParse("2"),
++						},
++					}).
++					Obj(),
++				*tasVictim.Clone().
++					ReserveQuotaAt(utiltestingapi.MakeAdmission("a").
++						PodSets(utiltestingapi.MakePodSetAssignment("main").
++							Assignment(corev1.ResourceCPU, "tas", "4").
++							Count(4).
++							PartialPreemptionRetainedCount(2).
++							TopologyAssignment(tasVictimTopologyAssignment).
++							Obj()).
++						Obj(), now).
++					Condition(metav1.Condition{
++						Type:               kueue.WorkloadPartiallyPreempted,
++						Status:             metav1.ConditionTrue,
++						Reason:             kueue.InClusterQueueReason,
++						Message:            "Requested scale-down of PodSet \"main\" to 2 to accommodate workload default/in",
++						LastTransitionTime: metav1.NewTime(now),
++					}).
++					Obj(),
++			},
++			wantAssignments: map[workload.Reference]kueue.Admission{
++				"default/v": *tasVictimAdmission.DeepCopy(),
++			},
++			wantLeft: map[kueue.ClusterQueueReference][]workload.Reference{
++				"a": {"default/in"},
++			},
++		},
+ 	}
+ 
+ 	runScheduleTestCases(t, scheduleTestConfig{
+diff --git a/pkg/workload/workload_test.go b/pkg/workload/workload_test.go
+index b84c4bc0a..58e6fa5b1 100644
+--- a/pkg/workload/workload_test.go
++++ b/pkg/workload/workload_test.go
+@@ -1834,6 +1834,34 @@ func TestPodSetResourcesScaledTo(t *testing.T) {
+ 				Count:    1,
+ 			},
+ 		},
++		"admitted TAS PodSet keeps the domains of its first Pods, and part of the last one": {
++			podSet: PodSetResources{
++				Name:     kueue.DefaultPodSetName,
++				Requests: resources.NewRequestsFromMap(map[corev1.ResourceName]int64{gpu: 5}),
++				Count:    5,
++				TopologyRequest: &TopologyRequest{
++					Levels: []string{corev1.LabelHostname},
++					DomainRequests: []TopologyDomainRequests{
++						{Values: []string{"n1"}, SinglePodRequests: resources.NewRequestsFromMap(map[corev1.ResourceName]int64{gpu: 1}), Count: 2},
++						{Values: []string{"n2"}, SinglePodRequests: resources.NewRequestsFromMap(map[corev1.ResourceName]int64{gpu: 1}), Count: 2},
++						{Values: []string{"n3"}, SinglePodRequests: resources.NewRequestsFromMap(map[corev1.ResourceName]int64{gpu: 1}), Count: 1},
++					},
++				},
++			},
++			newCount: 3,
++			want: PodSetResources{
++				Name:     kueue.DefaultPodSetName,
++				Requests: resources.NewRequestsFromMap(map[corev1.ResourceName]int64{gpu: 3}),
++				Count:    3,
++				TopologyRequest: &TopologyRequest{
++					Levels: []string{corev1.LabelHostname},
++					DomainRequests: []TopologyDomainRequests{
++						{Values: []string{"n1"}, SinglePodRequests: resources.NewRequestsFromMap(map[corev1.ResourceName]int64{gpu: 1}), Count: 2},
++						{Values: []string{"n2"}, SinglePodRequests: resources.NewRequestsFromMap(map[corev1.ResourceName]int64{gpu: 1}), Count: 1},
++					},
++				},
++			},
++		},
+ 	}
+ 	for name, tc := range cases {
+ 		t.Run(name, func(t *testing.T) {
+diff --git a/test/integration/singlecluster/controller/jobs/job/job_controller_partial_preemption_test.go b/test/integration/singlecluster/controller/jobs/job/job_controller_partial_preemption_test.go
+index f55726b10..511281c1c 100644
+--- a/test/integration/singlecluster/controller/jobs/job/job_controller_partial_preemption_test.go
++++ b/test/integration/singlecluster/controller/jobs/job/job_controller_partial_preemption_test.go
+@@ -19,6 +19,7 @@ package job
+ import (
+ 	"context"
+ 	"fmt"
++	"slices"
+ 	"strconv"
+ 	"strings"
+ 
+@@ -27,6 +28,7 @@ import (
+ 	batchv1 "k8s.io/api/batch/v1"
+ 	corev1 "k8s.io/api/core/v1"
+ 	apimeta "k8s.io/apimachinery/pkg/api/meta"
++	"k8s.io/apimachinery/pkg/api/resource"
+ 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+ 	"sigs.k8s.io/controller-runtime/pkg/client"
+ 	"sigs.k8s.io/controller-runtime/pkg/manager"
+@@ -35,13 +37,16 @@ import (
+ 	pkgconstants "sigs.k8s.io/kueue/pkg/constants"
+ 	"sigs.k8s.io/kueue/pkg/features"
+ 	utilpod "sigs.k8s.io/kueue/pkg/util/pod"
++	"sigs.k8s.io/kueue/pkg/util/tas"
+ 	utiltestingapi "sigs.k8s.io/kueue/pkg/util/testing/v1beta2"
+ 	testingjob "sigs.k8s.io/kueue/pkg/util/testingjobs/job"
++	testingnode "sigs.k8s.io/kueue/pkg/util/testingjobs/node"
+ 	testingpod "sigs.k8s.io/kueue/pkg/util/testingjobs/pod"
+ 	"sigs.k8s.io/kueue/pkg/workload"
+ 	"sigs.k8s.io/kueue/pkg/workloadslicing"
+ 	"sigs.k8s.io/kueue/test/integration/framework"
+ 	"sigs.k8s.io/kueue/test/util/behavioral"
++	"sigs.k8s.io/kueue/test/util/behavioral/integration"
+ )
+ 
+ // mintPod simulates a completion index; draining removes the highest indexes first.
+@@ -394,3 +399,173 @@ var _ = ginkgo.Describe("Job partial preemption", ginkgo.Ordered, ginkgo.Continu
+ 		})
+ 	})
+ })
++
++var _ = ginkgo.Describe("Job partial preemption with TAS", func() {
++	const (
++		nodeGroupLabel = "node-group"
++		tasRackLabel   = "cloud.com/topology-rack"
++	)
++
++	var (
++		ns       *corev1.Namespace
++		nodes    []corev1.Node
++		topology *kueue.Topology
++		flavor   *kueue.ResourceFlavor
++		cq       *kueue.ClusterQueue
++		lq       *kueue.LocalQueue
++	)
++
++	ginkgo.BeforeEach(func() {
++		features.SetFeatureGateDuringTest(ginkgo.GinkgoTB(), features.PartialPreemption, true)
++		features.SetFeatureGateDuringTest(ginkgo.GinkgoTB(), features.ElasticJobsViaWorkloadSlicesWithTAS, true)
++		fwk.StartManagerForSpec(ctx, cfg, managerAndControllersSetup(true, true, nil))
++		ns = behavioral.CreateNamespaceFromPrefixWithLog(ctx, k8sClient, "job-partial-preemption-tas-")
++
++		nodes = nil
++		for name, rack := range map[string]string{"x1": "r1", "x2": "r2"} {
++			nodes = append(nodes, *testingnode.MakeNode(name).
++				Label(nodeGroupLabel, "tas").
++				Label(tasRackLabel, rack).
++				Label(corev1.LabelHostname, name).
++				StatusAllocatable(corev1.ResourceList{
++					corev1.ResourceCPU:  resource.MustParse("2"),
++					corev1.ResourcePods: resource.MustParse("10"),
++				}).
++				Ready().Obj())
++		}
++		integration.CreateNodesWithStatus(ctx, k8sClient, nodes)
++		topology = utiltestingapi.MakeTopology("partial-preemption").Levels(tasRackLabel, corev1.LabelHostname).Obj()
++		behavioral.MustCreate(ctx, k8sClient, topology)
++		flavor = utiltestingapi.MakeResourceFlavor("partial-preemption").
++			NodeLabel(nodeGroupLabel, "tas").TopologyName(topology.Name).Obj()
++		behavioral.MustCreate(ctx, k8sClient, flavor)
++		cq = utiltestingapi.MakeClusterQueue("partial-preemption").
++			ResourceGroup(*utiltestingapi.MakeFlavorQuotas(flavor.Name).Resource(corev1.ResourceCPU, "4").Obj()).
++			Preemption(kueue.ClusterQueuePreemption{WithinClusterQueue: kueue.PreemptionPolicyLowerPriority}).
++			Obj()
++		behavioral.CreateClusterQueuesAndWaitForActive(ctx, k8sClient, cq)
++		lq = utiltestingapi.MakeLocalQueue("partial-preemption", ns.Name).ClusterQueue(cq.Name).Obj()
++		behavioral.CreateLocalQueuesAndWaitForActive(ctx, k8sClient, lq)
++	})
++
++	ginkgo.AfterEach(func() {
++		gomega.Expect(behavioral.DeleteNamespace(ctx, k8sClient, ns)).To(gomega.Succeed())
++		behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, cq, true)
++		behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, flavor, true)
++		behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, topology, true)
++		for i := range nodes {
++			behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, &nodes[i], true)
++		}
++	})
++
++	ginkgo.It("admits a preemptor that requires one rack on the rack that the shrunk victim frees", framework.SlowSpec, func() {
++		const parallelism int32 = 4
++		const target int32 = 2
++
++		victim := testingjob.MakeJob("victim", ns.Name).
++			Queue(kueue.LocalQueueName(lq.Name)).
++			SetAnnotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
++			SetAnnotation(pkgconstants.PartialPreemptionAnnotation, "true").
++			PodAnnotation(pkgconstants.PodSetPartialPreemptionMinRetainedCountAnnotation, strconv.Itoa(int(target))).
++			PodAnnotation(kueue.PodSetUnconstrainedTopologyAnnotation, "true").
++			Indexed(true).
++			Request(corev1.ResourceCPU, "1").
++			Parallelism(parallelism).
++			Completions(parallelism).
++			Obj()
++		victim.Spec.PodFailurePolicy = &batchv1.PodFailurePolicy{
++			Rules: []batchv1.PodFailurePolicyRule{{
++				Action: batchv1.PodFailurePolicyActionIgnore,
++				OnPodConditions: []batchv1.PodFailurePolicyOnPodConditionsPattern{{
++					Type:   corev1.DisruptionTarget,
++					Status: corev1.ConditionTrue,
++				}},
++			}},
++		}
++
++		var victimWl kueue.Workload
++		ginkgo.By("admitting the victim on both racks", func() {
++			behavioral.MustCreate(ctx, k8sClient, victim)
++			victimWl = behavioral.ExpectWorkloadsInNamespace(ctx, k8sClient, ns.Name, 1)[0]
++			behavioral.ExpectWorkloadsToBeAdmitted(ctx, k8sClient, &victimWl)
++			behavioral.ExpectJobUnsuspended(ctx, k8sClient, client.ObjectKeyFromObject(victim))
++			gomega.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(victim), victim)).To(gomega.Succeed())
++		})
++
++		// The node of each Pod, by completion index. envtest has no Job controller or kube-scheduler.
++		podNodes := make([]string, parallelism)
++		ginkgo.By("running the victim's Pods on the nodes that the topology ungater assigns", func() {
++			for i := range parallelism {
++				pod := &corev1.Pod{ObjectMeta: *victim.Spec.Template.ObjectMeta.DeepCopy(), Spec: *victim.Spec.Template.Spec.DeepCopy()}
++				pod.Name, pod.Namespace = fmt.Sprintf("victim-%d", i), ns.Name
++				metav1.SetMetaDataLabel(&pod.ObjectMeta, batchv1.JobCompletionIndexAnnotation, strconv.Itoa(int(i)))
++				metav1.SetMetaDataAnnotation(&pod.ObjectMeta, batchv1.JobCompletionIndexAnnotation, strconv.Itoa(int(i)))
++				pod.Spec.TerminationGracePeriodSeconds = new(int64(0))
++				pod.OwnerReferences = []metav1.OwnerReference{*metav1.NewControllerRef(victim, batchv1.SchemeGroupVersion.WithKind("Job"))}
++				behavioral.MustCreate(ctx, k8sClient, pod)
++				gomega.Eventually(func(g gomega.Gomega) {
++					g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(pod), pod)).To(gomega.Succeed())
++					g.Expect(pod.Spec.SchedulingGates).To(gomega.BeEmpty())
++					g.Expect(pod.Spec.NodeSelector).To(gomega.HaveKey(corev1.LabelHostname))
++				}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
++				podNodes[i] = pod.Spec.NodeSelector[corev1.LabelHostname]
++				integration.BindPodWithNode(ctx, k8sClient, podNodes[i], pod)
++				integration.SetPodsPhase(ctx, k8sClient, corev1.PodRunning, pod)
++			}
++			// Each node holds 2 Pods, so the victim spans both racks.
++			gomega.Expect(slices.Compact(slices.Sorted(slices.Values(podNodes)))).To(gomega.Equal([]string{"x1", "x2"}))
++		})
++
++		preemptor := utiltestingapi.MakeWorkload("preemptor", ns.Name).
++			Priority(10).
++			Queue(kueue.LocalQueueName(lq.Name)).
++			PodSets(*utiltestingapi.MakePodSet("main", 2).
++				RequiredTopologyRequest(tasRackLabel).
++				Request(corev1.ResourceCPU, "1").Obj()).
++			Obj()
++
++		ginkgo.By("shrinking the victim instead of evicting it", func() {
++			behavioral.MustCreate(ctx, k8sClient, preemptor)
++			gomega.Eventually(func(g gomega.Gomega) {
++				g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(&victimWl), &victimWl)).To(gomega.Succeed())
++				got, ok := workload.PreemptionRetainedCount(&victimWl, victimWl.Spec.PodSets[0].Name)
++				g.Expect(ok).To(gomega.BeTrue())
++				g.Expect(got).To(gomega.Equal(target))
++				g.Expect(apimeta.IsStatusConditionTrue(victimWl.Status.Conditions, kueue.WorkloadEvicted)).To(gomega.BeFalse())
++			}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
++		})
++
++		keptNode, freedNode := podNodes[0], podNodes[parallelism-1]
++		ginkgo.By("evicting the Pods on the rack that the shrink frees", func() {
++			gomega.Expect(keptNode).NotTo(gomega.Equal(freedNode))
++			gomega.Eventually(func(g gomega.Gomega) {
++				pods := &corev1.PodList{}
++				g.Expect(k8sClient.List(ctx, pods, client.InNamespace(ns.Name))).To(gomega.Succeed())
++				g.Expect(pods.Items).To(gomega.HaveLen(int(target)))
++				for i := range pods.Items {
++					g.Expect(pods.Items[i].Spec.NodeName).To(gomega.Equal(keptNode))
++				}
++			}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
++		})
++
++		ginkgo.By("dropping the freed domain from the victim's topology assignment when its quota is released", func() {
++			gomega.Eventually(func(g gomega.Gomega) {
++				g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(&victimWl), &victimWl)).To(gomega.Succeed())
++				g.Expect(workload.IsAdmitted(&victimWl)).To(gomega.BeTrue())
++				psa := victimWl.Status.Admission.PodSetAssignments[0]
++				g.Expect(psa.Count).To(gomega.HaveValue(gomega.Equal(target)))
++				g.Expect(slices.Collect(tas.LowestLevelValues(psa.TopologyAssignment))).To(gomega.Equal([]string{keptNode}))
++				cond := apimeta.FindStatusCondition(victimWl.Status.Conditions, kueue.WorkloadPartiallyPreempted)
++				g.Expect(cond).NotTo(gomega.BeNil())
++				g.Expect(cond.Reason).To(gomega.Equal(kueue.WorkloadPartiallyPreemptedReasonQuotaReleased))
++			}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
++		})
++
++		ginkgo.By("admitting the preemptor on the freed rack", func() {
++			behavioral.ExpectWorkloadsToBeAdmitted(ctx, k8sClient, preemptor)
++			gomega.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(preemptor), preemptor)).To(gomega.Succeed())
++			gomega.Expect(slices.Collect(tas.LowestLevelValues(preemptor.Status.Admission.PodSetAssignments[0].TopologyAssignment))).
++				To(gomega.Equal([]string{freedNode}))
++		})
++	})
++})

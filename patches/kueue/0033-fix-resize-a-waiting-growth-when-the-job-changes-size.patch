@@ -1,0 +1,195 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Simone Primarosa <simone.primarosa@gmail.com>
+Date: Mon, 1 Jan 2024 00:00:00 +0000
+Subject: [PATCH] fix: resize a waiting growth when the job changes size
+
+A growth that waits for its next attempt keeps the size it was created with. When the job asks for another size meanwhile, Kueue keeps buying machines for the old one, and a job that no longer grows waits for the attempt to end before its running slice can shrink.
+
+With ElasticJobsViaWorkloadSlicesReplaceAtAdmission, resize the waiting growth in place, which keeps its retry count and backoff, and finish it when the job no longer grows past its admitted slice.
+---
+diff --git a/pkg/workloadslicing/manager.go b/pkg/workloadslicing/manager.go
+index 005deffc9..17a5d5200 100644
+--- a/pkg/workloadslicing/manager.go
++++ b/pkg/workloadslicing/manager.go
+@@ -129,11 +129,17 @@ func (r *Manager) EnsureWorkloadSlices(
+ 	// requeue while wl keeps the job running. Its reservation is released here,
+ 	// since the job reconciler only does so after stopping the job.
+ 	if retrying := retryingReplacementOf(wl, workloads); retrying != nil {
+-		// The scheduler may already have tried the requeued replacement again and refused it.
+-		if err := r.splitRefusedProbe(ctx, jobObject, workloads, retrying, options); err != nil {
++		withdrawn, err := r.syncWaitingGrowth(ctx, retrying, wl, jobBaseCounts, jobPodSets, options)
++		if err != nil {
+ 			return nil, true, err
+ 		}
+-		return wl, true, r.releaseRetryingReplacementQuota(ctx, retrying)
++		if !withdrawn {
++			// The scheduler may already have tried the requeued replacement again and refused it.
++			if err := r.splitRefusedProbe(ctx, jobObject, workloads, retrying, options); err != nil {
++				return nil, true, err
++			}
++			return wl, true, r.releaseRetryingReplacementQuota(ctx, retrying)
++		}
+ 	}
+ 
+ 	// Finished slices record rejected scale-ups (see RejectedScaleUpOf). One
+diff --git a/pkg/workloadslicing/waiting_growth.go b/pkg/workloadslicing/waiting_growth.go
+new file mode 100644
+index 000000000..da439e7b4
+--- /dev/null
++++ b/pkg/workloadslicing/waiting_growth.go
+@@ -0,0 +1,63 @@
++/*
++Copyright The Kubernetes Authors.
++
++Licensed under the Apache License, Version 2.0 (the "License");
++you may not use this file except in compliance with the License.
++You may obtain a copy of the License at
++
++    http://www.apache.org/licenses/LICENSE-2.0
++
++Unless required by applicable law or agreed to in writing, software
++distributed under the License is distributed on an "AS IS" BASIS,
++WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++See the License for the specific language governing permissions and
++limitations under the License.
++*/
++
++package workloadslicing
++
++import (
++	"context"
++	"fmt"
++
++	ctrl "sigs.k8s.io/controller-runtime"
++
++	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
++	"sigs.k8s.io/kueue/pkg/workload"
++)
++
++// syncWaitingGrowth makes retrying, a growth of the admitted slice that waits for its next
++// attempt (see retryingReplacementOf), follow the job when it asks for another size meanwhile.
++// A job that still grows resizes the growth in place, which keeps its retry count, backoff and
++// flavor exclusions. One that no longer grows finishes it and reports true, so that the admitted
++// slice can take the job's size at once.
++func (r *Manager) syncWaitingGrowth(
++	ctx context.Context,
++	retrying, admitted *kueue.Workload,
++	jobBaseCounts workload.PodSetsCounts,
++	jobPodSets []kueue.PodSet,
++	options ensureOptions,
++) (bool, error) {
++	if jobBaseCounts.EqualTo(jobCountsOf(retrying)) {
++		return false, nil
++	}
++	if !growsPast(jobBaseCounts, admitted) {
++		ctrl.LoggerFrom(ctx).V(3).Info("Finishing a waiting growth that the job no longer asks for",
++			"workload", workload.Key(retrying), "replaced", workload.Key(admitted))
++		if err := workload.Finish(ctx, r.Client, retrying, kueue.WorkloadFinishedReasonOutOfSync,
++			"The job no longer asks for more Pods than its admitted workload slice runs", r.Clock); err != nil {
++			return false, fmt.Errorf("failed to finish a withdrawn growth: %w", err)
++		}
++		return true, nil
++	}
++	if workload.HasQuotaReservation(retrying) {
++		// The caller releases the reservation first; the next reconcile resizes the growth.
++		return false, nil
++	}
++	counts, settled, err := jobCountsForSlice(ctx, r.Client, retrying, jobBaseCounts)
++	if err != nil || !settled {
++		return false, err
++	}
++	_, err = r.resizeExistingSlice(ctx, retrying, workload.ExtractPodSetCountsFromWorkload(retrying), counts, jobPodSets, nil, options)
++	return false, err
++}
+diff --git a/pkg/workloadslicing/waiting_growth_test.go b/pkg/workloadslicing/waiting_growth_test.go
+new file mode 100644
+index 000000000..01b6741dc
+--- /dev/null
++++ b/pkg/workloadslicing/waiting_growth_test.go
+@@ -0,0 +1,86 @@
++/*
++Copyright The Kubernetes Authors.
++
++Licensed under the Apache License, Version 2.0 (the "License");
++you may not use this file except in compliance with the License.
++You may obtain a copy of the License at
++
++    http://www.apache.org/licenses/LICENSE-2.0
++
++Unless required by applicable law or agreed to in writing, software
++distributed under the License is distributed on an "AS IS" BASIS,
++WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++See the License for the specific language governing permissions and
++limitations under the License.
++*/
++
++package workloadslicing
++
++import (
++	"testing"
++	"time"
++
++	corev1 "k8s.io/api/core/v1"
++	testingclock "k8s.io/utils/clock/testing"
++	"sigs.k8s.io/controller-runtime/pkg/client"
++
++	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
++	"sigs.k8s.io/kueue/pkg/features"
++	utiltesting "sigs.k8s.io/kueue/pkg/util/testing"
++	utiltestingapi "sigs.k8s.io/kueue/pkg/util/testing/v1beta2"
++	"sigs.k8s.io/kueue/pkg/workload"
++)
++
++// A growth that waits for its next attempt follows the job, and the job keeps running meanwhile.
++func TestWaitingGrowthFollowsTheJob(t *testing.T) {
++	now := time.Now().Truncate(time.Second)
++	for name, tc := range map[string]struct {
++		jobCount       int
++		wantFinished   bool
++		wantGrowth     int32
++		wantAdmittedAs int32
++	}{
++		"same size keeps the growth":                       {jobCount: 3, wantGrowth: 3, wantAdmittedAs: 2},
++		"larger size resizes the growth":                   {jobCount: 5, wantGrowth: 5, wantAdmittedAs: 2},
++		"size of the admitted slice withdraws the growth":  {jobCount: 2, wantFinished: true, wantGrowth: 3, wantAdmittedAs: 2},
++		"smaller size also shrinks the admitted slice now": {jobCount: 1, wantFinished: true, wantGrowth: 3, wantAdmittedAs: 1},
++	} {
++		t.Run(name, func(t *testing.T) {
++			features.SetFeatureGateDuringTest(t, features.ElasticJobsViaWorkloadSlicesReplaceAtAdmission, true)
++			ctx, _ := utiltesting.ContextWithLog(t)
++			predecessor, growth := scaleUpReplacementFixtures(now)
++			predecessor = predecessor.
++				PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 2).Request(corev1.ResourceCPU, "1").Obj()).
++				ReserveQuotaAt(utiltestingapi.MakeAdmission("cq").PodSets(utiltestingapi.MakePodSetAssignment(kueue.DefaultPodSetName).
++					Assignment(corev1.ResourceCPU, "default", "2").Count(2).Obj()).Obj(), now).AdmittedAt(true, now)
++			growth = evictedBy(growth, kueue.WorkloadEvictedByAdmissionCheck, now).
++				Annotation("example.com/excluded-flavors", "a")
++			clnt := testWorkloadClientBuilder().WithObjects(predecessor.Obj(), growth.Obj()).Build()
++			manager := Manager{Client: clnt, Clock: testingclock.NewFakeClock(now)}
++			job := []kueue.PodSet{*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, tc.jobCount).Request(corev1.ResourceCPU, "1").Obj()}
++			for i := range 3 {
++				wl, compatible, err := manager.EnsureWorkloadSlices(ctx, job, testJobObject, testJobGVK)
++				if err != nil || !compatible || wl == nil || wl.Name != predecessor.Obj().Name {
++					t.Fatalf("reconcile %d: EnsureWorkloadSlices() = %v, %t, %v, want the admitted slice", i, wl, compatible, err)
++				}
++			}
++			got := &kueue.Workload{}
++			if err := clnt.Get(ctx, client.ObjectKeyFromObject(growth.Obj()), got); err != nil {
++				t.Fatal(err)
++			}
++			if workload.IsFinished(got) != tc.wantFinished || got.Spec.PodSets[0].Count != tc.wantGrowth {
++				t.Errorf("growth finished=%t count=%d, want finished=%t count=%d", workload.IsFinished(got), got.Spec.PodSets[0].Count, tc.wantFinished, tc.wantGrowth)
++			}
++			if got.Annotations["example.com/excluded-flavors"] != "a" {
++				t.Error("the growth lost its annotations")
++			}
++			if err := clnt.Get(ctx, client.ObjectKeyFromObject(predecessor.Obj()), got); err != nil {
++				t.Fatal(err)
++			}
++			if !workload.IsAdmitted(got) || workload.IsFinished(got) || got.Spec.PodSets[0].Count != tc.wantAdmittedAs {
++				t.Errorf("admitted slice admitted=%t finished=%t count=%d, want admitted with count %d",
++					workload.IsAdmitted(got), workload.IsFinished(got), got.Spec.PodSets[0].Count, tc.wantAdmittedAs)
++			}
++		})
++	}
++}

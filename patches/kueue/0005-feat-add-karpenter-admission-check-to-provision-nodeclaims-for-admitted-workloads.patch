@@ -1,11 +1,11 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Simone Primarosa <simone.primarosa@gmail.com>
-Date: Sat, 7 Nov 2026 12:00:00 +01:00
-Subject: [PATCH] feat: add karpenter admission check to provision nodeclaims for admitted workloads
+Date: Mon, 1 Jan 2024 00:00:00 +0000
+Subject: [PATCH] feat: add a karpenter admission check that buys machines for admitted workloads
 
-Admitted workloads scheduled onto dynamic cloud capacity experience prolonged scheduling delays and pod startup timeouts while waiting for generic node autoscalers to detect unschedulable pods. Standard cloud autoscalers reactively provision nodes only after pods fail scheduling and emit events. When Kueue admits high-priority distributed workloads, it knows the exact resource flavors, node pools, and capacity requirements before ungating pods, but lacks a mechanism to trigger just-in-time node provisioning directly.
+Workloads admitted to dynamic capacity wait for a generic autoscaler to notice unschedulable pods, and other pods can take the machines that arrive. An elastic job also runs on machines bought for several slices, so a job template that carries the placement of one slice misplaces the pods of the next.
 
-Implement a Karpenter AdmissionCheck controller in Kueue that reconciles admitted Workloads against Karpenter NodePool and NodeClaim custom resources. Provision dedicated NodeClaim objects matching the workload's admitted flavor and pod count, holding workload admission checks in a pending state until NodeClaims become Launched (or Registered when configured), and inject anti-theft taints, tolerations, and node selectors to isolate provisioned capacity. The KarpenterAdmissionCheck gate controls the queue behavior as well as the controller.
+Add an admission check controller that creates Karpenter NodeClaims for the assigned flavor and holds the check until they are launched, or registered when configured. It packs pods by the machine size the NodePool states, with GPUs counted whole. For a growing job it buys only the pods the running slice does not cover, and a failed growth removes only its own machines. All slices of a job share one taint value, so a machine serves any pod of the job. The elastic ungater adds the toleration to gated pods and the job template stays free of it. Once its pods run, or after 15 minutes, a machine is handed over to normal Karpenter management. Only node selectors and required node affinity restrict the purchase. The KarpenterAdmissionCheck gate controls all of it.
 ---
 diff --git a/charts/kueue/templates/rbac/role.yaml b/charts/kueue/templates/rbac/role.yaml
 index fd0eea96e..d8774991f 100644
@@ -205,10 +205,10 @@ index 000000000..f678d98be
 +)
 diff --git a/pkg/controller/admissionchecks/karpenter/controller.go b/pkg/controller/admissionchecks/karpenter/controller.go
 new file mode 100644
-index 000000000..c76ef06a1
+index 000000000..e918bb12e
 --- /dev/null
 +++ b/pkg/controller/admissionchecks/karpenter/controller.go
-@@ -0,0 +1,1445 @@
+@@ -0,0 +1,1351 @@
 +// Package karpenter implements an AdmissionCheck that provisions Karpenter NodeClaims sized for the admitted pods
 +// in the flavor's NodePool, waits for Karpenter to launch them, and steers the Workload to another flavor when it cannot.
 +package karpenter
@@ -216,6 +216,7 @@ index 000000000..c76ef06a1
 +import (
 +	"context"
 +	"crypto/sha256"
++	"encoding/json"
 +	"fmt"
 +	"maps"
 +	"math"
@@ -261,20 +262,13 @@ index 000000000..c76ef06a1
 +)
 +
 +const (
-+	ControllerName        = constants.KarpenterControllerName
-+	AdmissionCheckName    = "karpenter-provision"
-+	AntiTheftTaintKey     = constants.KarpenterAntiTheftTaintKey
-+	GangIDLabelKey        = "kueue.x-k8s.io/gang-id"
-+	ManagedLabelKey       = "kueue.x-k8s.io/managed-by"
-+	WorkloadLabelKey      = "kueue.x-k8s.io/workload"
-+	WorkloadAnnotation    = kueue.WorkloadAnnotation
-+	ClaimSuffixAnnotation = "kueue.x-k8s.io/karpenter-claim-suffix"
-+
-+	// AdoptedFrom annotations record predecessor Workload identity on adopted NodeClaims
-+	// so that original labels can be restored if the successor's scale-up attempt fails.
-+	AdoptedFromWorkloadAnnotation  = "kueue.x-k8s.io/karpenter-adopted-from-workload"
-+	AdoptedFromUIDAnnotation       = "kueue.x-k8s.io/karpenter-adopted-from-uid"
-+	AdoptedFromNamespaceAnnotation = "kueue.x-k8s.io/karpenter-adopted-from-namespace"
++	ControllerName     = constants.KarpenterControllerName
++	AdmissionCheckName = "karpenter-provision"
++	AntiTheftTaintKey  = constants.KarpenterAntiTheftTaintKey
++	GangIDLabelKey     = "kueue.x-k8s.io/gang-id"
++	ManagedLabelKey    = "kueue.x-k8s.io/managed-by"
++	WorkloadLabelKey   = "kueue.x-k8s.io/workload"
++	WorkloadAnnotation = kueue.WorkloadAnnotation
 +
 +	// WorkloadNamespaceLabelKey and AttemptLabelKey identify the quota reservation a NodeClaim serves.
 +	WorkloadNamespaceLabelKey = "kueue.x-k8s.io/workload-namespace"
@@ -302,11 +296,13 @@ index 000000000..c76ef06a1
 +	// ProvisionedAttemptAnnotation on the Workload records the attempt whose NodeClaims were all created,
 +	// so a NodeClaim that is missing afterwards was deleted rather than not yet created.
 +	ProvisionedAttemptAnnotation = "kueue.x-k8s.io/karpenter-provisioned-attempt"
-+	// HoldsReleasedAnnotation on the Workload records the attempt whose NodeClaims no longer block disruption.
-+	HoldsReleasedAnnotation = "kueue.x-k8s.io/karpenter-holds-released"
++	// ProvisionedClaimsAnnotation on the Workload records how many NodeClaims that attempt has.
++	ProvisionedClaimsAnnotation = "kueue.x-k8s.io/karpenter-provisioned-claims"
++	// HandedOverAnnotation on the Workload records the attempt whose NodeClaims were all handed over.
++	HandedOverAnnotation = "kueue.x-k8s.io/karpenter-handed-over"
 +
 +	// DisruptionHoldAnnotation on a NodeClaim marks a do-not-disrupt annotation that the check set and removes
-+	// once the NodeClaim's Node runs the pods the NodeClaim was sized for.
++	// when it hands the NodeClaim over (see handOver).
 +	DisruptionHoldAnnotation = "kueue.x-k8s.io/karpenter-disruption-hold"
 +	// PodsAnnotation on a NodeClaim records how many pods of its pod set the NodeClaim was sized for.
 +	PodsAnnotation = "kueue.x-k8s.io/karpenter-pods"
@@ -322,8 +318,10 @@ index 000000000..c76ef06a1
 +	DefaultNodeFillFraction = 0.5
 +	DefaultMaxNodeClaims    = 100
 +	pollInterval            = 10 * time.Second
-+	sweepInterval           = 5 * time.Minute
-+	sweepGracePeriod        = 2 * time.Minute
++	// handoverDeadline bounds how long a registered NodeClaim stays reserved for pods that are not bound to it.
++	handoverDeadline = 15 * time.Minute
++	sweepInterval    = 5 * time.Minute
++	sweepGracePeriod = 2 * time.Minute
 +
 +	conditionLaunched   = "Launched"
 +	conditionRegistered = "Registered"
@@ -334,15 +332,18 @@ index 000000000..c76ef06a1
 +	nodePoolGVK  = schema.GroupVersionKind{Group: "karpenter.sh", Version: "v1", Kind: "NodePool"}
 +)
 +
++const gpuResource corev1.ResourceName = "nvidia.com/gpu"
++
 +// instanceCapacityLabels maps a resource to the instance label that states how much of it an instance has, and
 +// the quantity of one label unit. They are the labels the Karpenter AWS provider puts on its instance types.
 +var instanceCapacityLabels = map[corev1.ResourceName]struct {
 +	key  string
 +	unit resource.Quantity
 +}{
-+	corev1.ResourceCPU:    {"karpenter.k8s.aws/instance-cpu", resource.MustParse("1")},
-+	corev1.ResourceMemory: {"karpenter.k8s.aws/instance-memory", resource.MustParse("1Mi")},
-+	"nvidia.com/gpu":      {"karpenter.k8s.aws/instance-gpu-count", resource.MustParse("1")},
++	corev1.ResourceCPU:              {"karpenter.k8s.aws/instance-cpu", resource.MustParse("1")},
++	corev1.ResourceMemory:           {"karpenter.k8s.aws/instance-memory", resource.MustParse("1Mi")},
++	gpuResource:                     {"karpenter.k8s.aws/instance-gpu-count", resource.MustParse("1")},
++	corev1.ResourceEphemeralStorage: {"karpenter.k8s.aws/instance-local-nvme", resource.MustParse("1G")},
 +}
 +
 +func isOwnController(name string) bool {
@@ -464,7 +465,7 @@ index 000000000..c76ef06a1
 +	wl := &kueue.Workload{}
 +	if err := c.Get(ctx, req.NamespacedName, wl); err != nil {
 +		if apierrors.IsNotFound(err) {
-+			return ctrl.Result{}, c.deleteNodeClaims(ctx, req.Namespace, req.Name, "")
++			return ctrl.Result{}, c.deleteNodeClaims(ctx, req.Namespace, req.Name, c.discardNodeClaim)
 +		}
 +		return ctrl.Result{}, err
 +	}
@@ -479,7 +480,8 @@ index 000000000..c76ef06a1
 +
 +	if !holdsReservation(wl) {
 +		if workloadslicing.IsReplaced(wl.Status) {
-+			return ctrl.Result{RequeueAfter: expiry}, nil
++			// The machines bought for this slice outlive it, and its last pods may bind after the replacement.
++			return c.handOverNodeClaims(ctx, wl)
 +		}
 +		if _, provisioned := wl.Annotations[ProvisionedAttemptAnnotation]; provisioned {
 +			if err := c.releaseNodeClaims(ctx, wl); err != nil {
@@ -515,7 +517,7 @@ index 000000000..c76ef06a1
 +		if check.State == kueue.CheckStatePending {
 +			result, err = c.reconcileCheck(ctx, wl, check.Name, cfg)
 +		} else {
-+			result, err = c.releaseDisruptionHolds(ctx, wl)
++			result, err = c.handOverNodeClaims(ctx, wl)
 +		}
 +		if expiry > 0 && (result.RequeueAfter == 0 || expiry < result.RequeueAfter) {
 +			result.RequeueAfter = expiry
@@ -535,19 +537,19 @@ index 000000000..c76ef06a1
 +
 +// releaseNodeClaims deletes every NodeClaim of a Workload that no longer holds a reservation, then forgets the attempt.
 +func (c *Controller) releaseNodeClaims(ctx context.Context, wl *kueue.Workload) error {
-+	if err := c.deleteNodeClaims(ctx, wl.Namespace, workloadClaimLabel(wl.Namespace, wl.Name, wl.UID), ""); err != nil {
++	if err := c.deleteNodeClaims(ctx, wl.Namespace, workloadClaimLabel(wl.Namespace, wl.Name, wl.UID), c.deleteNodeClaim); err != nil {
 +		return err
 +	}
 +	patch := client.MergeFrom(wl.DeepCopy())
 +	delete(wl.Annotations, ProvisionedAttemptAnnotation)
-+	delete(wl.Annotations, HoldsReleasedAnnotation)
++	delete(wl.Annotations, HandedOverAnnotation)
 +	log.FromContext(ctx).V(4).Info("Released NodeClaims of a Workload without a reservation")
 +	return client.IgnoreNotFound(c.Patch(ctx, wl, patch))
 +}
 +
-+// deleteNodeClaims deletes the Workload's NodeClaims except those of the given attempt.
-+func (c *Controller) deleteNodeClaims(ctx context.Context, namespace, name, keepAttempt string) error {
-+	claims, err := c.listNodeClaims(ctx, namespace, name)
++// deleteNodeClaims deletes the NodeClaims that the Workload with the given identity bought and that were not handed over.
++func (c *Controller) deleteNodeClaims(ctx context.Context, namespace, identity string, remove func(context.Context, *unstructured.Unstructured) error) error {
++	claims, err := c.listNodeClaims(ctx, namespace, identity)
 +	if err != nil {
 +		if apimeta.IsNoMatchError(err) {
 +			return nil
@@ -555,14 +557,29 @@ index 000000000..c76ef06a1
 +		return err
 +	}
 +	for i := range claims {
-+		if keepAttempt != "" && claims[i].GetLabels()[AttemptLabelKey] == keepAttempt {
-+			continue
-+		}
-+		if err := c.Delete(ctx, &claims[i]); client.IgnoreNotFound(err) != nil {
++		if err := remove(ctx, &claims[i]); err != nil {
 +			return err
 +		}
 +	}
 +	return nil
++}
++
++func (c *Controller) deleteNodeClaim(ctx context.Context, claim *unstructured.Unstructured) error {
++	return client.IgnoreNotFound(c.Delete(ctx, claim))
++}
++
++// discardNodeClaim removes a NodeClaim whose Workload is gone. A later slice of the same job may run pods on its
++// Node; it is then handed over instead of deleted.
++func (c *Controller) discardNodeClaim(ctx context.Context, claim *unstructured.Unstructured) error {
++	nodeName, _, _ := unstructured.NestedString(claim.Object, "status", "nodeName")
++	bound, err := c.boundPods(ctx, nodeName)
++	if err != nil {
++		return err
++	}
++	if bound > 0 {
++		return c.handOver(ctx, claim)
++	}
++	return c.deleteNodeClaim(ctx, claim)
 +}
 +
 +// Sweep deletes NodeClaims whose Workload no longer exists or no longer holds the reservation they were created for.
@@ -605,7 +622,7 @@ index 000000000..c76ef06a1
 +			}
 +		}
 +		log.FromContext(ctx).V(4).Info("Deleting orphaned NodeClaim", "nodeClaim", claim.GetName(), "workload", klog.KRef(namespace, name))
-+		if err := c.Delete(ctx, claim); client.IgnoreNotFound(err) != nil {
++		if err := c.discardNodeClaim(ctx, claim); err != nil {
 +			return err
 +		}
 +	}
@@ -652,119 +669,6 @@ index 000000000..c76ef06a1
 +		return ctrl.Result{}, err
 +	}
 +
-+	var previousCounts workload.PodSetsCounts
-+	if wl.Annotations[ProvisionedAttemptAnnotation] != attempt {
-+		if sliceName := wl.Annotations[kueue.WorkloadSliceNameAnnotation]; sliceName != "" {
-+			prev, err := workloadslicing.FindLatestAdmittedWorkloadForSlice(ctx, c.Client, wl.Namespace, sliceName, workloadslicing.WithFinishedWorkloads())
-+			if err == nil && prev != nil && prev.Name != wl.Name {
-+				if !workloadslicing.IsReplaced(prev.Status) {
-+					if !workload.IsFinished(prev) {
-+						// Only adopt once predecessor is finished with WorkloadSliceReplaced.
-+						return ctrl.Result{RequeueAfter: 100 * time.Millisecond}, nil
-+					}
-+				} else {
-+					previousCounts, _ = workloadslicing.PreviousAdmittedPodSetCounts(ctx, c.Client, wl)
-+					prevClaims, err := c.listNodeClaims(ctx, prev.Namespace, workloadClaimLabel(prev.Namespace, prev.Name, prev.UID))
-+					if err == nil && len(prevClaims) > 0 {
-+						sort.Slice(prevClaims, func(i, j int) bool {
-+							return prevClaims[i].GetName() < prevClaims[j].GetName()
-+						})
-+						adoptedCounts := map[string]int{}
-+						adoptedPods := map[string]int32{}
-+						for i := range claims {
-+							cObj := &claims[i]
-+							if cObj.GetLabels()[AttemptLabelKey] == attempt && cObj.GetAnnotations()[ClaimSuffixAnnotation] != "" {
-+								podSet := cObj.GetLabels()[constants.PodSetLabel]
-+								adoptedCounts[podSet]++
-+								claimPods := int32(1)
-+								if n, err := strconv.ParseInt(cObj.GetAnnotations()[PodsAnnotation], 10, 32); err == nil && n > 0 {
-+									claimPods = int32(n)
-+								}
-+								adoptedPods[podSet] += claimPods
-+							}
-+						}
-+						for i := range prevClaims {
-+							pClaim := &prevClaims[i]
-+							if pClaim.GetDeletionTimestamp() != nil {
-+								continue
-+							}
-+							podSet := pClaim.GetLabels()[constants.PodSetLabel]
-+							claimPods := int32(1)
-+							if n, err := strconv.ParseInt(pClaim.GetAnnotations()[PodsAnnotation], 10, 32); err == nil && n > 0 {
-+								claimPods = int32(n)
-+							}
-+							limitPods := int32(math.MaxInt32)
-+							if previousCounts != nil {
-+								if limit, ok := previousCounts[kueue.PodSetReference(podSet)]; ok {
-+									limitPods = limit
-+								}
-+							}
-+							if adoptedPods[podSet]+claimPods > limitPods {
-+								_ = c.Delete(ctx, pClaim)
-+								continue
-+							}
-+							suffix := fmt.Sprintf("%s-%d", podSet, adoptedCounts[podSet])
-+							adoptedCounts[podSet]++
-+							adoptedPods[podSet] += claimPods
-+							if pClaim.GetLabels()[WorkloadLabelKey] != workloadID {
-+								patch := client.MergeFrom(pClaim.DeepCopy())
-+								pLabels := pClaim.GetLabels()
-+								pLabels[WorkloadNamespaceLabelKey] = wl.Namespace
-+								pLabels[WorkloadLabelKey] = workloadID
-+								pLabels[AttemptLabelKey] = attempt
-+								pClaim.SetLabels(pLabels)
-+								pAnnotations := pClaim.GetAnnotations()
-+								if pAnnotations == nil {
-+									pAnnotations = map[string]string{}
-+								}
-+								pAnnotations[WorkloadAnnotation] = wl.Name
-+								pAnnotations[ClaimSuffixAnnotation] = suffix
-+								pAnnotations[AdoptedFromWorkloadAnnotation] = prev.Name
-+								pAnnotations[AdoptedFromUIDAnnotation] = string(prev.UID)
-+								pAnnotations[AdoptedFromNamespaceAnnotation] = prev.Namespace
-+								pClaim.SetAnnotations(pAnnotations)
-+								if err := c.Patch(ctx, pClaim, patch); err == nil {
-+									claims = append(claims, *pClaim)
-+								}
-+							}
-+						}
-+					}
-+				}
-+			}
-+		}
-+	}
-+
-+	expected, problem, err := c.desiredNodeClaims(ctx, wl, attempt, cfg, guarded, claims, previousCounts)
-+	if err != nil {
-+		return ctrl.Result{}, err
-+	}
-+	if problem != "" {
-+		claims, err := c.listNodeClaims(ctx, wl.Namespace, workloadID)
-+		if err != nil {
-+			return ctrl.Result{}, err
-+		}
-+		current := make(map[string]*unstructured.Unstructured, len(claims))
-+		for i := range claims {
-+			current[claims[i].GetName()] = &claims[i]
-+		}
-+		logger.V(3).Info("Cannot provision NodeClaims on this flavor, retrying on another flavor", "reason", problem)
-+		return ctrl.Result{}, c.fail(ctx, wl, checkName, cfg, current, problem)
-+	}
-+	if len(expected) == 0 {
-+		if len(claims) == 0 {
-+			return ctrl.Result{}, c.setCheck(ctx, wl, checkName, kueue.CheckStateReady, "No pods require NodeClaims")
-+		}
-+		if wl.Annotations[ProvisionedAttemptAnnotation] != attempt {
-+			patch := client.MergeFromWithOptions(wl.DeepCopy(), client.MergeFromWithOptimisticLock{})
-+			metav1.SetMetaDataAnnotation(&wl.ObjectMeta, ProvisionedAttemptAnnotation, attempt)
-+			if err := c.Patch(ctx, wl, patch); err != nil {
-+				return ctrl.Result{}, err
-+			}
-+		}
-+		updates := podSetUpdatesForWorkload(wl, attempt, guarded)
-+		return ctrl.Result{}, c.setCheck(ctx, wl, checkName, kueue.CheckStateReady, "All pods covered by existing NodeClaims", updates...)
-+	}
-+
 +	current := make(map[string]*unstructured.Unstructured, len(claims))
 +	for i := range claims {
 +		claim := &claims[i]
@@ -777,102 +681,101 @@ index 000000000..c76ef06a1
 +			return ctrl.Result{}, err
 +		}
 +	}
-+
 +	if wl.Annotations[ProvisionedAttemptAnnotation] != attempt {
-+		var missing []*unstructured.Unstructured
-+		for _, nc := range expected {
-+			if _, ok := current[nc.GetName()]; !ok {
-+				missing = append(missing, nc)
-+			}
-+		}
-+		problem, err := c.exceedsNodePoolLimits(ctx, missing)
-+		if err != nil {
-+			return ctrl.Result{}, err
-+		}
-+		if problem != "" {
-+			logger.V(3).Info("Cannot provision NodeClaims on this flavor, retrying on another flavor", "reason", problem)
-+			return ctrl.Result{}, c.fail(ctx, wl, checkName, cfg, current, problem)
-+		}
-+		for _, nc := range missing {
-+			if _, ok := nc.GetLabels()[NodePoolLabelKey]; !ok {
-+				logger.V(3).Info("Warning: the flavor names no NodePool in node label "+NodePoolLabelKey+
-+					", so Karpenter does not apply NodePool limits, drift, or repair to the NodeClaim", "nodeClaim", nc.GetName())
-+			}
-+			if err := c.Create(ctx, nc); client.IgnoreAlreadyExists(err) != nil {
-+				return ctrl.Result{}, err
-+			}
-+		}
-+		patch := client.MergeFromWithOptions(wl.DeepCopy(), client.MergeFromWithOptimisticLock{})
-+		metav1.SetMetaDataAnnotation(&wl.ObjectMeta, ProvisionedAttemptAnnotation, attempt)
-+		if err := c.Patch(ctx, wl, patch); err != nil {
-+			return ctrl.Result{}, err
-+		}
-+		logger.V(3).Info("Created NodeClaims", "count", len(expected), "attempt", attempt)
-+		return ctrl.Result{RequeueAfter: min(pollInterval, cfg.launchTimeout)}, nil
++		return c.buy(ctx, wl, checkName, cfg, guarded, attempt, current)
 +	}
-+
++	want, err := strconv.Atoi(wl.Annotations[ProvisionedClaimsAnnotation])
++	if err != nil {
++		// Bought before the annotation existed.
++		want = max(1, len(current))
++	}
 +	ready := 0
 +	var failure string
-+	for _, nc := range expected {
-+		claim, ok := current[nc.GetName()]
-+		switch {
-+		case !ok:
-+			failure = fmt.Sprintf("NodeClaim %s was deleted before it became %s", nc.GetName(), cfg.waitFor)
-+		case claim.GetDeletionTimestamp() != nil && !conditionTrue(claim, cfg.waitFor):
-+			failure = fmt.Sprintf("NodeClaim %s is being deleted before it became %s", nc.GetName(), cfg.waitFor)
-+		case conditionTrue(claim, cfg.waitFor):
++	for name, claim := range current {
++		if conditionTrue(claim, cfg.waitFor) {
 +			ready++
-+		}
-+		if failure != "" {
-+			break
++		} else if claim.GetDeletionTimestamp() != nil {
++			failure = fmt.Sprintf("NodeClaim %s is being deleted before it became %s", name, cfg.waitFor)
 +		}
 +	}
-+	if failure == "" && ready == len(expected) {
-+		updates := podSetUpdatesForWorkload(wl, attempt, guarded)
++	if len(current) < want {
++		failure = fmt.Sprintf("%d of %d NodeClaims were deleted before they became %s", want-len(current), want, cfg.waitFor)
++	}
++	if failure == "" {
++		// The slice that this one replaces runs fewer pods when it shrinks in the meantime, so this one needs more.
++		if result, err := c.buy(ctx, wl, checkName, cfg, guarded, attempt, current); err != nil || !result.IsZero() {
++			return result, err
++		}
++	}
++	if failure == "" && ready == want {
++		updates := podSetUpdatesForWorkload(wl, guarded)
 +		return ctrl.Result{}, c.setCheck(ctx, wl, checkName, kueue.CheckStateReady,
 +			fmt.Sprintf("All %d NodeClaims are %s", ready, cfg.waitFor), updates...)
 +	}
 +	elapsed := c.Clock.Since(reservedAt)
 +	if failure == "" && elapsed >= cfg.launchTimeout {
-+		failure = fmt.Sprintf("%d of %d NodeClaims became %s within %s", ready, len(expected), cfg.waitFor, cfg.launchTimeout)
++		failure = fmt.Sprintf("%d of %d NodeClaims became %s within %s", ready, want, cfg.waitFor, cfg.launchTimeout)
 +	}
 +	if failure != "" {
 +		logger.V(3).Info("Karpenter could not provide capacity, retrying on another flavor", "reason", failure)
 +		return ctrl.Result{}, c.fail(ctx, wl, checkName, cfg, current, failure)
 +	}
 +	if err := c.setCheck(ctx, wl, checkName, kueue.CheckStatePending,
-+		fmt.Sprintf("%d of %d NodeClaims are %s", ready, len(expected), cfg.waitFor)); err != nil {
++		fmt.Sprintf("%d of %d NodeClaims are %s", ready, want, cfg.waitFor)); err != nil {
 +		return ctrl.Result{}, err
 +	}
 +	return ctrl.Result{RequeueAfter: min(pollInterval, cfg.launchTimeout-elapsed)}, nil
 +}
 +
++// buy creates NodeClaims for the pods that neither the admitted slice that this one replaces nor the attempt's
++// current NodeClaims run. It returns the zero Result when none are missing and the attempt is recorded.
++func (c *Controller) buy(ctx context.Context, wl *kueue.Workload, checkName kueue.AdmissionCheckReference, cfg config,
++	guarded []string, attempt string, current map[string]*unstructured.Unstructured) (ctrl.Result, error) {
++	logger := log.FromContext(ctx).WithValues("admissionCheck", checkName)
++	previousCounts, err := workloadslicing.PreviousAdmittedPodSetCounts(ctx, c.Client, wl)
++	if err != nil {
++		return ctrl.Result{}, err
++	}
++	missing, problem, err := c.missingNodeClaims(ctx, wl, attempt, cfg, guarded, previousCounts, current)
++	if err != nil {
++		return ctrl.Result{}, err
++	}
++	if len(missing) == 0 && problem == "" && wl.Annotations[ProvisionedAttemptAnnotation] == attempt {
++		return ctrl.Result{}, nil
++	}
++	if problem == "" {
++		if problem, err = c.exceedsNodePoolLimits(ctx, missing); err != nil {
++			return ctrl.Result{}, err
++		}
++	}
++	if problem != "" {
++		logger.V(3).Info("Cannot provision NodeClaims on this flavor, retrying on another flavor", "reason", problem)
++		return ctrl.Result{RequeueAfter: pollInterval}, c.fail(ctx, wl, checkName, cfg, current, problem)
++	}
++	for _, nc := range missing {
++		if _, ok := nc.GetLabels()[NodePoolLabelKey]; !ok {
++			logger.V(3).Info("Warning: the flavor names no NodePool in node label "+NodePoolLabelKey+
++				", so Karpenter does not apply NodePool limits, drift, or repair to the NodeClaim", "nodeClaim", nc.GetName())
++		}
++		if err := c.Create(ctx, nc); client.IgnoreAlreadyExists(err) != nil {
++			return ctrl.Result{}, err
++		}
++	}
++	patch := client.MergeFromWithOptions(wl.DeepCopy(), client.MergeFromWithOptimisticLock{})
++	metav1.SetMetaDataAnnotation(&wl.ObjectMeta, ProvisionedAttemptAnnotation, attempt)
++	metav1.SetMetaDataAnnotation(&wl.ObjectMeta, ProvisionedClaimsAnnotation, strconv.Itoa(len(current)+len(missing)))
++	if err := c.Patch(ctx, wl, patch); err != nil {
++		return ctrl.Result{}, err
++	}
++	logger.V(3).Info("Created NodeClaims", "count", len(missing), "attempt", attempt)
++	return ctrl.Result{RequeueAfter: min(pollInterval, cfg.launchTimeout)}, nil
++}
++
 +// fail releases the attempt's NodeClaims, excludes the flavors the check guards, and sets the check to Retry
-+// so that Kueue evicts the Workload and assigns it a flavor that is still allowed.
++// so that Kueue evicts the Workload and assigns it a flavor that is still allowed. The slice that a growing
++// Workload replaces keeps its own NodeClaims.
 +func (c *Controller) fail(ctx context.Context, wl *kueue.Workload, checkName kueue.AdmissionCheckReference, cfg config, claims map[string]*unstructured.Unstructured, reason string) error {
 +	for _, claim := range claims {
-+		if prevUID, ok := claim.GetAnnotations()[AdoptedFromUIDAnnotation]; ok && prevUID != "" {
-+			// Restore labels on failure instead of deleting adopted predecessor claims
-+			patch := client.MergeFrom(claim.DeepCopy())
-+			labels := claim.GetLabels()
-+			prevNs := claim.GetAnnotations()[AdoptedFromNamespaceAnnotation]
-+			prevName := claim.GetAnnotations()[AdoptedFromWorkloadAnnotation]
-+			labels[WorkloadNamespaceLabelKey] = prevNs
-+			labels[WorkloadLabelKey] = workloadClaimLabel(prevNs, prevName, types.UID(prevUID))
-+			delete(labels, AttemptLabelKey)
-+			claim.SetLabels(labels)
-+			annotations := claim.GetAnnotations()
-+			annotations[WorkloadAnnotation] = prevName
-+			delete(annotations, ClaimSuffixAnnotation)
-+			delete(annotations, AdoptedFromWorkloadAnnotation)
-+			delete(annotations, AdoptedFromUIDAnnotation)
-+			delete(annotations, AdoptedFromNamespaceAnnotation)
-+			claim.SetAnnotations(annotations)
-+			if err := c.Patch(ctx, claim, patch); err != nil {
-+				return err
-+			}
-+			continue
-+		}
 +		if err := c.Delete(ctx, claim); client.IgnoreNotFound(err) != nil {
 +			return err
 +		}
@@ -885,15 +788,31 @@ index 000000000..c76ef06a1
 +		if err != nil {
 +			return err
 +		}
++		// A pod set that already runs pods cannot change flavor, so excluding its flavor would block every growth.
++		previousCounts, err := workloadslicing.PreviousAdmittedPodSetCounts(ctx, c.Client, wl)
++		if err != nil {
++			return err
++		}
++		for _, psa := range wl.Status.Admission.PodSetAssignments {
++			if previousCounts[psa.Name] > 0 {
++				for _, used := range psa.Flavors {
++					flavors = slices.DeleteFunc(flavors, func(f string) bool { return f == string(used) })
++				}
++			}
++		}
 +		excluded := parseExclusions(wl.Annotations[ExcludedFlavorsAnnotation])
 +		expiry := c.Clock.Now().Add(cfg.flavorCooldown)
 +		for _, f := range flavors {
 +			excluded[f] = expiry
 +		}
-+		if err := c.writeExclusions(ctx, wl, excluded); err != nil {
-+			return err
++		if len(flavors) > 0 {
++			if err := c.writeExclusions(ctx, wl, excluded); err != nil {
++				return err
++			}
 +		}
-+		reason = fmt.Sprintf("%s; excluded flavors %s until %s", reason, strings.Join(flavors, ","), expiry.UTC().Format(time.RFC3339))
++		if len(flavors) > 0 {
++			reason = fmt.Sprintf("%s; excluded flavors %s until %s", reason, strings.Join(flavors, ","), expiry.UTC().Format(time.RFC3339))
++		}
 +	}
 +	return c.setCheck(ctx, wl, checkName, kueue.CheckStateRetry, reason)
 +}
@@ -975,25 +894,29 @@ index 000000000..c76ef06a1
 +	})
 +}
 +
-+// desiredNodeClaims returns the NodeClaims for the admitted pods. A pod set's NodeClaims are restricted to the
++// missingNodeClaims returns the NodeClaims for the admitted pods that no Node of the previous slice runs and no
++// current NodeClaim was sized for. A pod set's NodeClaims are restricted to the
 +// node labels of its flavors, use the NodePool those labels name, and each requests the resources of the pods
 +// packed onto it. A non-empty problem means the check cannot provision this reservation on its flavors.
-+func (c *Controller) desiredNodeClaims(
++func (c *Controller) missingNodeClaims(
 +	ctx context.Context,
 +	wl *kueue.Workload,
 +	attempt string,
 +	cfg config,
 +	guarded []string,
-+	existing []unstructured.Unstructured,
-+	previousCounts ...workload.PodSetsCounts,
++	previousCounts workload.PodSetsCounts,
++	current map[string]*unstructured.Unstructured,
 +) ([]*unstructured.Unstructured, string, error) {
-+	var prevCounts workload.PodSetsCounts
-+	if len(previousCounts) > 0 {
-+		prevCounts = previousCounts[0]
-+	}
 +	podSets := make(map[kueue.PodSetReference]kueue.PodSet, len(wl.Spec.PodSets))
 +	for _, ps := range wl.Spec.PodSets {
 +		podSets[ps.Name] = ps
++	}
++	bought := map[string]int32{}
++	boughtPods := workload.PodSetsCounts{}
++	for _, claim := range current {
++		podSet := claim.GetLabels()[constants.PodSetLabel]
++		bought[podSet]++
++		boughtPods[kueue.PodSetReference(podSet)] += podsOf(claim)
 +	}
 +	nodeLabels := map[kueue.ResourceFlavorReference]map[string]string{}
 +	overheadCache := map[string]corev1.ResourceList{}
@@ -1029,36 +952,8 @@ index 000000000..c76ef06a1
 +		if psa.Count != nil {
 +			count = *psa.Count
 +		}
-+		isProvisioned := wl.Annotations[ProvisionedAttemptAnnotation] == attempt
-+		var offset int32
-+		if !isProvisioned {
-+			var adoptedPods int32
-+			for i := range existing {
-+				if prevCounts != nil &&
-+					existing[i].GetLabels()[AttemptLabelKey] == attempt &&
-+					existing[i].GetLabels()[constants.PodSetLabel] == string(psa.Name) &&
-+					existing[i].GetAnnotations()[ClaimSuffixAnnotation] != "" {
-+					offset++
-+					pods := int32(1)
-+					if n, err := strconv.ParseInt(existing[i].GetAnnotations()[PodsAnnotation], 10, 32); err == nil && n > 0 {
-+						pods = int32(n)
-+					}
-+					adoptedPods += pods
-+				}
-+			}
-+			if prevCounts != nil {
-+				count -= adoptedPods
-+			}
-+		}
++		count -= previousCounts[psa.Name] + boughtPods[psa.Name]
 +		if count <= 0 {
-+			continue
-+		}
-+		if isProvisioned && len(existing) > 0 {
-+			preserved, problem := provisionedPodSetClaims(wl, attempt, psa.Name, count, labels, existing)
-+			if problem != "" {
-+				return nil, problem, nil
-+			}
-+			claims = append(claims, preserved...)
 +			continue
 +		}
 +		tmpl, problem, err := c.nodeClaimTemplate(ctx, labels, cfg)
@@ -1085,7 +980,7 @@ index 000000000..c76ef06a1
 +		perClaim := min(podsPerNodeClaim(perPod, tmpl.requirements, cfg.nodeFillFraction, overhead), count)
 +		for i := int32(0); i*perClaim < count; i++ {
 +			pods := min(perClaim, count-i*perClaim)
-+			suffix := fmt.Sprintf("%s-%d", psa.Name, offset+i)
++			suffix := fmt.Sprintf("%s-%d", psa.Name, bought[string(psa.Name)]+i)
 +			claim := tmpl.nodeClaim(wl, attempt, suffix, pods, perPod, overhead)
 +			labels := claim.GetLabels()
 +			labels[constants.PodSetLabel] = string(psa.Name)
@@ -1093,19 +988,9 @@ index 000000000..c76ef06a1
 +			claims = append(claims, claim)
 +		}
 +	}
-+	if wl.Annotations[ProvisionedAttemptAnnotation] == attempt && len(existing) > 0 {
-+		current := 0
-+		for i := range existing {
-+			if existing[i].GetLabels()[AttemptLabelKey] == attempt {
-+				current++
-+			}
-+		}
-+		if current != len(claims) {
-+			return nil, "the provisioned attempt has unexpected NodeClaims", nil
-+		}
-+	} else if len(claims) > cfg.maxNodeClaims {
++	if len(current)+len(claims) > cfg.maxNodeClaims {
 +		return nil, fmt.Sprintf("the reservation needs %d NodeClaims, more than the %d that annotation %s allows",
-+			len(claims), cfg.maxNodeClaims, MaxNodeClaimsAnnotation), nil
++			len(current)+len(claims), cfg.maxNodeClaims, MaxNodeClaimsAnnotation), nil
 +	}
 +	return claims, "", nil
 +}
@@ -1269,29 +1154,12 @@ index 000000000..c76ef06a1
 +	return fmt.Sprintf("%s-%x", strings.TrimRight(value[:30], "-."), sum[:16])
 +}
 +
-+// legacyNodeClaimName identifies claims created before complete names were label-compatible.
-+func legacyNodeClaimName(workloadName, attempt, suffix string) string {
-+	if len(workloadName) > 200 {
-+		workloadName = workloadName[:200]
-+	}
-+	return strings.ToLower(fmt.Sprintf("%s-%s-%s", workloadName, attempt, suffix))
-+}
-+
-+func matchesNodeClaimLabels(actual, expected map[string]string) bool {
-+	for key, value := range expected {
-+		if actual[key] != value {
-+			return false
-+		}
-+	}
-+	return true
-+}
-+
 +func requirement(key, value string) map[string]any {
 +	return map[string]any{"key": key, "operator": "In", "values": []any{value}}
 +}
 +
-+// podsPerNodeClaim returns how many pods with the given requests one NodeClaim holds: as many as fit in the
-+// fill fraction of the largest instance the requirements allow. It is 1 when the requirements do not bound
++// podsPerNodeClaim returns how many pods with the given requests one NodeClaim holds: as many as fit in the largest
++// instance the requirements allow, using all of its GPUs and the fill fraction of everything else. It is 1 when the requirements do not bound
 +// the instance size of a requested resource through the instance capacity labels.
 +func podsPerNodeClaim(perPod corev1.ResourceList, requirements []any, fillFraction float64, overhead corev1.ResourceList) int32 {
 +	pods := int64(math.MaxInt32)
@@ -1308,8 +1176,11 @@ index 000000000..c76ef06a1
 +			return 1
 +		}
 +		capacity := float64(units) * float64(capacityLabel.unit.MilliValue())
++		if name != gpuResource {
++			capacity *= fillFraction
++		}
 +		reserved := overhead[name]
-+		pods = min(pods, int64(math.Floor((fillFraction*capacity-float64(reserved.MilliValue()))/float64(q.MilliValue()))))
++		pods = min(pods, int64(math.Floor((capacity-float64(reserved.MilliValue()))/float64(q.MilliValue()))))
 +	}
 +	if pods == math.MaxInt32 {
 +		return 1
@@ -1403,59 +1274,94 @@ index 000000000..c76ef06a1
 +	return "", nil
 +}
 +
-+// releaseDisruptionHolds removes the do-not-disrupt annotation that the check set on a NodeClaim and its Node
-+// once the Node runs as many pods, other than DaemonSet pods, as the NodeClaim was sized for. It polls while
-+// a hold remains and records on the Workload when none does.
-+func (c *Controller) releaseDisruptionHolds(ctx context.Context, wl *kueue.Workload) (ctrl.Result, error) {
++// handOverNodeClaims hands over each NodeClaim of the Workload whose Node runs as many pods, other than DaemonSet
++// pods, as the NodeClaim was sized for, or that is older than handoverDeadline. It polls while some remain and
++// records on the Workload when none do.
++func (c *Controller) handOverNodeClaims(ctx context.Context, wl *kueue.Workload) (ctrl.Result, error) {
 +	attempt := wl.Annotations[ProvisionedAttemptAnnotation]
-+	if attempt == "" || wl.Annotations[HoldsReleasedAnnotation] == attempt {
++	if attempt == "" || wl.Annotations[HandedOverAnnotation] == attempt {
 +		return ctrl.Result{}, nil
 +	}
-+	workloadID := workloadClaimLabel(wl.Namespace, wl.Name, wl.UID)
-+	claims, err := c.listNodeClaims(ctx, wl.Namespace, workloadID)
++	claims, err := c.listNodeClaims(ctx, wl.Namespace, workloadClaimLabel(wl.Namespace, wl.Name, wl.UID))
 +	if err != nil {
 +		return ctrl.Result{}, err
 +	}
-+	held := 0
++	waiting := false
 +	for i := range claims {
 +		claim := &claims[i]
-+		if claim.GetLabels()[AttemptLabelKey] != attempt || claim.GetAnnotations()[DisruptionHoldAnnotation] != "true" {
++		if claim.GetLabels()[AttemptLabelKey] != attempt {
 +			continue
 +		}
-+		nodeName, _, _ := unstructured.NestedString(claim.Object, "status", "nodeName")
-+		bound, err := c.boundPods(ctx, nodeName)
-+		if err != nil {
++		// Karpenter deletes a NodeClaim that is not Registered by then.
++		if !conditionTrue(claim, conditionRegistered) || c.Clock.Since(claim.GetCreationTimestamp().Time) < handoverDeadline {
++			nodeName, _, _ := unstructured.NestedString(claim.Object, "status", "nodeName")
++			bound, err := c.boundPods(ctx, nodeName)
++			if err != nil {
++				return ctrl.Result{}, err
++			}
++			if bound < podsOf(claim) {
++				waiting = true
++				continue
++			}
++		}
++		if err := c.handOver(ctx, claim); err != nil {
 +			return ctrl.Result{}, err
 +		}
-+		want, err := strconv.Atoi(claim.GetAnnotations()[PodsAnnotation])
-+		if err != nil {
-+			want = 1
-+		}
-+		if bound < want {
-+			held++
-+			continue
-+		}
-+		release := client.RawPatch(types.MergePatchType, fmt.Appendf(nil, `{"metadata":{"annotations":{%q:null,%q:null}}}`,
-+			DoNotDisruptAnnotationKey, DisruptionHoldAnnotation))
-+		// Karpenter copies NodeClaim annotations to the Node when it registers, and reads them from the Node afterwards.
-+		if err := c.Patch(ctx, &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: nodeName}}, release); client.IgnoreNotFound(err) != nil {
-+			return ctrl.Result{}, err
-+		}
-+		if err := c.Patch(ctx, claim, release); client.IgnoreNotFound(err) != nil {
-+			return ctrl.Result{}, err
-+		}
-+		log.FromContext(ctx).V(3).Info("Released the disruption hold of a NodeClaim", "nodeClaim", claim.GetName(), "node", nodeName)
 +	}
-+	if held > 0 {
++	if waiting {
 +		return ctrl.Result{RequeueAfter: pollInterval}, nil
 +	}
 +	patch := client.MergeFrom(wl.DeepCopy())
-+	metav1.SetMetaDataAnnotation(&wl.ObjectMeta, HoldsReleasedAnnotation, attempt)
++	metav1.SetMetaDataAnnotation(&wl.ObjectMeta, HandedOverAnnotation, attempt)
 +	return ctrl.Result{}, client.IgnoreNotFound(c.Patch(ctx, wl, patch))
 +}
 +
-+// boundPods counts the running or pending Pods bound to the Node that no DaemonSet owns.
-+func (c *Controller) boundPods(ctx context.Context, nodeName string) (int, error) {
++// handOver gives the NodeClaim and its Node to Karpenter and the scheduler, which treat them like any other from
++// then on: it removes the claimed-by taint, the disruption hold, and last the labels by which the check finds it.
++func (c *Controller) handOver(ctx context.Context, claim *unstructured.Unstructured) error {
++	hold := map[string]any{}
++	if claim.GetAnnotations()[DisruptionHoldAnnotation] == "true" {
++		hold[DoNotDisruptAnnotationKey], hold[DisruptionHoldAnnotation] = nil, nil
++	}
++	nodeName, _, _ := unstructured.NestedString(claim.Object, "status", "nodeName")
++	if nodeName != "" {
++		node := &corev1.Node{}
++		if err := c.Get(ctx, types.NamespacedName{Name: nodeName}, node); client.IgnoreNotFound(err) != nil {
++			return err
++		} else if err == nil {
++			patch := client.MergeFromWithOptions(node.DeepCopy(), client.MergeFromWithOptimisticLock{})
++			node.Spec.Taints = slices.DeleteFunc(node.Spec.Taints, func(t corev1.Taint) bool { return t.Key == AntiTheftTaintKey })
++			// Karpenter copies NodeClaim annotations to the Node when it registers, and reads them from the Node afterwards.
++			for key := range hold {
++				delete(node.Annotations, key)
++			}
++			if err := c.Patch(ctx, node, patch); client.IgnoreNotFound(err) != nil {
++				return err
++			}
++		}
++	}
++	release, err := json.Marshal(map[string]any{"metadata": map[string]any{
++		"labels":      map[string]any{ManagedLabelKey: nil, WorkloadLabelKey: nil, WorkloadNamespaceLabelKey: nil, AttemptLabelKey: nil},
++		"annotations": hold,
++	}})
++	if err != nil {
++		return err
++	}
++	log.FromContext(ctx).V(3).Info("Handing over a NodeClaim", "nodeClaim", claim.GetName(), "node", nodeName)
++	return client.IgnoreNotFound(c.Patch(ctx, claim, client.RawPatch(types.MergePatchType, release)))
++}
++
++// podsOf returns how many pods the NodeClaim was sized for.
++func podsOf(claim *unstructured.Unstructured) int32 {
++	pods, err := strconv.ParseInt(claim.GetAnnotations()[PodsAnnotation], 10, 32)
++	if err != nil {
++		return 1
++	}
++	return int32(pods)
++}
++
++// boundPods counts the Pods, other than finished and terminating ones, bound to the Node that no DaemonSet owns.
++func (c *Controller) boundPods(ctx context.Context, nodeName string) (int32, error) {
 +	if nodeName == "" {
 +		return 0, nil
 +	}
@@ -1463,10 +1369,10 @@ index 000000000..c76ef06a1
 +	if err := c.APIReader.List(ctx, pods, client.MatchingFields{"spec.nodeName": nodeName}); err != nil {
 +		return 0, err
 +	}
-+	bound := 0
++	bound := int32(0)
 +	for _, pod := range pods.Items {
 +		owner := metav1.GetControllerOf(&pod)
-+		if pod.Status.Phase == corev1.PodSucceeded || pod.Status.Phase == corev1.PodFailed || (owner != nil && owner.Kind == "DaemonSet") {
++		if pod.DeletionTimestamp != nil || pod.Status.Phase == corev1.PodSucceeded || pod.Status.Phase == corev1.PodFailed || (owner != nil && owner.Kind == "DaemonSet") {
 +			continue
 +		}
 +		bound++
@@ -1510,14 +1416,17 @@ index 000000000..c76ef06a1
 +	return boundedClaimIdentity(name, identity)
 +}
 +
++// workloadTaintValue returns the value of the claimed-by taint. The slices of one job share it, so a pod may use
++// any Node that was bought for the job, whichever slice is current when it is created.
 +func workloadTaintValue(wl *kueue.Workload) string {
-+	if wl.UID != "" {
-+		return string(wl.UID)
++	if name := wl.Annotations[kueue.WorkloadSliceNameAnnotation]; name != "" {
++		sum := sha256.Sum256([]byte(wl.Namespace + "/" + name))
++		return fmt.Sprintf("%x", sum[:16])
 +	}
 +	return workloadClaimLabel(wl.Namespace, wl.Name, wl.UID)
 +}
 +
-+func podSetUpdatesForWorkload(wl *kueue.Workload, attempt string, guarded []string) []kueue.PodSetUpdate {
++func podSetUpdatesForWorkload(wl *kueue.Workload, guarded []string) []kueue.PodSetUpdate {
 +	taintValue := workloadTaintValue(wl)
 +	var updates []kueue.PodSetUpdate
 +	for _, psa := range wl.Status.Admission.PodSetAssignments {
@@ -1533,9 +1442,6 @@ index 000000000..c76ef06a1
 +		}
 +		updates = append(updates, kueue.PodSetUpdate{
 +			Name: psa.Name,
-+			NodeSelector: map[string]string{
-+				AttemptLabelKey: attempt,
-+			},
 +			Tolerations: []corev1.Toleration{
 +				{
 +					Key:      AntiTheftTaintKey,
@@ -2103,12 +2009,70 @@ index 000000000..268bf7f50
 +	}
 +	return nil, errors.New("no required node-affinity term matches the NodePool, assigned flavors, and node selectors")
 +}
-diff --git a/pkg/controller/admissionchecks/karpenter/provisioned.go b/pkg/controller/admissionchecks/karpenter/provisioned.go
+diff --git a/pkg/controller/elasticjobs/elastic_job_ungater.go b/pkg/controller/elasticjobs/elastic_job_ungater.go
+index 699c2cdaa..d1fb44aba 100644
+--- a/pkg/controller/elasticjobs/elastic_job_ungater.go
++++ b/pkg/controller/elasticjobs/elastic_job_ungater.go
+@@ -205,6 +205,7 @@ func (r *elasticJobUngater) Reconcile(ctx context.Context, req reconcile.Request
+ type podAdmissionUpdate struct {
+ 	annotations  map[string]string
+ 	nodeSelector map[string]string
++	tolerations  []corev1.Toleration
+ }
+ 
+ func admissionUpdateForPodSet(wl *kueue.Workload, podSetName kueue.PodSetReference) (podAdmissionUpdate, error) {
+@@ -238,6 +239,12 @@ func admissionUpdateForPodSet(wl *kueue.Workload, podSetName kueue.PodSetReferen
+ 				}
+ 				update.nodeSelector[key] = value
+ 			}
++			// A gated pod may gain tolerations. A Karpenter check publishes the
++			// claimed-by toleration of the nodes of the slice it provisioned, which
++			// the pod needs to land on them.
++			if features.Enabled(features.KarpenterAdmissionCheck) {
++				update.tolerations = append(update.tolerations, psUpdate.Tolerations...)
++			}
+ 		}
+ 	}
+ 	return update, nil
+@@ -273,15 +280,32 @@ func refreshPodAdmission(pod *corev1.Pod, update podAdmissionUpdate) (bool, erro
+ 		utilmaps.Copy(&pod.Annotations, update.annotations)
+ 		utilmaps.Copy(&pod.Spec.NodeSelector, update.nodeSelector)
+ 	}
++	if addTolerations(pod, update.tolerations) {
++		changed = true
++	}
+ 	return changed, nil
+ }
+ 
++// addTolerations adds the tolerations that the Pod does not have yet. The API
++// server accepts added tolerations on a gated Pod.
++func addTolerations(pod *corev1.Pod, tolerations []corev1.Toleration) bool {
++	changed := false
++	for _, toleration := range tolerations {
++		if !slices.ContainsFunc(pod.Spec.Tolerations, func(t corev1.Toleration) bool { return toleration.MatchToleration(&t) }) {
++			pod.Spec.Tolerations = append(pod.Spec.Tolerations, toleration)
++			changed = true
++		}
++	}
++	return changed
++}
++
+ // podsToUngate lists the slice's Pods once and returns the Pods to ungate plus the per-PodSet count
+ // of already-ungated non-terminal Pods (which consume quota). The caller feeds that count to
+ // releaseReclaimedQuota, so a reconcile lists the Pods only once.
+ func (r *elasticJobUngater) podsToUngate(ctx context.Context, wl *kueue.Workload) ([]*corev1.Pod, map[kueue.PodSetReference]int32, error) {
+ 	log := ctrl.LoggerFrom(ctx)
+ 	pods, err := workloadslicing.ListPodsForWorkloadSlice(ctx, r.client, wl.Namespace, workloadslicing.SliceName(wl))
++
+ 	if err != nil {
+ 		return nil, nil, fmt.Errorf("listing pods for workload slice: %w", err)
+ 	}
+diff --git a/pkg/controller/jobframework/karpenter_placement.go b/pkg/controller/jobframework/karpenter_placement.go
 new file mode 100644
-index 000000000..1568bf689
+index 000000000..5800c149a
 --- /dev/null
-+++ b/pkg/controller/admissionchecks/karpenter/provisioned.go
-@@ -0,0 +1,101 @@
++++ b/pkg/controller/jobframework/karpenter_placement.go
+@@ -0,0 +1,69 @@
 +/*
 +Copyright The Kubernetes Authors.
 +
@@ -2125,96 +2089,84 @@ index 000000000..1568bf689
 +limitations under the License.
 +*/
 +
-+// Preserve the identities and pod counts of immutable NodeClaims from an already provisioned reservation.
-+package karpenter
++// Defers Karpenter anti-theft placement to ungated pods so elastic job templates do not retain stale selectors.
++package jobframework
 +
 +import (
-+	"fmt"
-+	"strconv"
-+	"strings"
++	"slices"
 +
-+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
-+
++	corev1 "k8s.io/api/core/v1"
 +	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
 +	"sigs.k8s.io/kueue/pkg/constants"
++	"sigs.k8s.io/kueue/pkg/features"
++	"sigs.k8s.io/kueue/pkg/podset"
 +)
 +
-+// provisionedPodSetClaims retains immutable capacity across changes to placement, overhead, or packing.
-+func provisionedPodSetClaims(
-+	wl *kueue.Workload,
-+	attempt string,
-+	podSet kueue.PodSetReference,
-+	count int32,
-+	flavorLabels map[string]string,
-+	existing []unstructured.Unstructured,
-+) ([]*unstructured.Unstructured, string) {
-+	labels := map[string]string{
-+		ManagedLabelKey:           "kueue",
-+		WorkloadNamespaceLabelKey: wl.Namespace,
-+		WorkloadLabelKey:          workloadClaimLabel(wl.Namespace, wl.Name, wl.UID),
-+		AttemptLabelKey:           attempt,
-+		constants.PodSetLabel:     string(podSet),
-+		NodePoolLabelKey:          flavorLabels[NodePoolLabelKey],
++// A long-lived elastic template must not retain the first slice's claim selector
++// or toleration. The ungater already applies Ready PodSetUpdates to each pod.
++// Keep user-supplied placement and ordinary, ungated PodSets on their normal path.
++func deferKarpenterPlacementToPods(wl *kueue.Workload, info []podset.PodSetInfo) {
++	if !features.Enabled(features.KarpenterAdmissionCheck) {
++		return
 +	}
-+	var claims []*unstructured.Unstructured
-+	var pods int64
-+	for i := range existing {
-+		claim := &existing[i]
-+		actual := claim.GetLabels()
-+		if actual[AttemptLabelKey] != attempt || actual[constants.PodSetLabel] != string(podSet) {
++	for _, ps := range wl.Spec.PodSets {
++		if !slices.ContainsFunc(ps.Template.Spec.SchedulingGates, func(g corev1.PodSchedulingGate) bool { return g.Name == kueue.ElasticJobSchedulingGate }) {
 +			continue
 +		}
-+		expected := labels
-+		if actual[WorkloadLabelKey] == wl.Name && labels[WorkloadLabelKey] != wl.Name {
-+			expected = make(map[string]string, len(labels))
-+			for k, v := range labels {
-+				expected[k] = v
++		for i := range info {
++			if info[i].Name != ps.Name {
++				continue
 +			}
-+			expected[WorkloadLabelKey] = wl.Name
-+		}
-+		if !matchesNodeClaimLabels(actual, expected) {
-+			return nil, fmt.Sprintf("NodeClaim %s has inconsistent provisioned ownership or NodePool", claim.GetName())
-+		}
-+		n, err := strconv.ParseInt(claim.GetAnnotations()[PodsAnnotation], 10, 32)
-+		if err != nil || n <= 0 {
-+			return nil, fmt.Sprintf("NodeClaim %s has an invalid provisioned pod count", claim.GetName())
-+		}
-+		pods += n
-+		claims = append(claims, claim.DeepCopy())
-+	}
-+	if pods != int64(count) {
-+		return nil, fmt.Sprintf("pod set %s has %d provisioned pods, expected %d", podSet, pods, count)
-+	}
-+	ordered := make([]*unstructured.Unstructured, len(claims))
-+	for i := range ordered {
-+		suffix := fmt.Sprintf("%s-%d", podSet, i)
-+		for _, claim := range claims {
-+			var matches bool
-+			if ann := claim.GetAnnotations()[ClaimSuffixAnnotation]; ann != "" {
-+				matches = ann == suffix
-+			} else {
-+				matches = claim.GetName() == nodeClaimName(wl, attempt, suffix) ||
-+					claim.GetName() == legacyNodeClaimName(wl.Name, attempt, suffix) ||
-+					strings.HasSuffix(claim.GetName(), "-"+suffix)
-+			}
-+			if matches {
-+				if ordered[i] != nil {
-+					return nil, fmt.Sprintf("pod set %s has duplicate provisioned claim ordinal %d", podSet, i)
++			for _, check := range wl.Status.AdmissionChecks {
++				if check.State != kueue.CheckStateReady {
++					continue
 +				}
-+				ordered[i] = claim
++				for _, update := range check.PodSetUpdates {
++					if update.Name != ps.Name {
++						continue
++					}
++					// Workloads that an earlier release admitted also select the attempt.
++					if _, supplied := ps.Template.Spec.NodeSelector[constants.KarpenterAttemptLabel]; !supplied {
++						delete(info[i].NodeSelector, constants.KarpenterAttemptLabel)
++					}
++					info[i].Tolerations = slices.DeleteFunc(info[i].Tolerations, func(t corev1.Toleration) bool {
++						if t.Key != constants.KarpenterAntiTheftTaintKey {
++							return false
++						}
++						supplied := slices.ContainsFunc(ps.Template.Spec.Tolerations, func(user corev1.Toleration) bool { return t.MatchToleration(&user) })
++						injected := slices.ContainsFunc(update.Tolerations, func(added corev1.Toleration) bool { return t.MatchToleration(&added) })
++						return injected && !supplied
++					})
++				}
 +			}
 +		}
-+		if ordered[i] == nil {
-+			return nil, fmt.Sprintf("pod set %s is missing provisioned claim ordinal %d", podSet, i)
-+		}
 +	}
-+	return ordered, ""
 +}
+diff --git a/pkg/controller/jobframework/reconciler.go b/pkg/controller/jobframework/reconciler.go
+index 5989426e4..6ed35d2dc 100644
+--- a/pkg/controller/jobframework/reconciler.go
++++ b/pkg/controller/jobframework/reconciler.go
+@@ -2027,6 +2027,7 @@ func expectedRunningPodSets(ctx context.Context, c client.Client, wl *kueue.Work
+ 	infoMap := slices.ToRefMap(info, func(psi *podset.PodSetInfo) kueue.PodSetReference { return psi.Name })
+ 	runningPodSets := wl.Spec.DeepCopy().PodSets
+ 	canBePartiallyAdmitted := workload.CanBePartiallyAdmitted(wl)
++	deferKarpenterPlacementToPods(wl, info)
+ 	for i := range runningPodSets {
+ 		ps := &runningPodSets[i]
+ 		psi, found := infoMap[ps.Name]
+@@ -2144,6 +2145,7 @@ func (r *JobReconciler) startJob(ctx context.Context, job GenericJob, object cli
+ 	if err != nil {
+ 		return err
+ 	}
++	deferKarpenterPlacementToPods(wl, info)
+ 	if workloadslicing.IsEnabledForProvisioningRequests(wl) {
+ 		if err := deferAdmissionCheckNodeSelectorsToPods(ctx, r.client, wl, info); err != nil {
+ 			return err
 diff --git a/pkg/features/kube_features.go b/pkg/features/kube_features.go
-index fdf0bd9bb..6f4721bda 100644
+index b7ba37853..fb56525cb 100644
 --- a/pkg/features/kube_features.go
 +++ b/pkg/features/kube_features.go
-@@ -1132,6 +1132,8 @@ const (
+@@ -1141,6 +1141,8 @@ const (
  	// names it. Disable this gate to leave such objects to the reconcile retry,
  	// which can take up to about 17 minutes.
  	JobsWatchWorkloadPriorityClasses featuregate.Feature = "JobsWatchWorkloadPriorityClasses"
@@ -2223,7 +2175,7 @@ index fdf0bd9bb..6f4721bda 100644
  )
  
  func init() {
-@@ -1586,6 +1588,10 @@ var defaultVersionedFeatureGates = map[featuregate.Feature]featuregate.Versioned
+@@ -1599,6 +1601,10 @@ var defaultVersionedFeatureGates = map[featuregate.Feature]featuregate.Versioned
  		{Version: version.MustParse("0.20"), Default: true, PreRelease: featuregate.Beta},
  	},
  
@@ -2290,10 +2242,10 @@ index fe4cff00e..13ba793f0 100644
  	cq := newClusterQueueImpl(ctx, nil, defaultOrdering, testingclock.NewFakeClock(time.Now()))
 diff --git a/pkg/controller/admissionchecks/karpenter/controller_test.go b/pkg/controller/admissionchecks/karpenter/controller_test.go
 new file mode 100644
-index 000000000..3b0389648
+index 000000000..50d43d5d9
 --- /dev/null
 +++ b/pkg/controller/admissionchecks/karpenter/controller_test.go
-@@ -0,0 +1,1513 @@
+@@ -0,0 +1,1171 @@
 +// Tests for the Karpenter AdmissionCheck: the feature gate, NodeClaims built from the NodePool and sized for packed pods,
 +// readiness, failures, flavor exclusion and its expiry, disruption holds, and NodeClaim cleanup.
 +package karpenter
@@ -2591,11 +2543,8 @@ index 000000000..3b0389648
 +	if diff := cmp.Diff([]corev1.Toleration{wantToleration}, updates[0].Tolerations); diff != "" {
 +		t.Errorf("tolerations (-want +got):\n%s", diff)
 +	}
-+	wantNodeSelector := map[string]string{
-+		AttemptLabelKey: attemptID(f.workload(), reservedAt),
-+	}
-+	if diff := cmp.Diff(wantNodeSelector, updates[0].NodeSelector); diff != "" {
-+		t.Errorf("nodeSelector (-want +got):\n%s", diff)
++	if len(updates[0].NodeSelector) != 0 {
++		t.Errorf("nodeSelector = %v, want none: a restarted pod may use any Node of the job", updates[0].NodeSelector)
 +	}
 +}
 +
@@ -2933,7 +2882,7 @@ index 000000000..3b0389648
 +		claim("stale-attempt", ns, wlName, "stale", old),
 +		claim("gone-workload", ns, "gone", "x", old),
 +		claim("young", ns, "gone", "x", metav1.NewTime(reservedAt)),
-+		claim("legacy", "", "gone", "", old),
++		claim("unbounded", "", "gone", "", old),
 +	)
 +	if err := f.ctrl.Sweep(f.ctx); err != nil {
 +		t.Fatalf("Sweep: %v", err)
@@ -2942,7 +2891,7 @@ index 000000000..3b0389648
 +	for _, c := range f.claims() {
 +		got = append(got, c.GetName())
 +	}
-+	if diff := cmp.Diff([]string{"current", "legacy", "young"}, got); diff != "" {
++	if diff := cmp.Diff([]string{"current", "unbounded", "young"}, got); diff != "" {
 +		t.Errorf("NodeClaims after sweep (-want +got):\n%s", diff)
 +	}
 +}
@@ -3093,9 +3042,18 @@ index 000000000..3b0389648
 +		},
 +		"gpus bound": {
 +			requests:     corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("1"), "nvidia.com/gpu": resource.MustParse("1")},
++			requirements: []any{cpu("96"), gpus}, fraction: 0.5, want: 8,
++		},
++		"cpu of gpu pods bounds": {
++			requests:     corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("12"), gpuResource: resource.MustParse("1")},
 +			requirements: []any{cpu("96"), gpus}, fraction: 0.5, want: 4,
 +		},
-+		"resource without capacity label": {
++		"local disk bounds": {
++			requests:     corev1.ResourceList{corev1.ResourceEphemeralStorage: resource.MustParse("100G")},
++			requirements: []any{map[string]any{"key": "karpenter.k8s.aws/instance-local-nvme", "operator": "In", "values": []any{"8000"}}},
++			fraction:     0.5, want: 40,
++		},
++		"resource whose capacity the requirements do not state": {
 +			requests:     corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("1"), corev1.ResourceEphemeralStorage: resource.MustParse("1Gi")},
 +			requirements: []any{cpu("96")}, fraction: 0.5, want: 1,
 +		},
@@ -3212,7 +3170,7 @@ index 000000000..3b0389648
 +	}
 +}
 +
-+func TestReleasesDisruptionHoldOncePodsAreBound(t *testing.T) {
++func TestHandsOverNodeClaimsOncePodsAreBound(t *testing.T) {
 +	f := newFixture(t, reservedWorkload("karpenter-a").Obj(), nil)
 +	f.reconcile()
 +	claims := f.claims()
@@ -3222,7 +3180,8 @@ index 000000000..3b0389648
 +			t.Fatal(err)
 +		}
 +		f.setCondition(&claims[i], conditionLaunched)
-+		node := &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: nodeName, Annotations: map[string]string{DoNotDisruptAnnotationKey: "true"}}}
++		node := &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: nodeName, Annotations: map[string]string{DoNotDisruptAnnotationKey: "true"}},
++			Spec: corev1.NodeSpec{Taints: []corev1.Taint{{Key: AntiTheftTaintKey, Value: "uid", Effect: corev1.TaintEffectNoSchedule}, {Key: "nvidia.com/gpu", Effect: corev1.TaintEffectNoSchedule}}}}
 +		if err := f.c.Create(f.ctx, node); err != nil {
 +			t.Fatal(err)
 +		}
@@ -3252,8 +3211,9 @@ index 000000000..3b0389648
 +			}
 +			_, claimHeld := claim.GetAnnotations()[DoNotDisruptAnnotationKey]
 +			_, nodeHeld := node.Annotations[DoNotDisruptAnnotationKey]
-+			if claimHeld != nodeHeld {
-+				t.Errorf("NodeClaim %s held=%t but its Node held=%t", claim.GetName(), claimHeld, nodeHeld)
++			_, labeled := claim.GetLabels()[WorkloadLabelKey]
++			if tainted := len(node.Spec.Taints) == 2; claimHeld != nodeHeld || claimHeld != tainted || claimHeld != labeled {
++				t.Errorf("NodeClaim %s held=%t labeled=%t but its Node held=%t tainted=%t", claim.GetName(), claimHeld, labeled, nodeHeld, tainted)
 +			}
 +			if claimHeld {
 +				names = append(names, node.Name)
@@ -3274,8 +3234,8 @@ index 000000000..3b0389648
 +	if got := held(); len(got) != 0 {
 +		t.Errorf("held nodes = %v, want none", got)
 +	}
-+	if got := f.workload().Annotations[HoldsReleasedAnnotation]; got != attemptID(f.workload(), reservedAt) {
-+		t.Errorf("holds released annotation = %q, want the attempt", got)
++	if got := f.workload().Annotations[HandedOverAnnotation]; got != attemptID(f.workload(), reservedAt) {
++		t.Errorf("handed over annotation = %q, want the attempt", got)
 +	}
 +}
 +
@@ -3296,18 +3256,18 @@ index 000000000..3b0389648
 +			if errors := validation.IsValidLabelValue(got); len(errors) != 0 {
 +				t.Fatalf("name cannot be used as a label: %v", errors)
 +			}
-+			legacy := legacyNodeClaimName(wl.Name, "0123456789", tc.suffix)
-+			if (got == legacy) != tc.unchanged {
-+				t.Errorf("name=%q legacy=%q unchanged=%t", got, legacy, tc.unchanged)
++			unbounded := fmt.Sprintf("%s-%s-%s", wl.Name, "0123456789", tc.suffix)
++			if (got == unbounded) != tc.unchanged {
++				t.Errorf("name=%q unbounded=%q unchanged=%t", got, unbounded, tc.unchanged)
 +			}
 +			if !tc.unchanged {
-+				meta := metav1.ObjectMeta{Name: legacy}
++				meta := metav1.ObjectMeta{Name: unbounded}
 +				if errors := apivalidation.ValidateObjectMeta(&meta, false, apivalidation.NameIsDNSSubdomain, field.NewPath("metadata")); len(errors) != 0 {
-+					t.Fatalf("legacy name itself should be valid: %v", errors)
++					t.Fatalf("unbounded name itself should be valid: %v", errors)
 +				}
-+				meta.Labels = map[string]string{"provider.example.com/claim-name": legacy}
++				meta.Labels = map[string]string{"provider.example.com/claim-name": unbounded}
 +				if errors := apivalidation.ValidateObjectMeta(&meta, false, apivalidation.NameIsDNSSubdomain, field.NewPath("metadata")); len(errors) == 0 {
-+					t.Fatal("legacy provider label unexpectedly passed API validation")
++					t.Fatal("unbounded provider label unexpectedly passed API validation")
 +				}
 +			}
 +			labels := claim.GetLabels()
@@ -3351,88 +3311,6 @@ index 000000000..3b0389648
 +		if errors := validation.IsValidLabelValue(got); len(errors) != 0 {
 +			t.Errorf("%s: %v", name, errors)
 +		}
-+	}
-+}
-+
-+func TestAdoptsAlreadyProvisionedLegacyNodeClaim(t *testing.T) {
-+	for name, mutate := range map[string]func(*unstructured.Unstructured, *kueue.Workload){
-+		"matching registered claim": func(*unstructured.Unstructured, *kueue.Workload) {},
-+		"unrelated claim name":      func(nc *unstructured.Unstructured, _ *kueue.Workload) { nc.SetName(nc.GetName() + "-other") },
-+		"unrelated attempt": func(nc *unstructured.Unstructured, _ *kueue.Workload) {
-+			labels := nc.GetLabels()
-+			labels[AttemptLabelKey] = "another"
-+			nc.SetLabels(labels)
-+		},
-+		"unrelated workload": func(nc *unstructured.Unstructured, _ *kueue.Workload) {
-+			labels := nc.GetLabels()
-+			labels[WorkloadLabelKey] = "another"
-+			nc.SetLabels(labels)
-+		},
-+		"unrelated namespace": func(nc *unstructured.Unstructured, _ *kueue.Workload) {
-+			labels := nc.GetLabels()
-+			labels[WorkloadNamespaceLabelKey] = "another"
-+			nc.SetLabels(labels)
-+		},
-+		"unrelated pod set": func(nc *unstructured.Unstructured, _ *kueue.Workload) {
-+			labels := nc.GetLabels()
-+			labels[constants.PodSetLabel] = "another"
-+			nc.SetLabels(labels)
-+		},
-+		"unrelated pool": func(nc *unstructured.Unstructured, _ *kueue.Workload) {
-+			labels := nc.GetLabels()
-+			labels[NodePoolLabelKey] = "another"
-+			nc.SetLabels(labels)
-+		},
-+		"not already provisioned": func(_ *unstructured.Unstructured, wl *kueue.Workload) {
-+			delete(wl.Annotations, ProvisionedAttemptAnnotation)
-+		},
-+	} {
-+		t.Run(name, func(t *testing.T) {
-+			wl := reservedWorkload("karpenter-a").Obj()
-+			wl.Name = strings.Repeat("a", 46)
-+			attempt := attemptID(wl, reservedAt)
-+			wl.Annotations = map[string]string{ProvisionedAttemptAnnotation: attempt}
-+			f := newFixture(t, wl, nil)
-+			f.wlKey.Name = wl.Name
-+			cfg, err := parseConfig(&kueue.AdmissionCheck{})
-+			if err != nil {
-+				t.Fatal(err)
-+			}
-+			expected, problem, err := f.ctrl.desiredNodeClaims(f.ctx, wl, attempt, cfg, []string{"karpenter-a"}, nil)
-+			if err != nil || problem != "" || len(expected) != 2 {
-+				t.Fatalf("desired claims: %d %q %v", len(expected), problem, err)
-+			}
-+			legacyNames := map[string]bool{}
-+			for i, claim := range expected {
-+				claim.SetName(legacyNodeClaimName(wl.Name, attempt, fmt.Sprintf("%s-%d", kueue.DefaultPodSetName, i)))
-+				legacyNames[claim.GetName()] = true
-+				mutate(claim, wl)
-+				if err := f.c.Create(f.ctx, claim); err != nil {
-+					t.Fatal(err)
-+				}
-+				f.setCondition(claim, conditionRegistered)
-+				f.setCondition(claim, conditionLaunched)
-+			}
-+			if err := f.c.Update(f.ctx, wl); err != nil {
-+				t.Fatal(err)
-+			}
-+			f.reconcile()
-+			matching := name == "matching registered claim"
-+			if got := f.check().State; (got == kueue.CheckStateReady) != matching {
-+				t.Fatalf("check=%s, matching=%t", got, matching)
-+			}
-+			if matching {
-+				claims := f.claims()
-+				if len(claims) != 2 {
-+					t.Fatalf("got %d claims after adoption", len(claims))
-+				}
-+				for _, claim := range claims {
-+					if !legacyNames[claim.GetName()] {
-+						t.Errorf("created replacement %s", claim.GetName())
-+					}
-+				}
-+			}
-+		})
 +	}
 +}
 +
@@ -3513,274 +3391,6 @@ index 000000000..3b0389648
 +	}
 +}
 +
-+func TestScaleUpSliceAdoptsClaimsAndReconciles(t *testing.T) {
-+	sliceName := "my-slice"
-+	prevWlName := "slice-0-with-a-very-long-name-exceeding-the-sixty-three-character-bound"
-+	succWlName := "slice-1-with-a-very-long-name-exceeding-the-sixty-three-character-bound"
-+
-+	prevWl := utiltestingapi.MakeWorkload(prevWlName, ns).
-+		UID("uid-prev").
-+		Queue("lq").
-+		Annotation(kueue.WorkloadSliceNameAnnotation, sliceName).
-+		PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 1).Request(corev1.ResourceCPU, "1").Obj()).
-+		ReserveQuotaAt(utiltestingapi.MakeAdmission("cq").PodSets(
-+			utiltestingapi.MakePodSetAssignment(kueue.DefaultPodSetName).Flavor(corev1.ResourceCPU, "karpenter-a").Count(1).Obj(),
-+		).Obj(), reservedAt).
-+		AdmittedAt(true, reservedAt).
-+		Condition(metav1.Condition{
-+			Type:               kueue.WorkloadFinished,
-+			Status:             metav1.ConditionTrue,
-+			Reason:             kueue.WorkloadSliceReplaced,
-+			LastTransitionTime: metav1.NewTime(reservedAt),
-+		}).
-+		Obj()
-+
-+	// Predecessor created claim for main-0
-+	prevClaim := (&nodeClaimTemplate{}).nodeClaim(prevWl, "prev-attempt", "main-0", 1, nil, nil)
-+	prevLabels := prevClaim.GetLabels()
-+	prevLabels[constants.PodSetLabel] = string(kueue.DefaultPodSetName)
-+	prevLabels[AttemptLabelKey] = "prev-attempt"
-+	prevLabels[NodePoolLabelKey] = "pool-a"
-+	prevLabels[ManagedLabelKey] = "kueue"
-+	prevClaim.SetLabels(prevLabels)
-+
-+	succWl := utiltestingapi.MakeWorkload(succWlName, ns).
-+		UID("uid-succ").
-+		Queue("lq").
-+		Annotation(kueue.WorkloadSliceNameAnnotation, sliceName).
-+		PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 2).Request(corev1.ResourceCPU, "1").Obj()).
-+		ReserveQuotaAt(utiltestingapi.MakeAdmission("cq").PodSets(
-+			utiltestingapi.MakePodSetAssignment(kueue.DefaultPodSetName).Flavor(corev1.ResourceCPU, "karpenter-a").Count(2).Obj(),
-+		).Obj(), reservedAt).
-+		AdmissionCheck(kueue.AdmissionCheckState{Name: checkRef, State: kueue.CheckStatePending, LastTransitionTime: metav1.NewTime(reservedAt)}).
-+		Obj()
-+
-+	f := newFixture(t, succWl, nil, prevWl, prevClaim)
-+	f.wlKey = types.NamespacedName{Namespace: ns, Name: succWlName}
-+
-+	// First reconcile: adopts prev claim, creates delta claim (main-1), sets ProvisionedAttemptAnnotation
-+	f.reconcile()
-+
-+	claims := f.claims()
-+	if len(claims) != 2 {
-+		t.Fatalf("got %d NodeClaims after first reconcile, want 2 (1 adopted + 1 delta)", len(claims))
-+	}
-+
-+	attempt := attemptID(f.workload(), reservedAt)
-+	for _, c := range claims {
-+		if c.GetLabels()[AttemptLabelKey] != attempt {
-+			t.Errorf("claim %s has attempt %s, want %s", c.GetName(), c.GetLabels()[AttemptLabelKey], attempt)
-+		}
-+	}
-+
-+	// Second reconcile: ProvisionedAttemptAnnotation is set, must validate existing + adopted claims successfully
-+	f.reconcile()
-+
-+	claims = f.claims()
-+	if len(claims) != 2 {
-+		t.Fatalf("got %d NodeClaims after second reconcile, want 2 kept", len(claims))
-+	}
-+	if got := f.check().State; got != kueue.CheckStatePending {
-+		t.Fatalf("check state = %s, want Pending", got)
-+	}
-+
-+	// Set both claims to Launched
-+	for i := range claims {
-+		f.setCondition(&claims[i], conditionLaunched)
-+	}
-+	f.reconcile()
-+
-+	if got := f.check().State; got != kueue.CheckStateReady {
-+		t.Errorf("check state = %s, want Ready after both Launched", got)
-+	}
-+}
-+
-+func TestScaleUpSliceFailureRestoresAdoptedClaims(t *testing.T) {
-+	sliceName := "my-slice-fail"
-+	prevWlName := "slice-0-prev"
-+	succWlName := "slice-1-succ"
-+
-+	prevWl := utiltestingapi.MakeWorkload(prevWlName, ns).
-+		UID("uid-prev").
-+		Queue("lq").
-+		Annotation(kueue.WorkloadSliceNameAnnotation, sliceName).
-+		PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 1).Request(corev1.ResourceCPU, "1").Obj()).
-+		ReserveQuotaAt(utiltestingapi.MakeAdmission("cq").PodSets(
-+			utiltestingapi.MakePodSetAssignment(kueue.DefaultPodSetName).Flavor(corev1.ResourceCPU, "karpenter-a").Count(1).Obj(),
-+		).Obj(), reservedAt).
-+		AdmittedAt(true, reservedAt).
-+		Condition(metav1.Condition{
-+			Type:               kueue.WorkloadFinished,
-+			Status:             metav1.ConditionTrue,
-+			Reason:             kueue.WorkloadSliceReplaced,
-+			LastTransitionTime: metav1.NewTime(reservedAt),
-+		}).
-+		Obj()
-+
-+	prevClaim := (&nodeClaimTemplate{}).nodeClaim(prevWl, "prev-attempt", "main-0", 1, nil, nil)
-+	prevLabels := prevClaim.GetLabels()
-+	prevLabels[constants.PodSetLabel] = string(kueue.DefaultPodSetName)
-+	prevLabels[AttemptLabelKey] = "prev-attempt"
-+	prevLabels[NodePoolLabelKey] = "pool-a"
-+	prevLabels[ManagedLabelKey] = "kueue"
-+	prevClaim.SetLabels(prevLabels)
-+
-+	succWl := utiltestingapi.MakeWorkload(succWlName, ns).
-+		UID("uid-succ").
-+		Queue("lq").
-+		Annotation(kueue.WorkloadSliceNameAnnotation, sliceName).
-+		PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 2).Request(corev1.ResourceCPU, "1").Obj()).
-+		ReserveQuotaAt(utiltestingapi.MakeAdmission("cq").PodSets(
-+			utiltestingapi.MakePodSetAssignment(kueue.DefaultPodSetName).Flavor(corev1.ResourceCPU, "karpenter-a").Count(2).Obj(),
-+		).Obj(), reservedAt).
-+		AdmissionCheck(kueue.AdmissionCheckState{Name: checkRef, State: kueue.CheckStatePending, LastTransitionTime: metav1.NewTime(reservedAt)}).
-+		Obj()
-+
-+	f := newFixture(t, succWl, nil, prevWl, prevClaim)
-+	f.wlKey = types.NamespacedName{Namespace: ns, Name: succWlName}
-+
-+	// First reconcile: adopts prev claim, creates delta claim
-+	f.reconcile()
-+	if len(f.claims()) != 2 {
-+		t.Fatalf("got %d claims after first reconcile, want 2", len(f.claims()))
-+	}
-+
-+	// Second reconcile: simulate launch timeout failure
-+	f.clk.Step(6 * time.Minute)
-+	f.reconcile()
-+
-+	if got := f.check().State; got != kueue.CheckStateRetry {
-+		t.Fatalf("check state = %s, want Retry on timeout", got)
-+	}
-+
-+	// Verify predecessor claim still exists and its labels are restored back to predecessor
-+	claims := f.claims()
-+	if len(claims) != 1 {
-+		t.Fatalf("got %d claims after failure, want 1 restored predecessor claim", len(claims))
-+	}
-+	restored := &claims[0]
-+	if got := restored.GetLabels()[WorkloadLabelKey]; got != workloadClaimLabel(prevWl.Namespace, prevWl.Name, prevWl.UID) {
-+		t.Errorf("restored claim workload label = %s, want %s", got, workloadClaimLabel(prevWl.Namespace, prevWl.Name, prevWl.UID))
-+	}
-+	if got := restored.GetAnnotations()[WorkloadAnnotation]; got != prevWl.Name {
-+		t.Errorf("restored claim workload annotation = %s, want %s", got, prevWl.Name)
-+	}
-+}
-+
-+func TestScaleUpSliceWaitsForPredecessorFinished(t *testing.T) {
-+	sliceName := "my-slice-wait"
-+	prevWlName := "slice-0-unreplaced"
-+	succWlName := "slice-1-succ"
-+
-+	// Predecessor is NOT finished with WorkloadSliceReplaced yet
-+	prevWl := utiltestingapi.MakeWorkload(prevWlName, ns).
-+		UID("uid-prev").
-+		Queue("lq").
-+		Annotation(kueue.WorkloadSliceNameAnnotation, sliceName).
-+		PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 1).Request(corev1.ResourceCPU, "1").Obj()).
-+		ReserveQuotaAt(utiltestingapi.MakeAdmission("cq").PodSets(
-+			utiltestingapi.MakePodSetAssignment(kueue.DefaultPodSetName).Flavor(corev1.ResourceCPU, "karpenter-a").Count(1).Obj(),
-+		).Obj(), reservedAt).
-+		AdmittedAt(true, reservedAt).
-+		Obj()
-+
-+	succWl := utiltestingapi.MakeWorkload(succWlName, ns).
-+		UID("uid-succ").
-+		Queue("lq").
-+		Annotation(kueue.WorkloadSliceNameAnnotation, sliceName).
-+		PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 2).Request(corev1.ResourceCPU, "1").Obj()).
-+		ReserveQuotaAt(utiltestingapi.MakeAdmission("cq").PodSets(
-+			utiltestingapi.MakePodSetAssignment(kueue.DefaultPodSetName).Flavor(corev1.ResourceCPU, "karpenter-a").Count(2).Obj(),
-+		).Obj(), reservedAt).
-+		AdmissionCheck(kueue.AdmissionCheckState{Name: checkRef, State: kueue.CheckStatePending, LastTransitionTime: metav1.NewTime(reservedAt)}).
-+		Obj()
-+
-+	f := newFixture(t, succWl, nil, prevWl)
-+	f.wlKey = types.NamespacedName{Namespace: ns, Name: succWlName}
-+
-+	res := f.reconcile()
-+	if res.RequeueAfter != 100*time.Millisecond {
-+		t.Errorf("RequeueAfter = %v, want 100ms waiting for predecessor replaced status", res.RequeueAfter)
-+	}
-+}
-+
-+func TestRegrowSliceAfterPartialPreemptionAdoptsOnlyRemainingClaims(t *testing.T) {
-+	sliceName := "partial-preempt-slice"
-+	prevWlName := "slice-prev"
-+	succWlName := "slice-succ"
-+
-+	prevWl := utiltestingapi.MakeWorkload(prevWlName, ns).
-+		UID("uid-prev").
-+		Queue("lq").
-+		Annotation(kueue.WorkloadSliceNameAnnotation, sliceName).
-+		PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 4).Request(corev1.ResourceCPU, "1").Obj()).
-+		ReserveQuotaAt(utiltestingapi.MakeAdmission("cq").PodSets(
-+			utiltestingapi.MakePodSetAssignment(kueue.DefaultPodSetName).Flavor(corev1.ResourceCPU, "karpenter-a").Count(4).Obj(),
-+		).Obj(), reservedAt).
-+		AdmittedAt(true, reservedAt).
-+		ReclaimablePods(kueue.ReclaimablePod{Name: kueue.DefaultPodSetName, Count: 3}).
-+		Condition(metav1.Condition{
-+			Type:               kueue.WorkloadFinished,
-+			Status:             metav1.ConditionTrue,
-+			Reason:             kueue.WorkloadSliceReplaced,
-+			LastTransitionTime: metav1.NewTime(reservedAt),
-+		}).
-+		Obj()
-+
-+	var prevClaims []client.Object
-+	for i := 0; i < 4; i++ {
-+		claim := (&nodeClaimTemplate{}).nodeClaim(prevWl, "prev-attempt", fmt.Sprintf("main-%d", i), 1, nil, nil)
-+		labels := claim.GetLabels()
-+		labels[constants.PodSetLabel] = string(kueue.DefaultPodSetName)
-+		labels[AttemptLabelKey] = "prev-attempt"
-+		labels[NodePoolLabelKey] = "pool-a"
-+		labels[ManagedLabelKey] = "kueue"
-+		claim.SetLabels(labels)
-+		prevClaims = append(prevClaims, claim)
-+	}
-+
-+	succWl := utiltestingapi.MakeWorkload(succWlName, ns).
-+		UID("uid-succ").
-+		Queue("lq").
-+		Annotation(kueue.WorkloadSliceNameAnnotation, sliceName).
-+		PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 4).Request(corev1.ResourceCPU, "1").Obj()).
-+		ReserveQuotaAt(utiltestingapi.MakeAdmission("cq").PodSets(
-+			utiltestingapi.MakePodSetAssignment(kueue.DefaultPodSetName).Flavor(corev1.ResourceCPU, "karpenter-a").Count(4).Obj(),
-+		).Obj(), reservedAt).
-+		AdmissionCheck(kueue.AdmissionCheckState{Name: checkRef, State: kueue.CheckStatePending, LastTransitionTime: metav1.NewTime(reservedAt)}).
-+		Obj()
-+
-+	objs := append([]client.Object{prevWl}, prevClaims...)
-+	f := newFixture(t, succWl, nil, objs...)
-+	f.wlKey = types.NamespacedName{Namespace: ns, Name: succWlName}
-+
-+	f.reconcile()
-+
-+	claims := f.claims()
-+	if len(claims) != 4 {
-+		t.Fatalf("got %d NodeClaims after first reconcile, want 4 (1 adopted + 3 delta)", len(claims))
-+	}
-+
-+	f.reconcile()
-+
-+	claims = f.claims()
-+	if len(claims) != 4 {
-+		t.Fatalf("got %d NodeClaims after second reconcile, want 4 kept", len(claims))
-+	}
-+	if got := f.check().State; got != kueue.CheckStatePending {
-+		t.Fatalf("check state = %s, want Pending", got)
-+	}
-+
-+	for i := range claims {
-+		f.setCondition(&claims[i], conditionLaunched)
-+	}
-+	f.reconcile()
-+
-+	if got := f.check().State; got != kueue.CheckStateReady {
-+		t.Errorf("check state = %s, want Ready after all Launched", got)
-+	}
-+}
-+
 +func TestDeleteNodeClaimsWithLongWorkloadName(t *testing.T) {
 +	longWlName := "pod-coder-7ab00940-fa22-4f60-be53-77d1b284c806-769c668b46-k8njl-ec579"
 +	wl := utiltestingapi.MakeWorkload(longWlName, ns).
@@ -3805,6 +3415,382 @@ index 000000000..3b0389648
 +	claims := f.claims()
 +	if len(claims) != 0 {
 +		t.Errorf("got %d NodeClaims remaining after deletion reconcile, want 0", len(claims))
++	}
++}
+diff --git a/pkg/controller/admissionchecks/karpenter/growth_test.go b/pkg/controller/admissionchecks/karpenter/growth_test.go
+new file mode 100644
+index 000000000..7c11d06ca
+--- /dev/null
++++ b/pkg/controller/admissionchecks/karpenter/growth_test.go
+@@ -0,0 +1,370 @@
++/*
++Copyright The Kubernetes Authors.
++
++Licensed under the Apache License, Version 2.0 (the "License");
++you may not use this file except in compliance with the License.
++You may obtain a copy of the License at
++
++    http://www.apache.org/licenses/LICENSE-2.0
++
++Unless required by applicable law or agreed to in writing, software
++distributed under the License is distributed on an "AS IS" BASIS,
++WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++See the License for the specific language governing permissions and
++limitations under the License.
++*/
++
++// Growth of an elastic job: a slice buys NodeClaims only for the pods that the slice it replaces does not run.
++package karpenter
++
++import (
++	"fmt"
++	"testing"
++	"time"
++
++	"github.com/google/go-cmp/cmp"
++	corev1 "k8s.io/api/core/v1"
++	apimeta "k8s.io/apimachinery/pkg/api/meta"
++	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
++	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
++	"k8s.io/apimachinery/pkg/types"
++	"k8s.io/utils/ptr"
++	"sigs.k8s.io/controller-runtime/pkg/client"
++
++	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
++	"sigs.k8s.io/kueue/pkg/constants"
++	utiltestingapi "sigs.k8s.io/kueue/pkg/util/testing/v1beta2"
++)
++
++func sliceOf(name string, count int32) *utiltestingapi.WorkloadWrapper {
++	return utiltestingapi.MakeWorkload(name, ns).UID(types.UID("uid-"+name)).Queue("lq").
++		Annotation(kueue.WorkloadSliceNameAnnotation, "first").
++		PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, int(count)).Request(corev1.ResourceCPU, "1").Obj()).
++		ReserveQuotaAt(utiltestingapi.MakeAdmission("cq").PodSets(
++			utiltestingapi.MakePodSetAssignment(kueue.DefaultPodSetName).Flavor(corev1.ResourceCPU, "karpenter-a").Count(count).Obj(),
++		).Obj(), reservedAt)
++}
++
++// growingFixture returns a fixture of a job that runs oldCount pods, one on each of its oldCount Nodes, and whose
++// replacement slice reserved quota for newCount pods.
++func growingFixture(t *testing.T, oldCount, newCount int32, oldFinished bool) *fixture {
++	t.Helper()
++	old := sliceOf("first", oldCount).Creation(reservedAt.Add(-time.Hour)).AdmittedAt(true, reservedAt.Add(-time.Hour))
++	if oldFinished {
++		old = old.Condition(metav1.Condition{Type: kueue.WorkloadFinished, Status: metav1.ConditionTrue, Reason: kueue.WorkloadSliceReplaced})
++	}
++	growth := sliceOf("second", newCount).Creation(reservedAt).
++		AdmissionCheck(kueue.AdmissionCheckState{Name: checkRef, State: kueue.CheckStatePending, LastTransitionTime: metav1.NewTime(reservedAt)}).Obj()
++	objs := []client.Object{old.Obj()}
++	for i := range oldCount {
++		claim := (&nodeClaimTemplate{}).nodeClaim(old.Obj(), "first-attempt", fmt.Sprintf("main-%d", i), 1, nil, nil)
++		claim.SetLabels(map[string]string{
++			ManagedLabelKey: "kueue", WorkloadLabelKey: "uid-first", WorkloadNamespaceLabelKey: ns,
++			AttemptLabelKey: "first-attempt", constants.PodSetLabel: string(kueue.DefaultPodSetName),
++		})
++		if err := unstructured.SetNestedField(claim.Object, fmt.Sprintf("old-node-%d", i), "status", "nodeName"); err != nil {
++			t.Fatal(err)
++		}
++		objs = append(objs, claim)
++	}
++	f := newFixture(t, growth, nil, objs...)
++	f.wlKey = types.NamespacedName{Namespace: ns, Name: "second"}
++	return f
++}
++
++// claimsOf returns the NodeClaims labeled with the slice of the given UID.
++func (f *fixture) claimsOf(uid string) []unstructured.Unstructured {
++	f.t.Helper()
++	var claims []unstructured.Unstructured
++	for _, claim := range f.claims() {
++		if claim.GetLabels()[WorkloadLabelKey] == uid {
++			claims = append(claims, claim)
++		}
++	}
++	return claims
++}
++
++// register makes the NodeClaims Launched and Registered, each with a tainted Node.
++func (f *fixture) register(claims []unstructured.Unstructured) {
++	f.t.Helper()
++	for i := range claims {
++		node := claims[i].GetName()
++		claims[i].SetCreationTimestamp(metav1.NewTime(f.clk.Now())) // the fake client sets none
++		if err := unstructured.SetNestedField(claims[i].Object, node, "status", "nodeName"); err != nil {
++			f.t.Fatal(err)
++		}
++		f.setCondition(&claims[i], conditionLaunched)
++		f.setCondition(&claims[i], conditionRegistered)
++		if err := f.c.Create(f.ctx, &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: node},
++			Spec: corev1.NodeSpec{Taints: []corev1.Taint{{Key: AntiTheftTaintKey, Value: "job", Effect: corev1.TaintEffectNoSchedule}}}}); err != nil {
++			f.t.Fatal(err)
++		}
++	}
++}
++
++func (f *fixture) bindPod(name, node string) {
++	f.t.Helper()
++	if err := f.c.Create(f.ctx, &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: ns}, Spec: corev1.PodSpec{NodeName: node}}); err != nil {
++		f.t.Fatal(err)
++	}
++}
++
++func (f *fixture) tainted(node string) bool {
++	f.t.Helper()
++	n := &corev1.Node{}
++	if err := f.c.Get(f.ctx, types.NamespacedName{Name: node}, n); err != nil {
++		f.t.Fatal(err)
++	}
++	return len(n.Spec.Taints) > 0
++}
++
++// updateStatus applies mutate to the status of the named Workload.
++func (f *fixture) updateStatus(name string, mutate func(*kueue.Workload)) {
++	f.t.Helper()
++	wl := &kueue.Workload{}
++	if err := f.c.Get(f.ctx, types.NamespacedName{Namespace: ns, Name: name}, wl); err != nil {
++		f.t.Fatal(err)
++	}
++	mutate(wl)
++	if err := f.c.Status().Update(f.ctx, wl); err != nil {
++		f.t.Fatal(err)
++	}
++}
++
++func markReplaced(wl *kueue.Workload) {
++	apimeta.SetStatusCondition(&wl.Status.Conditions, metav1.Condition{Type: kueue.WorkloadFinished, Status: metav1.ConditionTrue, Reason: kueue.WorkloadSliceReplaced})
++}
++
++func TestGrowthBuysOnlyTheNewPods(t *testing.T) {
++	for name, oldFinished := range map[string]bool{"running predecessor": false, "already replaced predecessor": true} {
++		t.Run(name, func(t *testing.T) {
++			f := growingFixture(t, 1, 3, oldFinished)
++			f.reconcile()
++			if got := len(f.claimsOf("uid-second")); got != 2 {
++				t.Errorf("growth from 1 to 3 bought %d NodeClaims, want 2", got)
++			}
++			if got := len(f.claimsOf("uid-first")); got != 1 {
++				t.Errorf("the predecessor has %d NodeClaims, want its own 1", got)
++			}
++			f.register(f.claimsOf("uid-second"))
++			f.reconcile()
++			if got := f.check(); got.State != kueue.CheckStateReady {
++				t.Errorf("check = %s %q, want Ready", got.State, got.Message)
++			}
++		})
++	}
++}
++
++func TestGrowthWithoutNewPodsIsReady(t *testing.T) {
++	f := growingFixture(t, 3, 3, false)
++	f.reconcile()
++	f.reconcile()
++	if got := f.check(); got.State != kueue.CheckStateReady {
++		t.Errorf("check = %s %q, want Ready", got.State, got.Message)
++	}
++	if got := len(f.claimsOf("uid-second")); got != 0 {
++		t.Errorf("bought %d NodeClaims, want 0", got)
++	}
++}
++
++func TestFailedGrowthReturnsOnlyItsOwnNodeClaims(t *testing.T) {
++	f := growingFixture(t, 1, 3, false)
++	f.reconcile()
++	f.clk.Step(DefaultLaunchTimeout)
++	f.reconcile()
++	if got := f.check().State; got != kueue.CheckStateRetry {
++		t.Fatalf("check state = %s, want Retry", got)
++	}
++	if got := len(f.claimsOf("uid-second")); got != 0 {
++		t.Errorf("the failed growth keeps %d NodeClaims, want 0", got)
++	}
++	if got := len(f.claimsOf("uid-first")); got != 1 {
++		t.Errorf("the running slice has %d NodeClaims, want 1", got)
++	}
++	// Running pods keep their flavor, so excluding it would block every further growth.
++	if got, found := f.workload().Annotations[ExcludedFlavorsAnnotation]; found {
++		t.Errorf("excluded flavors = %q, want none", got)
++	}
++}
++
++func TestFailedGrowthFromZeroExcludesTheFlavor(t *testing.T) {
++	f := growingFixture(t, 0, 2, false)
++	f.reconcile()
++	f.clk.Step(DefaultLaunchTimeout)
++	f.reconcile()
++	assertRetriedWithExclusion(t, f, f.clk.Now().Add(DefaultFlavorCooldown))
++}
++
++func TestGrowthBuysMoreWhenThePredecessorShrinks(t *testing.T) {
++	f := growingFixture(t, 3, 5, false)
++	f.reconcile()
++	f.register(f.claimsOf("uid-second"))
++	f.updateStatus("first", func(wl *kueue.Workload) {
++		wl.Status.Admission.PodSetAssignments[0].Count = ptr.To[int32](1)
++	})
++	if res := f.reconcile(); res.RequeueAfter == 0 {
++		t.Error("expected a requeue to poll the added NodeClaims")
++	}
++	claims := f.claimsOf("uid-second")
++	if len(claims) != 4 {
++		t.Fatalf("growth to 5 next to 1 running pod has %d NodeClaims, want 4", len(claims))
++	}
++	if got := f.check().State; got != kueue.CheckStatePending {
++		t.Errorf("check state = %s, want Pending until the added NodeClaims launch", got)
++	}
++	for i := range claims {
++		if !conditionTrue(&claims[i], conditionLaunched) {
++			f.setCondition(&claims[i], conditionLaunched)
++		}
++	}
++	f.reconcile()
++	if got := f.check().State; got != kueue.CheckStateReady {
++		t.Errorf("check state = %s, want Ready", got)
++	}
++}
++
++func TestSlicesOfAJobShareTheClaimedByTaint(t *testing.T) {
++	first, second := workloadTaintValue(sliceOf("first", 1).Obj()), workloadTaintValue(sliceOf("second", 2).Obj())
++	if first != second {
++		t.Errorf("taint values %q and %q differ between slices of one job", first, second)
++	}
++	other := sliceOf("other", 1).Annotation(kueue.WorkloadSliceNameAnnotation, "other").Obj()
++	if got := workloadTaintValue(other); got == first {
++		t.Errorf("another job has the same taint value %q", got)
++	}
++}
++
++func TestHandsOverNodeClaimsOfAReplacedSlice(t *testing.T) {
++	f := growingFixture(t, 0, 2, false)
++	f.reconcile()
++	claims := f.claimsOf("uid-second")
++	f.register(claims)
++	f.reconcile()
++	f.updateStatus("second", markReplaced)
++	if res := f.reconcile(); res.RequeueAfter == 0 {
++		t.Error("expected a requeue while the pods are not bound")
++	}
++	if got := len(f.claimsOf("uid-second")); got != 2 {
++		t.Fatalf("the replaced slice has %d NodeClaims, want 2", got)
++	}
++	f.bindPod("worker-0", claims[0].GetName())
++	f.bindPod("worker-1", claims[1].GetName())
++	f.reconcile()
++	if got := len(f.claims()); got != 2 {
++		t.Errorf("got %d NodeClaims, want both kept", got)
++	}
++	if got := len(f.claimsOf("uid-second")); got != 0 {
++		t.Errorf("%d NodeClaims still belong to the check, want 0", got)
++	}
++	for i := range claims {
++		if f.tainted(claims[i].GetName()) {
++			t.Errorf("Node %s keeps the claimed-by taint after its pod was bound", claims[i].GetName())
++		}
++	}
++}
++
++func TestHandsOverNodeClaimsAtTheDeadline(t *testing.T) {
++	f := growingFixture(t, 0, 2, false)
++	f.reconcile()
++	claims := f.claimsOf("uid-second")
++	claims[1].SetCreationTimestamp(metav1.NewTime(f.clk.Now()))
++	f.register(claims[:1])
++	f.setCondition(&claims[1], conditionLaunched)
++	f.reconcile()
++	f.clk.Step(handoverDeadline - time.Second)
++	f.reconcile()
++	if !f.tainted(claims[0].GetName()) {
++		t.Fatal("the taint was removed before the deadline without a bound pod")
++	}
++	f.clk.Step(time.Second)
++	f.reconcile()
++	if f.tainted(claims[0].GetName()) {
++		t.Error("the taint is still there after the deadline")
++	}
++	left := f.claimsOf("uid-second")
++	if len(left) != 1 || left[0].GetName() != claims[1].GetName() {
++		t.Errorf("want only the unregistered NodeClaim %s to wait, got %d", claims[1].GetName(), len(left))
++	}
++}
++
++// The Workload of a replaced slice can be deleted before all of its pods are bound.
++func TestDeletedSliceKeepsNodesThatRunPods(t *testing.T) {
++	f := growingFixture(t, 0, 2, false)
++	f.reconcile()
++	claims := f.claimsOf("uid-second")
++	f.register(claims)
++	f.reconcile()
++	f.bindPod("worker-0", claims[0].GetName())
++	if err := f.c.Delete(f.ctx, f.workload()); err != nil {
++		t.Fatal(err)
++	}
++	f.reconcile()
++	var names []string
++	for _, claim := range f.claims() {
++		names = append(names, claim.GetName())
++	}
++	if diff := cmp.Diff([]string{claims[0].GetName()}, names); diff != "" {
++		t.Errorf("NodeClaims (-want +got):\n%s", diff)
++	}
++	if f.tainted(claims[0].GetName()) {
++		t.Error("the kept Node is still tainted")
++	}
++}
++
++// A preference such as "close to my other pods" must not change or block what the check buys: a NodeClaim can only
++// express hard requirements, so the scheduler applies the preference among the Nodes that exist.
++func TestPreferredPodAffinityDoesNotAffectThePurchase(t *testing.T) {
++	buy := func(affinity *corev1.Affinity) []any {
++		ps := utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 2).Request(corev1.ResourceCPU, "1").Obj()
++		ps.Template.Spec.Affinity = affinity
++		f := newFixture(t, podSetWorkload(ps), nil)
++		f.reconcile()
++		var specs []any
++		for _, claim := range f.claims() {
++			specs = append(specs, claim.Object["spec"])
++		}
++		return specs
++	}
++	want := buy(nil)
++	got := buy(&corev1.Affinity{PodAffinity: &corev1.PodAffinity{
++		PreferredDuringSchedulingIgnoredDuringExecution: []corev1.WeightedPodAffinityTerm{{
++			Weight: 100,
++			PodAffinityTerm: corev1.PodAffinityTerm{
++				TopologyKey:   corev1.LabelTopologyZone,
++				LabelSelector: &metav1.LabelSelector{MatchLabels: map[string]string{"ray.io/cluster": "job"}},
++			},
++		}},
++	}})
++	if len(want) != 2 {
++		t.Fatalf("got %d NodeClaims, want 2", len(want))
++	}
++	if diff := cmp.Diff(want, got); diff != "" {
++		t.Errorf("a preferred pod affinity changed the NodeClaims (-without +with):\n%s", diff)
++	}
++}
++
++func TestPacksGPUPodsOnWholeMachines(t *testing.T) {
++	for name, tc := range map[string]struct {
++		cpu  string
++		want int
++	}{
++		"8 pods of 1 GPU fill one machine":           {cpu: "6", want: 1},
++		"8 pods with too many CPUs take two":         {cpu: "11", want: 2},
++		"pods that need half the CPUs take one each": {cpu: "48", want: 8},
++	} {
++		t.Run(name, func(t *testing.T) {
++			ps := utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 8).Request(corev1.ResourceCPU, tc.cpu).
++				Request(corev1.ResourceMemory, "32Gi").Request(gpuResource, "1").Obj()
++			f := newFixture(t, podSetWorkload(ps), nil)
++			f.setPoolField([]any{
++				map[string]any{"key": "karpenter.k8s.aws/instance-gpu-count", "operator": "In", "values": []any{"8"}},
++				map[string]any{"key": "karpenter.k8s.aws/instance-cpu", "operator": "In", "values": []any{"96"}},
++				map[string]any{"key": "karpenter.k8s.aws/instance-memory", "operator": "In", "values": []any{"1179648"}},
++			}, "spec", "template", "spec", "requirements")
++			f.reconcile()
++			if got := len(f.claims()); got != tc.want {
++				t.Errorf("got %d NodeClaims, want %d", got, tc.want)
++			}
++		})
 +	}
 +}
 diff --git a/pkg/controller/admissionchecks/karpenter/overhead_test.go b/pkg/controller/admissionchecks/karpenter/overhead_test.go
@@ -4359,12 +4345,87 @@ index 000000000..29f8d43d1
 +		t.Errorf("check = %v, want preserved registered claim Ready", check)
 +	}
 +}
-diff --git a/pkg/controller/admissionchecks/karpenter/provisioned_test.go b/pkg/controller/admissionchecks/karpenter/provisioned_test.go
+diff --git a/pkg/controller/elasticjobs/elastic_job_ungater_test.go b/pkg/controller/elasticjobs/elastic_job_ungater_test.go
+index 1bc88eca3..c0b25c353 100644
+--- a/pkg/controller/elasticjobs/elastic_job_ungater_test.go
++++ b/pkg/controller/elasticjobs/elastic_job_ungater_test.go
+@@ -102,8 +102,13 @@ func makeElasticPodForPodSet(name string, podSet kueue.PodSetReference) *testing
+ 		Label(constants.PodSetLabel, string(podSet))
+ }
+ 
++func claimedBy(workload string) corev1.Toleration {
++	return corev1.Toleration{Key: "example.com/claimed-by", Operator: corev1.TolerationOpEqual, Value: workload, Effect: corev1.TaintEffectNoSchedule}
++}
++
+ func TestReconcile(t *testing.T) {
+ 	features.SetFeatureGateDuringTest(t, features.ElasticJobsViaWorkloadSlicesForProvisioningRequests, true)
++	features.SetFeatureGateDuringTest(t, features.KarpenterAdmissionCheck, true)
+ 	now := time.Now().Truncate(time.Second)
+ 	errPatchPod0 := errors.New("pod-0 patch error")
+ 	errPatchPod2 := errors.New("pod-2 patch error")
+@@ -979,6 +984,56 @@ func TestReconcile(t *testing.T) {
+ 					Obj(),
+ 			},
+ 		},
++		"gated pods gain the tolerations that an admission check publishes": {
++			workloads: []kueue.Workload{
++				*utiltestingapi.MakeWorkload("wl", "ns").
++					Finalizers(kueue.ResourceInUseFinalizerName).
++					Annotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
++					ControllerReference(rayClusterGVK, "ray", "ray-uid").
++					PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 1).Request(corev1.ResourceCPU, "1").Obj()).
++					ReserveQuotaAt(
++						utiltestingapi.MakeAdmission("cq").
++							PodSets(utiltestingapi.MakePodSetAssignment(kueue.DefaultPodSetName).
++								Assignment(corev1.ResourceCPU, "flavor", "1").
++								Obj()).
++							Obj(), now,
++					).
++					AdmittedAt(true, now).
++					AdmissionChecks(kueue.AdmissionCheckState{
++						Name:  "karpenter",
++						State: kueue.CheckStateReady,
++						PodSetUpdates: []kueue.PodSetUpdate{{
++							Name:         kueue.DefaultPodSetName,
++							NodeSelector: map[string]string{"example.com/attempt": "attempt-2"},
++							Tolerations:  []corev1.Toleration{claimedBy("wl")},
++						}},
++					}).
++					Obj(),
++			},
++			pods: []corev1.Pod{
++				// A pod created before this slice carries the previous slice's toleration.
++				func() corev1.Pod {
++					pod := testingpod.MakePod("pod", "ns").
++						Annotation(kueue.WorkloadAnnotation, "wl").
++						Annotation(kueue.WorkloadSliceNameAnnotation, "wl").
++						Gate(kueue.ElasticJobSchedulingGate).
++						Obj()
++					pod.Spec.Tolerations = []corev1.Toleration{claimedBy("previous")}
++					return *pod
++				}(),
++			},
++			wantPods: []corev1.Pod{
++				func() corev1.Pod {
++					pod := testingpod.MakePod("pod", "ns").
++						Annotation(kueue.WorkloadAnnotation, "wl").
++						Annotation(kueue.WorkloadSliceNameAnnotation, "wl").
++						NodeSelector("example.com/attempt", "attempt-2").
++						Obj()
++					pod.Spec.Tolerations = []corev1.Toleration{claimedBy("previous"), claimedBy("wl")}
++					return *pod
++				}(),
++			},
++		},
+ 		"ungates when active slice has no provisioning admission check": {
+ 			// Leftover consume annotations must not permanently gate pods when
+ 			// the active slice has no ProvisioningRequest PodSetUpdates.
+diff --git a/pkg/controller/jobframework/karpenter_placement_test.go b/pkg/controller/jobframework/karpenter_placement_test.go
 new file mode 100644
-index 000000000..3fb10edd8
+index 000000000..dafcfa57a
 --- /dev/null
-+++ b/pkg/controller/admissionchecks/karpenter/provisioned_test.go
-@@ -0,0 +1,134 @@
++++ b/pkg/controller/jobframework/karpenter_placement_test.go
+@@ -0,0 +1,82 @@
 +/*
 +Copyright The Kubernetes Authors.
 +
@@ -4381,122 +4442,70 @@ index 000000000..3fb10edd8
 +limitations under the License.
 +*/
 +
-+// Verify that provisioned NodeClaims retain complete pod counts, ordinal identities, and assigned ownership.
-+package karpenter
++// Tests deferral of Karpenter anti-theft placement to ungated pods for elastic job templates.
++package jobframework
 +
 +import (
-+	"fmt"
-+	"strings"
 +	"testing"
++	"time"
 +
-+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
-+
++	corev1 "k8s.io/api/core/v1"
 +	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
 +	"sigs.k8s.io/kueue/pkg/constants"
++	"sigs.k8s.io/kueue/pkg/features"
++	"sigs.k8s.io/kueue/pkg/podset"
++	utiltesting "sigs.k8s.io/kueue/pkg/util/testing"
++	utiltestingapi "sigs.k8s.io/kueue/pkg/util/testing/v1beta2"
 +)
 +
-+func TestProvisionedClaimsRejectIncompleteOrUnrelatedCapacity(t *testing.T) {
-+	for name, mutate := range map[string]func([]unstructured.Unstructured) []unstructured.Unstructured{
-+		"unchanged":    func(c []unstructured.Unstructured) []unstructured.Unstructured { return c },
-+		"missing tail": func(c []unstructured.Unstructured) []unstructured.Unstructured { return c[:1] },
-+		"ordinal gap":  func(c []unstructured.Unstructured) []unstructured.Unstructured { c[1].SetName("unexpected"); return c },
-+		"zero count": func(c []unstructured.Unstructured) []unstructured.Unstructured {
-+			c[0].SetAnnotations(map[string]string{PodsAnnotation: "0"})
-+			return c
-+		},
-+		"invalid count": func(c []unstructured.Unstructured) []unstructured.Unstructured {
-+			c[0].SetAnnotations(map[string]string{PodsAnnotation: "invalid"})
-+			return c
-+		},
-+		"excess count": func(c []unstructured.Unstructured) []unstructured.Unstructured {
-+			c[0].SetAnnotations(map[string]string{PodsAnnotation: "3"})
-+			return c
-+		},
-+		"duplicate canonical and legacy ordinal": func(c []unstructured.Unstructured) []unstructured.Unstructured {
-+			duplicate := *c[0].DeepCopy()
-+			duplicate.SetName(legacyNodeClaimName(c[0].GetLabels()[WorkloadLabelKey], c[0].GetLabels()[AttemptLabelKey], fmt.Sprintf("%s-0", kueue.DefaultPodSetName)))
-+			duplicate.SetAnnotations(map[string]string{PodsAnnotation: "1"})
-+			c[0].SetAnnotations(map[string]string{PodsAnnotation: "1"})
-+			return append(c, duplicate)
-+		},
-+		"wrong pool": func(c []unstructured.Unstructured) []unstructured.Unstructured {
-+			l := c[0].GetLabels()
-+			l[NodePoolLabelKey] = "different"
-+			c[0].SetLabels(l)
-+			return c
-+		},
++func TestKarpenterPlacementStaysOffElasticTemplates(t *testing.T) {
++	features.SetFeatureGateDuringTest(t, features.KarpenterAdmissionCheck, true)
++	taint := corev1.Toleration{Key: constants.KarpenterAntiTheftTaintKey, Operator: corev1.TolerationOpEqual, Value: "slice-1", Effect: corev1.TaintEffectNoSchedule}
++	for name, tc := range map[string]struct {
++		gated, userPlacement bool
++		withoutAttempt       bool
++		wantDeferred         bool
++	}{
++		"elastic workers":                       {gated: true, withoutAttempt: true, wantDeferred: true},
++		"elastic workers of an earlier release": {gated: true, wantDeferred: true},
++		"ordinary head":                         {},
++		"explicit user placement is preserved":  {gated: true, userPlacement: true},
 +	} {
 +		t.Run(name, func(t *testing.T) {
-+			wl := reservedWorkload("karpenter-a").Obj()
-+			wl.Name = strings.Repeat("a", 46)
-+			attempt := attemptID(wl, reservedAt)
-+			claims := make([]unstructured.Unstructured, 2)
-+			for i := range claims {
-+				suffix := fmt.Sprintf("%s-%d", kueue.DefaultPodSetName, i)
-+				claims[i].SetName(nodeClaimName(wl, attempt, suffix))
-+				claims[i].SetLabels(
-+					map[string]string{
-+						ManagedLabelKey:           "kueue",
-+						WorkloadLabelKey:          wl.Name,
-+						WorkloadNamespaceLabelKey: wl.Namespace,
-+						AttemptLabelKey:           attempt,
-+						constants.PodSetLabel:     string(kueue.DefaultPodSetName),
-+						NodePoolLabelKey:          "pool-a",
-+					},
-+				)
-+				claims[i].SetAnnotations(map[string]string{PodsAnnotation: "2"})
++			ps := utiltestingapi.MakePodSet("workers", 1).Request(corev1.ResourceCPU, "1").Obj()
++			if tc.gated {
++				ps.Template.Spec.SchedulingGates = []corev1.PodSchedulingGate{{Name: kueue.ElasticJobSchedulingGate}}
 +			}
-+			got, problem := provisionedPodSetClaims(wl, attempt, kueue.DefaultPodSetName, 4, map[string]string{NodePoolLabelKey: "pool-a"}, mutate(claims))
-+			if name == "unchanged" {
-+				if problem != "" || len(got) != 2 {
-+					t.Fatalf("claims=%d problem=%s", len(got), problem)
-+				}
-+			} else if problem == "" {
-+				t.Fatalf("invalid existing capacity accepted: %v", got)
++			if tc.userPlacement {
++				ps.Template.Spec.NodeSelector = map[string]string{constants.KarpenterAttemptLabel: "attempt-1"}
++				ps.Template.Spec.Tolerations = []corev1.Toleration{taint}
++			}
++			update := kueue.PodSetUpdate{Name: ps.Name, NodeSelector: map[string]string{constants.KarpenterAttemptLabel: "attempt-1"}, Tolerations: []corev1.Toleration{taint}}
++			if tc.withoutAttempt {
++				update.NodeSelector = nil
++			}
++			wl := utiltestingapi.MakeWorkload("slice-1", "ns").PodSets(*ps).ReserveQuotaAt(utiltestingapi.MakeAdmission("cq").PodSets(utiltestingapi.MakePodSetAssignment(ps.Name).Flavor(corev1.ResourceCPU, "pool").Count(1).Obj()).Obj(), time.Now()).
++				AdmissionCheck(kueue.AdmissionCheckState{Name: "karpenter", State: kueue.CheckStateReady, PodSetUpdates: []kueue.PodSetUpdate{update}}).Obj()
++			info := []podset.PodSetInfo{{Name: ps.Name, NodeSelector: map[string]string{constants.KarpenterAttemptLabel: "attempt-1", "stable": "pool"}, Tolerations: []corev1.Toleration{taint}}}
++			if tc.withoutAttempt {
++				delete(info[0].NodeSelector, constants.KarpenterAttemptLabel)
++			}
++			deferKarpenterPlacementToPods(wl, info)
++			_, hasAttempt := info[0].NodeSelector[constants.KarpenterAttemptLabel]
++			if hasAttempt == tc.wantDeferred || (len(info[0].Tolerations) == 0) != tc.wantDeferred || info[0].NodeSelector["stable"] != "pool" {
++				t.Fatalf("unexpected template placement: %+v", info[0])
++			}
++			// Workload/job equivalence must expect the same placement startJob applies.
++			cl := utiltesting.NewClientBuilder().WithObjects(utiltestingapi.MakeResourceFlavor("pool").NodeLabel("stable", "pool").Obj()).Build()
++			expected := expectedRunningPodSets(t.Context(), cl, wl)
++			if len(expected) != 1 {
++				t.Fatalf("got %d expected PodSets, want 1", len(expected))
++			}
++			_, hasAttempt = expected[0].Template.Spec.NodeSelector[constants.KarpenterAttemptLabel]
++			if hasAttempt == tc.wantDeferred || (len(expected[0].Template.Spec.Tolerations) == 0) != tc.wantDeferred {
++				t.Fatalf("equivalence expects per-attempt placement: %+v", expected[0])
 +			}
 +		})
-+	}
-+}
-+
-+func TestProvisionedClaimsAdoptedClaimAnnotationDoesNotMatchNameSuffix(t *testing.T) {
-+	wl := reservedWorkload("karpenter-a").Obj()
-+	wl.Name = strings.Repeat("a", 46)
-+	attempt := attemptID(wl, reservedAt)
-+	c0 := unstructured.Unstructured{}
-+	c0.SetName("pred-attempt-main-1")
-+	c0.SetLabels(map[string]string{
-+		ManagedLabelKey:           "kueue",
-+		WorkloadLabelKey:          wl.Name,
-+		WorkloadNamespaceLabelKey: wl.Namespace,
-+		AttemptLabelKey:           attempt,
-+		constants.PodSetLabel:     string(kueue.DefaultPodSetName),
-+		NodePoolLabelKey:          "pool-a",
-+	})
-+	c0.SetAnnotations(map[string]string{
-+		PodsAnnotation:        "1",
-+		ClaimSuffixAnnotation: fmt.Sprintf("%s-0", kueue.DefaultPodSetName),
-+	})
-+
-+	c1 := unstructured.Unstructured{}
-+	c1.SetName(nodeClaimName(wl, attempt, fmt.Sprintf("%s-1", kueue.DefaultPodSetName)))
-+	c1.SetLabels(map[string]string{
-+		ManagedLabelKey:           "kueue",
-+		WorkloadLabelKey:          wl.Name,
-+		WorkloadNamespaceLabelKey: wl.Namespace,
-+		AttemptLabelKey:           attempt,
-+		constants.PodSetLabel:     string(kueue.DefaultPodSetName),
-+		NodePoolLabelKey:          "pool-a",
-+	})
-+	c1.SetAnnotations(map[string]string{
-+		PodsAnnotation: "1",
-+	})
-+
-+	got, problem := provisionedPodSetClaims(wl, attempt, kueue.DefaultPodSetName, 2, map[string]string{NodePoolLabelKey: "pool-a"}, []unstructured.Unstructured{c0, c1})
-+	if problem != "" || len(got) != 2 {
-+		t.Fatalf("expected 2 claims accepted, got %d problem=%s", len(got), problem)
-+	}
-+	if got[0].GetName() != c0.GetName() || got[1].GetName() != c1.GetName() {
-+		t.Fatalf("unexpected order: %s, %s", got[0].GetName(), got[1].GetName())
 +	}
 +}
 diff --git a/pkg/controller/jobs/raycluster/webhook_render_test.go b/pkg/controller/jobs/raycluster/webhook_render_test.go
@@ -4613,3 +4622,123 @@ index 000000000..a943e5057
 +- ../../../config/default
 +components:
 +- ../../../config/components/webhook/ray-restamp
+diff --git a/test/integration/singlecluster/controller/jobs/raycluster/raycluster_controller_check_tolerations_test.go b/test/integration/singlecluster/controller/jobs/raycluster/raycluster_controller_check_tolerations_test.go
+new file mode 100644
+index 000000000..9d21bf6df
+--- /dev/null
++++ b/test/integration/singlecluster/controller/jobs/raycluster/raycluster_controller_check_tolerations_test.go
+@@ -0,0 +1,114 @@
++/*
++Copyright The Kubernetes Authors.
++
++Licensed under the Apache License, Version 2.0 (the "License");
++you may not use this file except in compliance with the License.
++You may obtain a copy of the License at
++
++    http://www.apache.org/licenses/LICENSE-2.0
++
++Unless required by applicable law or agreed to in writing, software
++distributed under the License is distributed on an "AS IS" BASIS,
++WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++See the License for the specific language governing permissions and
++limitations under the License.
++*/
++
++// Verifies that a gated elastic worker gains the node selector and tolerations that an admission check publishes before it starts.
++
++package raycluster
++
++import (
++	"github.com/onsi/ginkgo/v2"
++	"github.com/onsi/gomega"
++	rayv1 "github.com/ray-project/kuberay/ray-operator/apis/ray/v1"
++	corev1 "k8s.io/api/core/v1"
++	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
++	"k8s.io/component-base/featuregate"
++	"sigs.k8s.io/controller-runtime/pkg/client"
++
++	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
++	"sigs.k8s.io/kueue/pkg/constants"
++	"sigs.k8s.io/kueue/pkg/features"
++	utilpod "sigs.k8s.io/kueue/pkg/util/pod"
++	utiltestingapi "sigs.k8s.io/kueue/pkg/util/testing/v1beta2"
++	testingpod "sigs.k8s.io/kueue/pkg/util/testingjobs/pod"
++	testingraycluster "sigs.k8s.io/kueue/pkg/util/testingjobs/raycluster"
++	workloadpatching "sigs.k8s.io/kueue/pkg/workload/patching"
++	"sigs.k8s.io/kueue/pkg/workloadslicing"
++	"sigs.k8s.io/kueue/test/util/behavioral"
++)
++
++var _ = ginkgo.Describe("RayCluster elastic workers and admission check pod set updates", ginkgo.Label("job:ray", "area:jobs"), func() {
++	ginkgo.It("gives a gated worker the node selector and tolerations of the check before it starts", func() {
++		features.SetFeatureGatesDuringTest(ginkgo.GinkgoTB(), map[featuregate.Feature]bool{
++			features.ElasticJobsViaWorkloadSlices: true,
++			features.KarpenterAdmissionCheck:      true,
++		})
++		fwk.StartManager(ctx, cfg, managerAndSchedulerSetup())
++		ginkgo.DeferCleanup(func() { fwk.StopManager(ctx) })
++		ns := behavioral.CreateNamespaceFromPrefixWithLog(ctx, k8sClient, "check-tolerations-")
++		flavor := utiltestingapi.MakeResourceFlavor("default").Obj()
++		check := utiltestingapi.MakeAdmissionCheck("check").ControllerName("example.com/check").Obj()
++		behavioral.MustCreate(ctx, k8sClient, flavor)
++		behavioral.MustCreate(ctx, k8sClient, check)
++		behavioral.SetAdmissionCheckActive(ctx, k8sClient, check, metav1.ConditionTrue)
++		cq := utiltestingapi.MakeClusterQueue("check-tolerations").
++			ResourceGroup(*utiltestingapi.MakeFlavorQuotas(flavor.Name).Resource(corev1.ResourceCPU, "10").Obj()).
++			AdmissionChecks("check").Obj()
++		behavioral.MustCreate(ctx, k8sClient, cq)
++		lq := utiltestingapi.MakeLocalQueue("queue", ns.Name).ClusterQueue(cq.Name).Obj()
++		behavioral.MustCreate(ctx, k8sClient, lq)
++		ginkgo.DeferCleanup(func() {
++			gomega.Expect(behavioral.DeleteNamespace(ctx, k8sClient, ns)).To(gomega.Succeed())
++			behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, cq, true)
++			behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, lq, true)
++			behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, check, true)
++			behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, flavor, true)
++		})
++
++		rc := testingraycluster.MakeCluster("checked", ns.Name).
++			SetAnnotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
++			Queue(lq.Name).
++			RequestWorkerGroup(corev1.ResourceCPU, "1").
++			FirstWorkerGroupReplicas(2, 0, 4).
++			Obj()
++		behavioral.MustCreate(ctx, k8sClient, rc)
++		wl := &behavioral.ExpectWorkloadsInNamespace(ctx, k8sClient, ns.Name, 1)[0]
++
++		toleration := corev1.Toleration{Key: "example.com/claimed-by", Operator: corev1.TolerationOpEqual, Value: wl.Name, Effect: corev1.TaintEffectNoSchedule}
++		pod := testingpod.MakePod("worker", ns.Name).
++			Annotation(kueue.WorkloadAnnotation, wl.Name).
++			Annotation(kueue.WorkloadSliceNameAnnotation, workloadslicing.SliceName(wl)).
++			Label(constants.PodSetLabel, workersGroupName).
++			Gate(kueue.ElasticJobSchedulingGate).
++			Obj()
++		pod.OwnerReferences = []metav1.OwnerReference{{
++			APIVersion: rayv1.SchemeGroupVersion.String(), Kind: "RayCluster", Name: rc.Name, UID: rc.UID, Controller: new(true),
++		}}
++		behavioral.MustCreate(ctx, k8sClient, pod)
++
++		gomega.Eventually(func(g gomega.Gomega) {
++			var latest kueue.Workload
++			g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(wl), &latest)).To(gomega.Succeed())
++			workloadpatching.SetAdmissionCheckState(&latest.Status.AdmissionChecks, kueue.AdmissionCheckState{
++				Name:  "check",
++				State: kueue.CheckStateReady,
++				PodSetUpdates: []kueue.PodSetUpdate{{
++					Name:         workersGroupName,
++					NodeSelector: map[string]string{"example.com/attempt": "attempt-1"},
++					Tolerations:  []corev1.Toleration{toleration},
++				}},
++			}, behavioral.RealClock)
++			g.Expect(k8sClient.Status().Update(ctx, &latest)).To(gomega.Succeed())
++		}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
++
++		gomega.Eventually(func(g gomega.Gomega) {
++			var got corev1.Pod
++			g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(pod), &got)).To(gomega.Succeed())
++			g.Expect(utilpod.HasGate(&got, kueue.ElasticJobSchedulingGate)).To(gomega.BeFalse())
++			g.Expect(got.Spec.NodeSelector).To(gomega.HaveKeyWithValue("example.com/attempt", "attempt-1"))
++			g.Expect(got.Spec.Tolerations).To(gomega.ContainElement(toleration))
++		}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
++	})
++})

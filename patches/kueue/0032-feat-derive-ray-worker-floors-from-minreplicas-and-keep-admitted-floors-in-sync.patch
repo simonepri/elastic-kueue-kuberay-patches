@@ -1,6 +1,6 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Simone Primarosa <simone.primarosa@gmail.com>
-Date: Thu, 17 Dec 2026 12:00:00 +0100
+Date: Mon, 1 Jan 2024 00:00:00 +0000
 Subject: [PATCH] feat: derive Ray worker floors from minReplicas and keep admitted floors in sync
 
 Upstream gives a Ray worker group a partial-preemption floor only from the kueue.x-k8s.io/podset-partial-preemption-min-retained-count template annotation and never changes a Workload's floors after creation. An opted-in Ray job without the annotation can therefore be shrunk below minReplicas, and a minReplicas edit or an opt-in added to a running job never reaches its admitted Workload.
@@ -98,7 +98,7 @@ index 000000000..d5b77b50c
 +	return UpdatePartialPreemptionFloors(ctx, r.client, podSets, wls...)
 +}
 diff --git a/pkg/controller/jobframework/reconciler.go b/pkg/controller/jobframework/reconciler.go
-index e09644c44..38b7b030b 100644
+index 5a70dfde1..8d4ed1104 100644
 --- a/pkg/controller/jobframework/reconciler.go
 +++ b/pkg/controller/jobframework/reconciler.go
 @@ -1267,7 +1267,7 @@ func (m *IntegrationManager) FindAncestorJobManagedByKueue(ctx context.Context,
@@ -257,7 +257,7 @@ index 000000000..3dd188d91
 +	return allowPartialPreemptionFloorUpdate() && oldHasTarget && newRetained == oldRetained
 +}
 diff --git a/pkg/webhooks/workload_webhook.go b/pkg/webhooks/workload_webhook.go
-index 60905323f..30bdbfacd 100644
+index b06b1b5c0..5eb755171 100644
 --- a/pkg/webhooks/workload_webhook.go
 +++ b/pkg/webhooks/workload_webhook.go
 @@ -537,7 +537,7 @@ func validateAdmissionUpdate(newObj, oldObj *kueue.Workload, path *field.Path) f
@@ -269,7 +269,7 @@ index 60905323f..30bdbfacd 100644
  					allErrs = append(allErrs, field.Invalid(
  						path.Child("podSetAssignments").Index(i).Child("partialPreemption", "retainedCount"),
  						newRetained,
-@@ -661,6 +661,9 @@ func validateImmutablePodSet(new, old kueue.PodSet, path *field.Path, allowMinCo
+@@ -659,6 +659,9 @@ func validateImmutablePodSet(new, old kueue.PodSet, path *field.Path, allowMinCo
  		// assigned nodes, so the admission stays valid.
  		new.Template.Spec.Tolerations = old.Template.Spec.Tolerations
  	}

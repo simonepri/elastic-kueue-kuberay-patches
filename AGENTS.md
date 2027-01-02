@@ -35,8 +35,9 @@
 - **Restrict admission status writes and release quota only after pods terminate**: only the Kueue scheduler sets `status.admission`, with one exception, the elastic ungater, which lowers `podSetAssignments[].count` and `resourceUsage` toward `partialPreemption.retainedCount` as the pods above it terminate (webhook-enforced: pending request only, proportional, never below retained); otherwise quota drops only when `status.reclaimablePods` grows after pods terminate or the workload is evicted.
 - **Protect Ray head state during preemption**: partial preemption must shrink elastic worker groups down to `minReplicas` floor while keeping the Ray head pod alive and un-evicted.
 - **Clamp worker pod creation at admission boundaries**: the KubeRay operator (via ScaleGate) must clamp worker pod creation to the currently admitted Workload counts, preventing un-admitted or unschedulable pod thrashing.
-- **Isolate JIT provisioned capacity with anti-theft taints**: nodes provisioned by the Karpenter admission check must carry `karpenter.sh/claimed-by` taints matching the admitted workload's UID to prevent capacity theft by unmanaged pods.
-- **Delay TAS topology assignment until nodes register**: topology-aware scheduling must delay assigning node topologies until provisioned Karpenter nodes register in the cluster.
+- **Isolate JIT provisioned capacity with anti-theft taints**: nodes provisioned by the Karpenter admission check must carry a `karpenter.sh/claimed-by` taint that all slices of the job share, until their pods run or the hand-over deadline passes, so unmanaged pods cannot take the capacity.
+- **Keep topologies off flavors whose machines the Karpenter check buys**: topology placement needs existing nodes, so a flavor with a `topologyName` covers only machines that already run, and the check never picks zones or topology domains.
+- **Keep the running slice until its growth is admitted**: a failed growth gives back only its own quota and machines; it must never stop pods of the admitted slice.
 
 # Testing & Verification
 

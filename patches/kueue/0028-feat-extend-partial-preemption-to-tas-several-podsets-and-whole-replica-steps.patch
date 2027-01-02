@@ -1,11 +1,11 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Simone Primarosa <simone.primarosa@gmail.com>
-Date: Mon, 14 Dec 2026 12:00:00 +0100
+Date: Mon, 1 Jan 2024 00:00:00 +0000
 Subject: [PATCH] feat: extend partial preemption to TAS, several PodSets and whole replica steps
 
 Upstream partial preemption shrinks at most one PodSet of a victim, never one with a topology request, one pod at a time. It trusts a pending shrink for as long as it takes, and a preemptor that waits for one can pick a new victim on every cycle. Elastic Ray clusters have several worker groups, multi-host groups that can only lose whole replicas, TAS placements, and shrinks that can stall behind a PodDisruptionBudget or slow termination.
 
-Behind the alpha PartialPreemptionExtensions feature gate, which requires PartialPreemption, ElasticJobsViaWorkloadSlices and ReclaimablePods: the planner shrinks every PodSet that has a minRetainedCount, keeps floors and counts on the PodSet's count steps, and grows PodSets back in spec order; a TAS PodSet keeps its topology domains until it shrinks to zero; a shrink pending for five minutes no longer counts and its victim may be evicted whole; a workload with a shrink in flight is offered right after the evicted ones, so a waiting preemptor keeps its victim; TAS assignment, residual pod waits and the topology retry count only what a shrink frees; and the scheduler records the preemptor and the request time on the victim in the kueue.x-k8s.io/partial-preemption-preemptor and kueue.x-k8s.io/partial-preemption-requested-at annotations.
+Behind the alpha PartialPreemptionExtensions feature gate, which requires PartialPreemption, ElasticJobsViaWorkloadSlices and ReclaimablePods: the planner shrinks every PodSet that has a minRetainedCount, keeps floors and counts on the PodSet's count steps, and grows PodSets back in spec order; a TAS PodSet shrinks with the domains its remaining pods do not use, and one that cannot shrink stays whole without holding back the others; a shrink pending for five minutes no longer counts and its victim may be evicted whole; a workload with a shrink in flight is offered right after the evicted ones, so a waiting preemptor keeps its victim; TAS assignment, residual pod waits and the topology retry count only what a shrink frees; and the scheduler records the preemptor and the request time on the victim in the kueue.x-k8s.io/partial-preemption-preemptor and kueue.x-k8s.io/partial-preemption-requested-at annotations.
 ---
 diff --git a/pkg/constants/partial_preemption_extensions.go b/pkg/constants/partial_preemption_extensions.go
 new file mode 100644
@@ -40,11 +40,25 @@ index 000000000..55e040edd
 +	// partial-preemption target was set or last lowered.
 +	PartialPreemptionRequestedAtAnnotation = "kueue.x-k8s.io/partial-preemption-requested-at"
 +)
+diff --git a/pkg/controller/tas/topology_ungater.go b/pkg/controller/tas/topology_ungater.go
+index e0cbde306..7c86fa5df 100644
+--- a/pkg/controller/tas/topology_ungater.go
++++ b/pkg/controller/tas/topology_ungater.go
+@@ -370,6 +370,9 @@ func (r *topologyUngater) reconcileElasticShrink(ctx context.Context, wl *kueue.
+ 		target, partiallyPreempted := workload.PendingPreemptionRetainedCount(wl, psa.Name)
+ 		if partiallyPreempted {
+ 			count = min(count, target)
++		} else if admitted := ptr.Deref(psa.Count, count); admitted < count {
++			// The quota of the Pods that left is released, but not yet their domains.
++			count, partiallyPreempted = admitted, true
+ 		}
+ 		trimmed, err := r.trimPodSetTopologyAssignment(ctx, wl, psa, count, partiallyPreempted, psNameToTopologyRequest[psa.Name], rankOffsets[psa.Name])
+ 		if errors.Is(err, errShrinkNodeNotFound) {
 diff --git a/pkg/features/kube_features.go b/pkg/features/kube_features.go
-index 831692255..8d6b57ae4 100644
+index f4e4ac69b..86504fc02 100644
 --- a/pkg/features/kube_features.go
 +++ b/pkg/features/kube_features.go
-@@ -1086,6 +1086,11 @@ const (
+@@ -1095,6 +1095,11 @@ const (
  	// workload tolerates downscaling.
  	PartialPreemption featuregate.Feature = "PartialPreemption"
  
@@ -56,7 +70,7 @@ index 831692255..8d6b57ae4 100644
  	// RestoreJobSetChildTemplates clears prior admission placement from stopped child Jobs.
  	RestoreJobSetChildTemplates featuregate.Feature = "RestoreJobSetChildTemplates"
  
-@@ -1249,6 +1254,7 @@ var defaultFeatureGateDependencies = map[featuregate.Feature][]featuregate.Featu
+@@ -1259,6 +1264,7 @@ var defaultFeatureGateDependencies = map[featuregate.Feature][]featuregate.Featu
  	ConfigurablePreemptionLimits:                        {ConfigurablePreemptions},
  	FairSharingPreemptWithinClusterQueueFallback:        {FairSharingVerifyFinalTargets},
  	PreSubmissionSimulator:                              {VisibilityOnDemand},
@@ -64,7 +78,7 @@ index 831692255..8d6b57ae4 100644
  }
  
  // defaultVersionedFeatureGates consists of all known Kueue-specific feature keys.
-@@ -1801,6 +1807,10 @@ var defaultVersionedFeatureGates = map[featuregate.Feature]featuregate.Versioned
+@@ -1814,6 +1820,10 @@ var defaultVersionedFeatureGates = map[featuregate.Feature]featuregate.Versioned
  		{Version: version.MustParse("0.21"), Default: false, PreRelease: featuregate.Alpha},
  	},
  
@@ -76,18 +90,10 @@ index 831692255..8d6b57ae4 100644
  		{Version: version.MustParse("0.21"), Default: false, PreRelease: featuregate.Alpha},
  	},
 diff --git a/pkg/scheduler/assignment/native/native.go b/pkg/scheduler/assignment/native/native.go
-index a9908fd86..8c0e61acc 100644
+index aaf453675..d4104257b 100644
 --- a/pkg/scheduler/assignment/native/native.go
 +++ b/pkg/scheduler/assignment/native/native.go
-@@ -29,6 +29,7 @@ import (
- 	"sigs.k8s.io/kueue/pkg/scheduler/assignment"
- 	"sigs.k8s.io/kueue/pkg/scheduler/flavorassigner"
- 	"sigs.k8s.io/kueue/pkg/scheduler/preemption"
-+	"sigs.k8s.io/kueue/pkg/scheduler/preemption/policy"
- 	"sigs.k8s.io/kueue/pkg/util/tas"
- 	"sigs.k8s.io/kueue/pkg/workload"
- )
-@@ -157,14 +158,12 @@ func (p *nativePlanner) deferForResidualTASPods(ctx context.Context, asgn *flavo
+@@ -157,14 +157,12 @@ func (p *nativePlanner) deferForResidualTASPods(ctx context.Context, asgn *flavo
  		if len(targets) == 0 {
  			return false
  		}
@@ -100,23 +106,10 @@ index a9908fd86..8c0e61acc 100644
 -			victims = append(victims, target.WorkloadInfo)
  		}
 -		restore := p.snapshot.SimulateRemovals(ctx, log, victims)
-+		restore := policy.SimulateTargetRemovals(ctx, log, p.snapshot, targets)
++		restore := p.snapshot.SimulateReplacements(ctx, log, preemption.WorkloadReplacements(targets))
  		defer restore()
  		// The fit also waits for these victims, not only for devices being deallocated.
  		onlyDevices = false
-@@ -204,11 +203,7 @@ func (p *nativePlanner) updateAssignmentForTAS(
- 		log = log.WithValues("workload", klog.KRef(p.wl.Obj.Namespace, p.wl.Obj.Name))
- 
- 		if len(targets) > 0 {
--			var targetWorkloads []*workload.Info
--			for _, target := range targets {
--				targetWorkloads = append(targetWorkloads, target.WorkloadInfo)
--			}
--			revertRemoval := p.snapshot.SimulateRemovals(ctx, log, targetWorkloads)
-+			revertRemoval := policy.SimulateTargetRemovals(ctx, log, p.snapshot, targets)
- 			tasResult = asgn.FindTopologyAssignments(
- 				ctx,
- 				cq,
 diff --git a/pkg/scheduler/preemption/classical/cache_candidate_generator.go b/pkg/scheduler/preemption/classical/cache_candidate_generator.go
 index 3579eb2ac..4d23c81cb 100644
 --- a/pkg/scheduler/preemption/classical/cache_candidate_generator.go
@@ -149,10 +142,10 @@ index 3579eb2ac..4d23c81cb 100644
  	evictedHierarchy, nonEvictedHierarchy := buildBuckets(hierarchyClasses)
  	evictedPriority, nonEvictedPriority := buildBuckets(priorityClasses)
 diff --git a/pkg/scheduler/preemption/classical/candidate_generator.go b/pkg/scheduler/preemption/classical/candidate_generator.go
-index 0d19a8473..77ae7ff05 100644
+index 971a340ef..bd9472d17 100644
 --- a/pkg/scheduler/preemption/classical/candidate_generator.go
 +++ b/pkg/scheduler/preemption/classical/candidate_generator.go
-@@ -88,10 +88,11 @@ func WorkloadUsesResources(wl *workload.Info, frsNeedPreemption sets.Set[resourc
+@@ -86,10 +86,11 @@ func WorkloadUsesResources(wl *workload.Info, frsNeedPreemption sets.Set[resourc
  	return false
  }
  
@@ -167,7 +160,7 @@ index 0d19a8473..77ae7ff05 100644
  	})
  	return workloads[:firstFalse], workloads[firstFalse:]
  }
-@@ -141,7 +142,7 @@ func newCandidateIterator(
+@@ -139,7 +140,7 @@ func newCandidateIterator(
  	sortCandidates(hierarchyCandidates)
  	sortCandidates(priorityCandidates)
  	sortCandidates(sameQueueCandidates)
@@ -176,16 +169,24 @@ index 0d19a8473..77ae7ff05 100644
  		sameQueueCandidates, hierarchyCandidates, priorityCandidates, sortCandidates)
  }
  
-@@ -168,7 +169,7 @@ func NewReorderedCandidateIterators(
- 		// Filtering a reordered group keeps its order, so the borrowing
- 		// subset needs no further sort.
- 		keepOrder := func(candidates []*candidateElem) []*candidateElem { return candidates }
+@@ -153,6 +154,7 @@ func NewOrderedCandidateIterators(
+ 	enabledAfs bool,
+ 	frsNeedPreemption sets.Set[resources.FlavorResource],
+ 	snapshot *schdcache.Snapshot,
++	now time.Time,
+ ) func(ordering func(a, b *workload.Info) int, keep func(*workload.Info) bool) CandidateIterator {
+ 	sameQueueCandidates := collectSameQueueCandidates(hierarchicalReclaimCtx)
+ 	hierarchyCandidates, priorityCandidates := collectCandidatesForHierarchicalReclaim(hierarchicalReclaimCtx)
+@@ -163,7 +165,7 @@ func NewOrderedCandidateIterators(
+ 		kept := func(candidates []*candidateElem) []*candidateElem {
+ 			return sortCandidates(slices.DeleteFunc(slices.Clone(candidates), func(c *candidateElem) bool { return !keep(c.wl) }))
+ 		}
 -		return assembleCandidateIterator(hierarchicalReclaimCtx, enabledAfs, frsNeedPreemption, snapshot,
-+		return assembleCandidateIterator(hierarchicalReclaimCtx, enabledAfs, frsNeedPreemption, snapshot, clock.Now(),
- 			resort(sorted.sameQueueCandidates), resort(sorted.hierarchyCandidates), resort(sorted.priorityCandidates), keepOrder)
++		return assembleCandidateIterator(hierarchicalReclaimCtx, enabledAfs, frsNeedPreemption, snapshot, now,
+ 			kept(sameQueueCandidates), kept(hierarchyCandidates), kept(priorityCandidates), sortCandidates)
  	}
  }
-@@ -181,10 +182,11 @@ func assembleCandidateIterator(
+@@ -176,10 +178,11 @@ func assembleCandidateIterator(
  	enabledAfs bool,
  	frsNeedPreemption sets.Set[resources.FlavorResource],
  	snapshot *schdcache.Snapshot,
@@ -198,7 +199,7 @@ index 0d19a8473..77ae7ff05 100644
  	var borrowCandidates []*candidateElem
  	if enabledAfs {
  		borrowPriorityCandidates := slices.DeleteFunc(slices.Clone(priorityCandidates), func(c *candidateElem) bool {
-@@ -192,6 +194,7 @@ func assembleCandidateIterator(
+@@ -187,6 +190,7 @@ func assembleCandidateIterator(
  		})
  		if len(borrowPriorityCandidates) != len(priorityCandidates) {
  			borrowCandidates = evictedFirst(
@@ -206,7 +207,7 @@ index 0d19a8473..77ae7ff05 100644
  				hierarchyCandidates,
  				sortBorrow(borrowPriorityCandidates),
  				sameQueueCandidates,
-@@ -216,10 +219,10 @@ func assembleCandidateIterator(
+@@ -208,10 +212,10 @@ func assembleCandidateIterator(
  
  // evictedFirst concatenates the groups with all evicted candidates first,
  // preserving the relative order of the groups within each part.
@@ -220,7 +221,7 @@ index 0d19a8473..77ae7ff05 100644
  		nonEvicted = append(nonEvicted, rest...)
  	}
 diff --git a/pkg/scheduler/preemption/classical_strategy.go b/pkg/scheduler/preemption/classical_strategy.go
-index d50c66d9a..86dd1d97d 100644
+index 70675604c..786915e36 100644
 --- a/pkg/scheduler/preemption/classical_strategy.go
 +++ b/pkg/scheduler/preemption/classical_strategy.go
 @@ -19,6 +19,7 @@ package preemption
@@ -231,15 +232,14 @@ index d50c66d9a..86dd1d97d 100644
  
  	"k8s.io/apimachinery/pkg/util/sets"
  	"sigs.k8s.io/controller-runtime/pkg/log"
-@@ -120,6 +121,7 @@ func classicalPreemptionAttempts(ctx context.Context, preemptor *Preemptor, pree
- func classicalTopologyRetryAttempts(ctx context.Context, preemptor *Preemptor, preemptionCtx *preemptionCtx) []topologyRetryAttempt {
- 	log := log.FromContext(ctx)
+@@ -122,24 +123,46 @@ func classicalTopologyRetryAttempts(ctx context.Context, preemptor *Preemptor, p
  	hierarchicalReclaimCtx, candidatesGenerator, attemptPossibleOpts := classicalPreemptionAttempts(ctx, preemptor, preemptionCtx)
-+	now := preemptor.clock.Now()
- 	reorderedIterator := classical.NewReorderedCandidateIterators(
- 		hierarchicalReclaimCtx, preemptor.enabledAfs, preemptionCtx.frsNeedPreemption,
- 		preemptionCtx.snapshot, preemptor.clock, policy.CandidatesOrdering,
-@@ -128,18 +130,40 @@ func classicalTopologyRetryAttempts(ctx context.Context, preemptor *Preemptor, p
+ 	now := preemptor.clock.Now()
+ 	orderedIterator := classical.NewOrderedCandidateIterators(
+-		hierarchicalReclaimCtx, preemptor.enabledAfs, preemptionCtx.frsNeedPreemption, preemptionCtx.snapshot,
++		hierarchicalReclaimCtx, preemptor.enabledAfs, preemptionCtx.frsNeedPreemption, preemptionCtx.snapshot, now,
+ 	)
+ 	stable := func(victims []reclaimVictim) bool {
  		return stableReclaim(log, preemptionCtx, preemptor.workloadOrdering, victims)
  	}
  	// verifyStable checks the targets a strategy settled on, which may include
@@ -286,7 +286,7 @@ index d50c66d9a..86dd1d97d 100644
  		}
  		if !stable(victims) {
  			return false, "a victim could reclaim its quota back"
-@@ -151,11 +175,11 @@ func classicalTopologyRetryAttempts(ctx context.Context, preemptor *Preemptor, p
+@@ -151,7 +174,7 @@ func classicalTopologyRetryAttempts(ctx context.Context, preemptor *Preemptor, p
  		allowBorrowing := opts.borrowing
  		attempts = append(attempts, topologyRetryAttempt{
  			allowBorrowing: allowBorrowing,
@@ -294,13 +294,8 @@ index d50c66d9a..86dd1d97d 100644
 +			candidates:     eligibleCandidates(preemptionCtx, candidatesGenerator, allowBorrowing),
  			stable:         stable,
  			strategy: func(preferred sets.Set[*workload.Info], keep func(*workload.Info) bool) iter.Seq[PreemptionStrategy] {
- 				iterator := reorderedIterator(func(a, b *workload.Info) int {
--					return policy.CandidatesPreferenceOrdering(log, preemptor.enabledAfs, a, b, preemptionCtx.preemptorCQ.Name, preferred.Has)
-+					return policy.CandidatesPreferenceOrderingAt(log, preemptor.enabledAfs, a, b, preemptionCtx.preemptorCQ.Name, now, preferred.Has)
- 				}, keep)
- 				return func(yield func(PreemptionStrategy) bool) {
- 					yield(newPreemptionStrategy(func(yieldCandidate func(*Target) bool) {
-@@ -178,6 +202,9 @@ func iterateOverCandidates(
+ 				iterator := orderedIterator(func(a, b *workload.Info) int {
+@@ -178,6 +201,9 @@ func iterateOverCandidates(
  	yield = policy.YieldFromSnapshot(preemptionCtx.snapshot, yield)
  	iterator.Reset()
  	for candidateWl, reason := iterator.Next(allowBorrowing); candidateWl != nil; candidateWl, reason = iterator.Next(allowBorrowing) {
@@ -310,7 +305,7 @@ index d50c66d9a..86dd1d97d 100644
  		candidate := &Target{
  			WorkloadInfo: candidateWl,
  			Reason:       reason,
-@@ -192,11 +219,37 @@ func iterateOverCandidates(
+@@ -192,11 +218,37 @@ func iterateOverCandidates(
  
  // eligibleCandidates returns every candidate the iterator offers for the
  // given borrowing option, ignoring the order.
@@ -351,7 +346,7 @@ index d50c66d9a..86dd1d97d 100644
 +	})
 +}
 diff --git a/pkg/scheduler/preemption/partial_preemption.go b/pkg/scheduler/preemption/partial_preemption.go
-index 7dd4f6dfd..d3ac4fece 100644
+index 7dd4f6dfd..c7211cac9 100644
 --- a/pkg/scheduler/preemption/partial_preemption.go
 +++ b/pkg/scheduler/preemption/partial_preemption.go
 @@ -22,6 +22,8 @@ import (
@@ -764,7 +759,7 @@ index 7dd4f6dfd..d3ac4fece 100644
  			return false
  		}
  		previous := v.keep
-@@ -306,74 +500,106 @@ func (p *partialPlan) fillBack(ctx context.Context) {
+@@ -306,74 +500,104 @@ func (p *partialPlan) fillBack(ctx context.Context) {
  		p.setKeep(v, previous)
  		return false
  	}
@@ -889,15 +884,13 @@ index 7dd4f6dfd..d3ac4fece 100644
 +		for i, ps := range podSets {
 +			if ps.name == psr.Name {
 +				if retainedCount := counts[i]; retainedCount >= 0 && retainedCount < psr.Count {
-+					// ScaledQuotaTo keeps the topology request, so a TAS PodSet frees its
-+					// domains only once it shrinks to zero.
-+					psr = *workload.ScaledQuotaTo(&psr, retainedCount)
++					psr = *psr.ScaledTo(retainedCount)
 +				}
 +				break
  			}
  		}
  		reduced.TotalRequests[idx] = psr
-@@ -405,23 +631,64 @@ func podSetRequestCount(info *workload.Info, podSet kueue.PodSetReference) int32
+@@ -405,23 +629,64 @@ func podSetRequestCount(info *workload.Info, podSet kueue.PodSetReference) int32
  func (p *Preemptor) partiallyPreempt(ctx context.Context, preemptor *workload.Info, target *Target) error {
  	pp := target.PartialPreemption
  	wlCopy := target.WorkloadInfo.Obj.DeepCopy()
@@ -969,7 +962,7 @@ index 7dd4f6dfd..d3ac4fece 100644
  // reporting whether the value changed.
  func setRetainedCount(wl *kueue.Workload, podSetName kueue.PodSetReference, count int32) bool {
 diff --git a/pkg/scheduler/preemption/policy/ordering.go b/pkg/scheduler/preemption/policy/ordering.go
-index 0d511dd14..e8cf9f20d 100644
+index 03295aa6a..6dd811b3a 100644
 --- a/pkg/scheduler/preemption/policy/ordering.go
 +++ b/pkg/scheduler/preemption/policy/ordering.go
 @@ -33,7 +33,8 @@ import (
@@ -987,50 +980,33 @@ index 0d511dd14..e8cf9f20d 100644
  	return cmputil.LazyOr(
  		func() int {
 -			return candidatesOrderingBeforePriority(log, afsEnabled, a, b, cq)
-+			return candidatesOrderingBeforePriority(log, afsEnabled, a, b, cq, now, true)
++			return candidatesOrderingBeforePriority(log, afsEnabled, a, b, cq, now)
  		},
  		func() int {
  			return cmp.Compare(
-@@ -73,7 +74,21 @@ func CandidatesOrdering(log logr.Logger, afsEnabled bool, a, b *workload.Info, c
- func CandidatesPreferenceOrdering(log logr.Logger, afsEnabled bool, a, b *workload.Info, cq kueue.ClusterQueueReference, preferred func(*workload.Info) bool) int {
+@@ -71,7 +72,7 @@ func CandidatesOrdering(log logr.Logger, afsEnabled bool, a, b *workload.Info, c
+ func CandidatesPreferenceOrdering(log logr.Logger, afsEnabled bool, a, b *workload.Info, cq kueue.ClusterQueueReference, now time.Time, preferred func(*workload.Info) bool) int {
  	return cmputil.LazyOr(
  		func() int {
 -			return candidatesOrderingBeforePriority(log, afsEnabled, a, b, cq)
-+			return candidatesOrderingBeforePriority(log, afsEnabled, a, b, cq, time.Time{}, false)
-+		},
-+		func() int {
-+			return cmputil.CompareBool(preferred(b), preferred(a))
-+		},
-+	)
-+}
-+
-+// CandidatesPreferenceOrderingAt is CandidatesPreferenceOrdering evaluated at
-+// now, so workloads with an in-flight partial preemption stay right after
-+// evicted ones when PartialPreemptionExtensions is enabled.
-+func CandidatesPreferenceOrderingAt(log logr.Logger, afsEnabled bool, a, b *workload.Info, cq kueue.ClusterQueueReference, now time.Time, preferred func(*workload.Info) bool) int {
-+	return cmputil.LazyOr(
-+		func() int {
-+			return candidatesOrderingBeforePriority(log, afsEnabled, a, b, cq, now, true)
++			return candidatesOrderingBeforePriority(log, afsEnabled, a, b, cq, now)
  		},
  		func() int {
  			return cmputil.CompareBool(preferred(b), preferred(a))
-@@ -82,7 +97,7 @@ func CandidatesPreferenceOrdering(log logr.Logger, afsEnabled bool, a, b *worklo
+@@ -83,7 +84,7 @@ func CandidatesPreferenceOrdering(log logr.Logger, afsEnabled bool, a, b *worklo
  }
  
  // candidatesOrderingBeforePriority compares criteria 0-2 of CandidatesOrdering.
 -func candidatesOrderingBeforePriority(log logr.Logger, afsEnabled bool, a, b *workload.Info, cq kueue.ClusterQueueReference) int {
-+func candidatesOrderingBeforePriority(log logr.Logger, afsEnabled bool, a, b *workload.Info, cq kueue.ClusterQueueReference, now time.Time, includeInFlight bool) int {
++func candidatesOrderingBeforePriority(log logr.Logger, afsEnabled bool, a, b *workload.Info, cq kueue.ClusterQueueReference, now time.Time) int {
  	return cmputil.LazyOr(
  		func() int {
  			return cmputil.CompareBool(
-@@ -90,6 +105,15 @@ func candidatesOrderingBeforePriority(log logr.Logger, afsEnabled bool, a, b *wo
+@@ -91,6 +92,12 @@ func candidatesOrderingBeforePriority(log logr.Logger, afsEnabled bool, a, b *wo
  				workload.IsEvicted(a.Obj),
  			)
  		},
 +		func() int {
-+			if !includeInFlight {
-+				return 0
-+			}
 +			return cmputil.CompareBool(
 +				workload.InFlightPartialPreemption(b.Obj, now),
 +				workload.InFlightPartialPreemption(a.Obj, now),
@@ -1041,10 +1017,10 @@ index 0d511dd14..e8cf9f20d 100644
  				a.ClusterQueue == cq,
 diff --git a/pkg/scheduler/preemption/policy/partial_extensions.go b/pkg/scheduler/preemption/policy/partial_extensions.go
 new file mode 100644
-index 000000000..3cdc12438
+index 000000000..bec8f61e8
 --- /dev/null
 +++ b/pkg/scheduler/preemption/policy/partial_extensions.go
-@@ -0,0 +1,79 @@
+@@ -0,0 +1,41 @@
 +/*
 +Copyright The Kubernetes Authors.
 +
@@ -1064,48 +1040,10 @@ index 000000000..3cdc12438
 +package policy
 +
 +import (
-+	"context"
-+
-+	"github.com/go-logr/logr"
-+
 +	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
-+	schdcache "sigs.k8s.io/kueue/pkg/cache/scheduler"
 +	"sigs.k8s.io/kueue/pkg/features"
 +	"sigs.k8s.io/kueue/pkg/workload"
 +)
-+
-+// SimulateTargetRemovals projects the targets out of the snapshot and returns
-+// the function that puts them back. With the PartialPreemptionExtensions
-+// feature gate, a partial target is replaced by what it retains (ReducedInfo),
-+// so a TAS PodSet frees its domains only once it shrinks to zero, and only the
-+// evicted targets leave the scheduling simulator. Without the gate every
-+// target is removed whole.
-+func SimulateTargetRemovals(ctx context.Context, log logr.Logger, snapshot *schdcache.Snapshot, targets []*Target) func() {
-+	if !features.Enabled(features.PartialPreemptionExtensions) {
-+		workloads := make([]*workload.Info, 0, len(targets))
-+		for _, t := range targets {
-+			workloads = append(workloads, t.WorkloadInfo)
-+		}
-+		return snapshot.SimulateRemovals(ctx, log, workloads)
-+	}
-+	replacements := make([]schdcache.WorkloadReplacement, 0, len(targets))
-+	evicted := make([]*workload.Info, 0, len(targets))
-+	for _, t := range targets {
-+		replacement := schdcache.WorkloadReplacement{Full: t.WorkloadInfo}
-+		if t.PartialPreemption != nil && t.PartialPreemption.ReducedInfo != nil {
-+			replacement.Reduced = t.PartialPreemption.ReducedInfo
-+		} else {
-+			evicted = append(evicted, t.WorkloadInfo)
-+		}
-+		replacements = append(replacements, replacement)
-+	}
-+	revertUsage := snapshot.SimulateWorkloadRemoval(replacements)
-+	revertPods := snapshot.SimulatePodRemoval(ctx, log, evicted)
-+	return func() {
-+		revertPods()
-+		revertUsage()
-+	}
-+}
 +
 +// PartialPreemptionOngoing reports whether wl already records a pending
 +// retained count at or below every (PodSet, count) requested by pp, so no new
@@ -1125,7 +1063,7 @@ index 000000000..3cdc12438
 +	return true
 +}
 diff --git a/pkg/scheduler/preemption/policy/types.go b/pkg/scheduler/preemption/policy/types.go
-index f375c69f5..21cfe0f8c 100644
+index f375c69f5..11db56bbd 100644
 --- a/pkg/scheduler/preemption/policy/types.go
 +++ b/pkg/scheduler/preemption/policy/types.go
 @@ -18,6 +18,7 @@ package policy
@@ -1136,15 +1074,7 @@ index f375c69f5..21cfe0f8c 100644
  	"time"
  
  	"k8s.io/apimachinery/pkg/types"
-@@ -26,6 +27,7 @@ import (
- 	kueuealpha "sigs.k8s.io/kueue/apis/kueue/v1alpha1"
- 	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
- 	"sigs.k8s.io/kueue/pkg/cache/scheduler"
-+	"sigs.k8s.io/kueue/pkg/features"
- 	"sigs.k8s.io/kueue/pkg/util/logging"
- 	stringsutils "sigs.k8s.io/kueue/pkg/util/strings"
- 	"sigs.k8s.io/kueue/pkg/workload"
-@@ -37,10 +39,36 @@ import (
+@@ -37,10 +38,36 @@ import (
  type PartialPreemptionTarget struct {
  	PodSet        kueue.PodSetReference
  	RetainedCount int32
@@ -1181,48 +1111,6 @@ index f375c69f5..21cfe0f8c 100644
  // Target represents a workload selected for preemption.
  type Target struct {
  	WorkloadInfo *workload.Info
-@@ -58,17 +86,38 @@ type Target struct {
- 
- // PreemptedUsage returns the usage that the target gives up. An evicted target
- // gives up all of its usage. A partially preempted one gives up the quota of
--// the Pods that it does not retain, and no TAS usage: partial preemption does
--// not shrink a PodSet with a topology request.
-+// the Pods that it does not retain, and under PartialPreemptionExtensions also
-+// the TAS usage of any PodSet shrunk to zero Pods (PodSets retaining at least
-+// one Pod keep their topology domains booked).
- func (t *Target) PreemptedUsage() workload.Usage {
- 	if t.PartialPreemption == nil {
- 		return t.WorkloadInfo.Usage()
- 	}
- 	before := t.WorkloadInfo.ResourceUsage().Assigned
- 	after := t.PartialPreemption.ReducedInfo.ResourceUsage().Assigned
--	return workload.Usage{Quota: workload.ResourceUsage{
-+	usage := workload.Usage{Quota: workload.ResourceUsage{
- 		Assigned: before.Sub(after),
- 	}}
-+	if features.Enabled(features.PartialPreemptionExtensions) {
-+		var dropped []workload.PodSetResources
-+		for i := range t.WorkloadInfo.TotalRequests {
-+			if i >= len(t.PartialPreemption.ReducedInfo.TotalRequests) {
-+				break
-+			}
-+			if len(podSetTASUsage(t.WorkloadInfo.TotalRequests[i])) > 0 &&
-+				len(podSetTASUsage(t.PartialPreemption.ReducedInfo.TotalRequests[i])) == 0 {
-+				dropped = append(dropped, t.WorkloadInfo.TotalRequests[i])
-+			}
-+		}
-+		if len(dropped) > 0 {
-+			usage.TAS = (&workload.Info{TotalRequests: dropped}).TASUsage()
-+		}
-+	}
-+	return usage
-+}
-+
-+func podSetTASUsage(ps workload.PodSetResources) workload.TASUsage {
-+	return (&workload.Info{TotalRequests: []workload.PodSetResources{ps}}).TASUsage()
- }
- 
- type ConfigurablePreemptionReasonData struct {
 diff --git a/pkg/scheduler/preemption/preemption.go b/pkg/scheduler/preemption/preemption.go
 index 7587daf03..ef8ca9a41 100644
 --- a/pkg/scheduler/preemption/preemption.go
@@ -1304,7 +1192,7 @@ index 85d05e127..9b1ba3ae0 100644
  	return l.stable(victims)
  }
 diff --git a/pkg/scheduler/scheduler.go b/pkg/scheduler/scheduler.go
-index b83dde13c..0d2f69aca 100644
+index 9b4f65f00..841940729 100644
 --- a/pkg/scheduler/scheduler.go
 +++ b/pkg/scheduler/scheduler.go
 @@ -1266,12 +1266,7 @@ func (s *Scheduler) evictWorkloadAfterFailedTASReplacement(ctx context.Context,
@@ -1317,16 +1205,16 @@ index b83dde13c..0d2f69aca 100644
 -		targetWorkloads = append(targetWorkloads, t.WorkloadInfo)
 -	}
 -	return snapshot.SimulateRemovals(ctx, log, targetWorkloads)
-+	return policy.SimulateTargetRemovals(ctx, log, snapshot, slices.Collect(maps.Values(preemptedWorkloads)))
++	return snapshot.SimulateReplacements(ctx, log, preemption.WorkloadReplacements(slices.Collect(maps.Values(preemptedWorkloads))))
  }
  
  // admit sets the admitting clusterQueue and flavors into the workload of
 diff --git a/pkg/workload/partial_preemption_extensions.go b/pkg/workload/partial_preemption_extensions.go
 new file mode 100644
-index 000000000..edde34990
+index 000000000..b979afb6b
 --- /dev/null
 +++ b/pkg/workload/partial_preemption_extensions.go
-@@ -0,0 +1,169 @@
+@@ -0,0 +1,153 @@
 +/*
 +Copyright The Kubernetes Authors.
 +
@@ -1363,7 +1251,8 @@ index 000000000..edde34990
 +// PartialPreemptionPodSets returns the PodSets of wl that can be shrunk under partial
 +// preemption, in Spec.PodSets order. When PartialPreemptionExtensions is disabled, it
 +// delegates to upstream PartialPreemptionPodSet (single non-TAS PodSet only). When
-+// enabled, multiple shrinkable PodSets and TAS PodSets are allowed.
++// enabled, several PodSets can shrink, and one that upstream cannot shrink does not
++// keep the others whole.
 +func PartialPreemptionPodSets(wl *kueue.Workload, requests []PodSetResources) []kueue.PodSetReference {
 +	if wl == nil {
 +		return nil
@@ -1387,7 +1276,8 @@ index 000000000..edde34990
 +		}
 +		for j := range requests {
 +			psr := &requests[j]
-+			if psr.Name != ps.Name || psr.Count <= *ps.PartialPreemption.MinRetainedCount {
++			if psr.Name != ps.Name || psr.Count <= *ps.PartialPreemption.MinRetainedCount ||
++				(psr.TopologyRequest != nil && !canShrinkTopology(ps)) {
 +				continue
 +			}
 +			shrinkable = append(shrinkable, ps.Name)
@@ -1395,24 +1285,6 @@ index 000000000..edde34990
 +		}
 +	}
 +	return shrinkable
-+}
-+
-+// ScaledQuotaTo returns a copy of psr with its quota scaled to n pods while preserving
-+// TopologyRequest and DelayedTopologyRequest under PartialPreemptionExtensions.
-+// When PartialPreemptionExtensions is disabled, it delegates to psr.ScaledTo(n).
-+func ScaledQuotaTo(psr *PodSetResources, n int32) *PodSetResources {
-+	if psr == nil {
-+		return nil
-+	}
-+	if !features.Enabled(features.PartialPreemptionExtensions) {
-+		return psr.ScaledTo(n)
-+	}
-+	untagged := *psr
-+	untagged.TopologyRequest = nil
-+	scaled := untagged.ScaledTo(n)
-+	scaled.TopologyRequest = psr.TopologyRequest
-+	scaled.DelayedTopologyRequest = psr.DelayedTopologyRequest
-+	return scaled
 +}
 +
 +// PartialPreemptionRequest returns the preemptor reference and request timestamp
@@ -1496,6 +1368,33 @@ index 000000000..edde34990
 +	}
 +	return false
 +}
+diff --git a/pkg/controller/tas/topology_ungater_test.go b/pkg/controller/tas/topology_ungater_test.go
+index 4d8f12bef..bfbcf16ee 100644
+--- a/pkg/controller/tas/topology_ungater_test.go
++++ b/pkg/controller/tas/topology_ungater_test.go
+@@ -5139,6 +5139,22 @@ func TestTopologyUngater_ElasticJobs_Reconciler(t *testing.T) {
+ 					PartialPreemptionRetainedCount(2).TopologyAssignment(survivorAssignment).Obj(),
+ 			).Obj()},
+ 		},
++		"domains that outlived the quota of a completed partial preemption are released": {
++			workloads: []kueue.Workload{*origin.Clone().Obj(), *partiallyPreempted.Clone().
++				ReserveQuotaAt(utiltestingapi.MakeAdmission("cq").PodSets(
++					utiltestingapi.MakePodSetAssignment("workers").Count(2).ResourceUsage(corev1.ResourceCPU, "2").
++						PartialPreemptionRetainedCount(2).TopologyAssignment(originalAssignment).Obj(),
++				).Obj(), now).AdmittedAt(true, now).Obj()},
++			pods:              []corev1.Pod{*survivor.Clone().Obj(), *secondSurvivor.Clone().Obj(), *recreated.Clone().Obj()},
++			wantPods:          []corev1.Pod{*survivor.Clone().Obj(), *secondSurvivor.Clone().Obj(), *recreated.Clone().Obj()},
++			nodes:             shrinkNodes,
++			elasticTAS:        true,
++			partialPreemption: true,
++			wantAdmissions: map[string]*kueue.Admission{"replacement": utiltestingapi.MakeAdmission("cq").PodSets(
++				utiltestingapi.MakePodSetAssignment("workers").Count(2).ResourceUsage(corev1.ResourceCPU, "2").
++					PartialPreemptionRetainedCount(2).TopologyAssignment(survivorAssignment).Obj(),
++			).Obj()},
++		},
+ 		"partial preemption gives no Pod the domain of a Pod that holds it behind the elastic gate": {
+ 			workloads: []kueue.Workload{*origin.Clone().Obj(), *partiallyPreempted.Clone().
+ 				PodSets(*utiltestingapi.MakePodSet("workers", 3).Obj()).
 diff --git a/pkg/features/kube_features_test.go b/pkg/features/kube_features_test.go
 index bbf39d2d1..1552377da 100644
 --- a/pkg/features/kube_features_test.go
@@ -1569,6 +1468,19 @@ index 3fec07e60..7c80b0159 100644
  	if len(evictedPrefix) != 1 || len(nonEvicted) != 3 {
  		t.Errorf("splitEvicted got %d evicted and %d non-evicted candidates, want 1 and 3; evicted candidates must form a prefix", len(evictedPrefix), len(nonEvicted))
  	}
+diff --git a/pkg/scheduler/preemption/classical/ordered_candidates_test.go b/pkg/scheduler/preemption/classical/ordered_candidates_test.go
+index 0cf438307..532e35681 100644
+--- a/pkg/scheduler/preemption/classical/ordered_candidates_test.go
++++ b/pkg/scheduler/preemption/classical/ordered_candidates_test.go
+@@ -86,7 +86,7 @@ func TestOrderedCandidateIteratorsFollowLocalQueueUsage(t *testing.T) {
+ 			Cq:                snapshot.ClusterQueue("preemptor"),
+ 			FrsNeedPreemption: frs,
+ 			Requests:          resources.FlavorResourceQuantities{{Flavor: "default", Resource: corev1.ResourceCPU}: resources.NewAmount(1000)},
+-		}, true, frs, snapshot)
++		}, true, frs, snapshot, now)
+ 		iterator := iterators(func(a, b *workload.Info) int {
+ 			return policy.CandidatesPreferenceOrdering(log, true, a, b, "preemptor", now, func(wl *workload.Info) bool { return preferred.Has(wl.Obj.Name) })
+ 		}, func(*workload.Info) bool { return true })
 diff --git a/pkg/scheduler/preemption/flavor_split_test.go b/pkg/scheduler/preemption/flavor_split_test.go
 index 3f6762156..5f9adc880 100644
 --- a/pkg/scheduler/preemption/flavor_split_test.go
@@ -1732,7 +1644,7 @@ index 3f6762156..5f9adc880 100644
  }
 diff --git a/pkg/scheduler/preemption/partial_plan_property_test.go b/pkg/scheduler/preemption/partial_plan_property_test.go
 new file mode 100644
-index 000000000..3e90951c6
+index 000000000..e7c122864
 --- /dev/null
 +++ b/pkg/scheduler/preemption/partial_plan_property_test.go
 @@ -0,0 +1,340 @@
@@ -2029,10 +1941,10 @@ index 000000000..3e90951c6
 +						psr := tgt.WorkloadInfo.TotalRequests[i]
 +						if psr.Name == psName {
 +							if raisedCount < psr.Count {
-+								psr = *workload.ScaledQuotaTo(&psr, raisedCount)
++								psr = *psr.ScaledTo(raisedCount)
 +							}
 +						} else if c, shrunk := shrunkMap[psr.Name]; shrunk {
-+							psr = *workload.ScaledQuotaTo(&psr, c)
++							psr = *psr.ScaledTo(c)
 +						}
 +						raisedInfo.TotalRequests[i] = psr
 +					}
@@ -2078,10 +1990,10 @@ index 000000000..3e90951c6
 +}
 diff --git a/pkg/scheduler/preemption/partial_preemption_multi_test.go b/pkg/scheduler/preemption/partial_preemption_multi_test.go
 new file mode 100644
-index 000000000..3e30b7e76
+index 000000000..63a6e4467
 --- /dev/null
 +++ b/pkg/scheduler/preemption/partial_preemption_multi_test.go
-@@ -0,0 +1,575 @@
+@@ -0,0 +1,562 @@
 +/*
 +Copyright The Kubernetes Authors.
 +
@@ -2132,6 +2044,8 @@ index 000000000..3e30b7e76
 +		features.ElasticJobsViaWorkloadSlices: true,
 +		features.ReclaimablePods:              true,
 +		features.PartialPreemptionExtensions:  true,
++
++		features.ElasticJobsViaWorkloadSlicesWithTAS: true,
 +	})
 +}
 +
@@ -2345,53 +2259,38 @@ index 000000000..3e30b7e76
 +			Obj()
 +	}
 +
-+	t.Run("shrinking above zero keeps TopologyRequest and TAS usage", func(t *testing.T) {
-+		enablePartialPreemptionExtensions(t)
-+		features.SetFeatureGateDuringTest(t, features.TopologyAwareScheduling, true)
-+		fixture := newPlanFixture(t, nil,
-+			[]*kueue.ClusterQueue{partialPreemptionClusterQueue("5")},
-+			[]*kueue.Workload{makeTASVictim(5, 1)},
-+			utiltestingapi.MakeWorkload("preemptor", "default").Priority(10).Request(corev1.ResourceCPU, "3").Obj(),
-+		)
-+		targets := fixture.search(t, fixture.preemptor.getPreemptionStrategyIterator(fixture.ctx, fixture.pCtx))
-+		if len(targets) != 1 || targets[0].PartialPreemption == nil {
-+			t.Fatalf("expected 1 partial preemption target, got %+v", targets)
-+		}
-+		pp := targets[0].PartialPreemption
-+		if pp.RetainedCount != 2 {
-+			t.Fatalf("RetainedCount = %d, want 2", pp.RetainedCount)
-+		}
-+		if pp.ReducedInfo.TotalRequests[0].TopologyRequest == nil {
-+			t.Fatalf("ReducedInfo lost TopologyRequest")
-+		}
-+		if tasUsage := pp.ReducedInfo.TASUsage(); len(tasUsage) == 0 {
-+			t.Errorf("ReducedInfo.TASUsage() is empty at count 2, want domains still booked")
-+		}
-+	})
-+
-+	t.Run("shrinking to zero keeps TopologyRequest and frees TAS usage", func(t *testing.T) {
-+		enablePartialPreemptionExtensions(t)
-+		features.SetFeatureGateDuringTest(t, features.TopologyAwareScheduling, true)
-+		fixture := newPlanFixture(t, nil,
-+			[]*kueue.ClusterQueue{partialPreemptionClusterQueue("4")},
-+			[]*kueue.Workload{makeTASVictim(4, 0)},
-+			utiltestingapi.MakeWorkload("preemptor", "default").Priority(10).Request(corev1.ResourceCPU, "4").Obj(),
-+		)
-+		targets := fixture.search(t, fixture.preemptor.getPreemptionStrategyIterator(fixture.ctx, fixture.pCtx))
-+		if len(targets) != 1 || targets[0].PartialPreemption == nil {
-+			t.Fatalf("expected 1 partial preemption target, got %+v", targets)
-+		}
-+		pp := targets[0].PartialPreemption
-+		if pp.RetainedCount != 0 {
-+			t.Fatalf("RetainedCount = %d, want 0", pp.RetainedCount)
-+		}
-+		if pp.ReducedInfo.TotalRequests[0].TopologyRequest == nil {
-+			t.Fatalf("ReducedInfo lost TopologyRequest at count 0")
-+		}
-+		if tasUsage := pp.ReducedInfo.TASUsage(); len(tasUsage) != 0 {
-+			t.Errorf("ReducedInfo.TASUsage() = %+v, want empty at count 0", tasUsage)
-+		}
-+	})
++	for name, tc := range map[string]struct {
++		count, floor, want int32
++		wantDomains        map[string]int32
++	}{
++		"shrinking above zero keeps the domains of the retained pods": {count: 5, floor: 1, want: 2, wantDomains: map[string]int32{"rack-1": 2}},
++		"shrinking to zero frees every domain":                        {count: 3, floor: 0, want: 0, wantDomains: map[string]int32{}},
++	} {
++		t.Run(name, func(t *testing.T) {
++			enablePartialPreemptionExtensions(t)
++			features.SetFeatureGateDuringTest(t, features.TopologyAwareScheduling, true)
++			fixture := newPlanFixture(t, nil,
++				[]*kueue.ClusterQueue{partialPreemptionClusterQueue(fmt.Sprint(tc.count))},
++				[]*kueue.Workload{makeTASVictim(tc.count, tc.floor)},
++				utiltestingapi.MakeWorkload("preemptor", "default").Priority(10).Request(corev1.ResourceCPU, "3").Obj(),
++			)
++			targets := fixture.search(t, fixture.preemptor.getPreemptionStrategyIterator(fixture.ctx, fixture.pCtx))
++			if len(targets) != 1 || targets[0].PartialPreemption == nil {
++				t.Fatalf("expected 1 partial preemption target, got %+v", targets)
++			}
++			pp := targets[0].PartialPreemption
++			if pp.RetainedCount != tc.want {
++				t.Fatalf("RetainedCount = %d, want %d", pp.RetainedCount, tc.want)
++			}
++			got := map[string]int32{}
++			for _, d := range pp.ReducedInfo.TotalRequests[0].TopologyRequest.DomainRequests {
++				got[d.Values[0]] = d.Count
++			}
++			if diff := cmp.Diff(tc.wantDomains, got); diff != "" {
++				t.Errorf("retained domains (-want,+got):\n%s", diff)
++			}
++		})
++	}
 +}
 +
 +func TestPartialPreemptionExtensionsTimeoutEscalation(t *testing.T) {
@@ -2659,7 +2558,7 @@ index 000000000..3e30b7e76
 +}
 diff --git a/pkg/scheduler/preemption/partial_preemption_ordering_test.go b/pkg/scheduler/preemption/partial_preemption_ordering_test.go
 new file mode 100644
-index 000000000..37c7b6061
+index 000000000..fd35b6da1
 --- /dev/null
 +++ b/pkg/scheduler/preemption/partial_preemption_ordering_test.go
 @@ -0,0 +1,271 @@
@@ -2795,10 +2694,10 @@ index 000000000..37c7b6061
 +				t.Errorf("CandidatesOrdering mismatch (-want,+got):\n%s", diff)
 +			}
 +
-+			// CandidatesPreferenceOrderingAt must keep evicted and in-flight before preferred normal workloads.
++			// CandidatesPreferenceOrdering must keep evicted and in-flight before preferred normal workloads.
 +			preferred := func(w *workload.Info) bool { return w.Obj.Name == "timed-out" }
 +			slices.SortStableFunc(infos, func(a, b *workload.Info) int {
-+				return policy.CandidatesPreferenceOrderingAt(log, false, a, b, "cq", tc.evalNow, preferred)
++				return policy.CandidatesPreferenceOrdering(log, false, a, b, "cq", tc.evalNow, preferred)
 +			})
 +			gotPref := make([]string, len(infos))
 +			for i, info := range infos {
@@ -2811,7 +2710,7 @@ index 000000000..37c7b6061
 +				wantPref = []string{"evicted", "timed-out", "normal-low", "in-flight"}
 +			}
 +			if diff := cmp.Diff(wantPref, gotPref); diff != "" {
-+				t.Errorf("CandidatesPreferenceOrderingAt mismatch (-want,+got):\n%s", diff)
++				t.Errorf("CandidatesPreferenceOrdering mismatch (-want,+got):\n%s", diff)
 +			}
 +		})
 +	}
@@ -2936,10 +2835,10 @@ index 000000000..37c7b6061
 +}
 diff --git a/pkg/scheduler/preemption/partial_preemption_tas_test.go b/pkg/scheduler/preemption/partial_preemption_tas_test.go
 new file mode 100644
-index 000000000..6932aee23
+index 000000000..48e532cb0
 --- /dev/null
 +++ b/pkg/scheduler/preemption/partial_preemption_tas_test.go
-@@ -0,0 +1,538 @@
+@@ -0,0 +1,496 @@
 +/*
 +Copyright The Kubernetes Authors.
 +
@@ -2994,6 +2893,8 @@ index 000000000..6932aee23
 +		features.ElasticJobsViaWorkloadSlices: true,
 +		features.ReclaimablePods:              true,
 +		features.PartialPreemptionExtensions:  enabled,
++
++		features.ElasticJobsViaWorkloadSlicesWithTAS: enabled,
 +	})
 +}
 +
@@ -3090,22 +2991,18 @@ index 000000000..6932aee23
 +		floor        int32
 +		wantPartial  bool
 +		wantRetained int32
-+		wantFreedTAS bool
 +	}{
-+		"unconstrained floor 1 keeps domains booked so whole eviction is needed": {
-+			extensions: true, preferred: false, floor: 1, wantPartial: false, wantFreedTAS: true,
++		"unconstrained victim shrinks by the pod whose node the preemptor needs": {
++			extensions: true, preferred: false, floor: 0, wantPartial: true, wantRetained: 1,
 +		},
-+		"unconstrained floor 0 shrinks to 0 and frees domains": {
-+			extensions: true, preferred: false, floor: 0, wantPartial: true, wantRetained: 0, wantFreedTAS: true,
++		"preferred victim shrinks by the pod whose node the preemptor needs": {
++			extensions: true, preferred: true, floor: 1, wantPartial: true, wantRetained: 1,
 +		},
-+		"preferred floor 1 keeps domains booked so whole eviction is needed": {
-+			extensions: true, preferred: true, floor: 1, wantPartial: false, wantFreedTAS: true,
++		"victim that must keep both pods is evicted whole": {
++			extensions: true, preferred: false, floor: 2, wantPartial: false,
 +		},
-+		"preferred floor 0 shrinks to 0 and frees domains": {
-+			extensions: true, preferred: true, floor: 0, wantPartial: true, wantRetained: 0, wantFreedTAS: true,
-+		},
-+		"gate off evicts TAS floor 0 victim whole": {
-+			extensions: false, preferred: false, floor: 0, wantPartial: false, wantFreedTAS: true,
++		"gates off evicts the victim whole": {
++			extensions: false, preferred: false, floor: 0, wantPartial: false,
 +		},
 +	}
 +
@@ -3118,8 +3015,8 @@ index 000000000..6932aee23
 +
 +				ctx, log := utiltesting.ContextWithLog(t)
 +				// Two 2-CPU nodes; victim occupies 1 CPU on each node (2 pods total).
-+				// Preemptor requires a single 2-CPU node, so shrinking victim to 1 keeps
-+				// both nodes booked and cannot satisfy the preemptor; shrinking to 0 frees them.
++				// Preemptor requires a single 2-CPU node, so shrinking victim to 1 frees
++				// the second node and is enough.
 +				victim := makeTASPartialVictim("victim", "cq", 1, 2, tc.floor, tc.preferred, []string{"n1", "n2"}, now.Add(-time.Hour))
 +				cq := utiltestingapi.MakeClusterQueue("cq").
 +					ResourceGroup(*utiltestingapi.MakeFlavorQuotas("tas").Resource(corev1.ResourceCPU, "4").Obj()).
@@ -3148,10 +3045,6 @@ index 000000000..6932aee23
 +				if tc.wantPartial && target.PartialPreemption.RetainedCount != tc.wantRetained {
 +					t.Fatalf("RetainedCount: got %d, want %d", target.PartialPreemption.RetainedCount, tc.wantRetained)
 +				}
-+				usage := target.PreemptedUsage()
-+				if gotFreedTAS := len(usage.TAS["tas"]) > 0; gotFreedTAS != tc.wantFreedTAS {
-+					t.Fatalf("PreemptedUsage().TAS freed: got %t, want %t (usage=%+v)", gotFreedTAS, tc.wantFreedTAS, usage)
-+				}
 +				if diff := cmp.Diff(pristine, snapshot, configurableSnapCmpOpts); diff != "" {
 +					t.Errorf("GetTargets mutated snapshot (-before,+after):\n%s", diff)
 +				}
@@ -3161,42 +3054,6 @@ index 000000000..6932aee23
 +			})
 +		}
 +	}
-+
-+	// Verify PreemptedUsage reports no freed TAS domains when a TAS PodSet shrinks
-+	// to count 1, and full freed TAS domains when shrunk to count 0.
-+	t.Run("PreemptedUsage TAS delta at count 1 vs 0", func(t *testing.T) {
-+		features.SetFeatureGateDuringTest(t, features.TopologyAwareScheduling, true)
-+		setPartialPreemptionExtensions(t, true)
-+		_, log := utiltesting.ContextWithLog(t)
-+		victim := makeTASPartialVictim("victim", "cq", 1, 2, 0, false, []string{"n1", "n2"}, now.Add(-time.Hour))
-+		info := workload.NewInfo(log, victim)
-+
-+		shrunkToOne := &Target{
-+			WorkloadInfo: info,
-+			PartialPreemption: &policy.PartialPreemptionTarget{
-+				PodSet:        "main",
-+				RetainedCount: 1,
-+				ReducedInfo:   reducedInfoForPartialPreemption(info, []shrinkablePodSet{{name: "main", full: 2, step: 1}}, []int32{1}),
-+			},
-+		}
-+		u1 := shrunkToOne.PreemptedUsage()
-+		if len(u1.TAS) != 0 {
-+			t.Errorf("expected no freed TAS usage when shrunk to 1, got %+v", u1.TAS)
-+		}
-+
-+		shrunkToZero := &Target{
-+			WorkloadInfo: info,
-+			PartialPreemption: &policy.PartialPreemptionTarget{
-+				PodSet:        "main",
-+				RetainedCount: 0,
-+				ReducedInfo:   reducedInfoForPartialPreemption(info, []shrinkablePodSet{{name: "main", full: 2, step: 1}}, []int32{0}),
-+			},
-+		}
-+		u0 := shrunkToZero.PreemptedUsage()
-+		if diff := cmp.Diff(info.TASUsage(), u0.TAS, snapCmpOpts); diff != "" {
-+			t.Errorf("expected full freed TAS usage when shrunk to 0 (-want,+got):\n%s", diff)
-+		}
-+	})
 +}
 +
 +func TestPartialPreemptionTopologyRetryStableNoDoubleCount(t *testing.T) {
@@ -3457,7 +3314,7 @@ index 000000000..6932aee23
 +			}
 +
 +			// Simulate first preemption in snapshot (replaces victim 4->2).
-+			revert := policy.SimulateTargetRemovals(ctx, log, f.pCtx.snapshot, firstTargets)
++			revert := f.pCtx.snapshot.SimulateReplacements(ctx, log, WorkloadReplacements(firstTargets))
 +			defer revert()
 +			if !shrunkThisCycle(&preemptionCtx{snapshot: f.pCtx.snapshot}, victimInfo) {
 +				t.Fatal("victim shrunk this cycle was not detected by shrunkThisCycle")
@@ -3480,10 +3337,10 @@ index 000000000..6932aee23
 +}
 diff --git a/pkg/scheduler/scheduler_partial_preemption_tas_test.go b/pkg/scheduler/scheduler_partial_preemption_tas_test.go
 new file mode 100644
-index 000000000..958759073
+index 000000000..900226f54
 --- /dev/null
 +++ b/pkg/scheduler/scheduler_partial_preemption_tas_test.go
-@@ -0,0 +1,360 @@
+@@ -0,0 +1,364 @@
 +/*
 +Copyright The Kubernetes Authors.
 +
@@ -3542,15 +3399,17 @@ index 000000000..958759073
 +		features.ElasticJobsViaWorkloadSlices: true,
 +		features.ReclaimablePods:              true,
 +		features.PartialPreemptionExtensions:  enabled,
++
++		features.ElasticJobsViaWorkloadSlicesWithTAS: enabled,
 +	})
 +}
 +
 +// TestSchedulerPartialPreemptionTASWaitsThenAdmits verifies a full scheduling
 +// lifecycle for a TAS shrink:
-+//  1. Preemptor triggers a partial preemption shrinking a TAS victim to 0.
++//  1. Preemptor triggers a partial preemption shrinking a TAS victim to 1.
 +//  2. While the shrink is in flight (including with a deleting residual TAS Pod),
 +//     the preemptor parks / waits without evicting the victim whole.
-+//  3. Once the victim's admitted count drops to 0 (and the residual Pod is gone),
++//  3. Once the victim's admitted count drops to 1 (and the residual Pod is gone),
 +//     the next scheduling cycle admits the preemptor onto the freed node.
 +func TestSchedulerPartialPreemptionTASWaitsThenAdmits(t *testing.T) {
 +	for _, cacheEnabled := range []bool{false, true} {
@@ -3628,7 +3487,7 @@ index 000000000..958759073
 +			defer cancel()
 +			go qManager.CleanUpOnContext(ctx)
 +
-+			// Cycle 1: preemptor issues a partial preemption shrinking victim to 0.
++			// Cycle 1: preemptor issues a partial preemption shrinking victim to 1.
 +			s.schedule(ctx)
 +			wg.Wait()
 +
@@ -3640,8 +3499,8 @@ index 000000000..958759073
 +				t.Fatalf("victim was evicted whole instead of partially preempted")
 +			}
 +			retained, ok := workload.PreemptionRetainedCount(&gotVictim, "main")
-+			if !ok || retained != 0 {
-+				t.Fatalf("expected victim RetainedCount=0, got (%d, %t)", retained, ok)
++			if !ok || retained != 1 {
++				t.Fatalf("expected victim RetainedCount=1, got (%d, %t)", retained, ok)
 +			}
 +			var gotPreemptor kueue.Workload
 +			if err := cl.Get(ctx, types.NamespacedName{Namespace: "default", Name: "preemptor"}, &gotPreemptor); err != nil {
@@ -3693,12 +3552,14 @@ index 000000000..958759073
 +			}
 +			fakeClock.SetTime(now)
 +
-+			// Cycle 2: victim's admitted count drops to 0 and its deleting Pod is removed.
++			// Cycle 2: victim's admitted count drops to 1 and its deleting Pod is removed.
 +			shrunkVictim := gotVictim.DeepCopy()
-+			shrunkVictim.Status.Admission.PodSetAssignments[0].Count = new(int32(0))
++			shrunkVictim.Status.Admission.PodSetAssignments[0].Count = new(int32(1))
 +			shrunkVictim.Status.Admission.PodSetAssignments[0].ResourceUsage = corev1.ResourceList{
-+				corev1.ResourceCPU: resource.MustParse("0"),
++				corev1.ResourceCPU: resource.MustParse("1"),
 +			}
++			shrunkVictim.Status.Admission.PodSetAssignments[0].TopologyAssignment = utiltestingapi.MakeTopologyAssignment([]string{corev1.LabelHostname}).
++				Domain(utiltestingapi.MakeTopologyDomainAssignment([]string{"n1"}, 1).Obj()).Obj()
 +			if err := cl.Status().Update(ctx, shrunkVictim); err != nil {
 +				t.Fatal(err)
 +			}
@@ -3715,7 +3576,7 @@ index 000000000..958759073
 +				t.Fatal(err)
 +			}
 +			if !workload.HasQuotaReservation(&gotPreemptor) {
-+				t.Fatalf("expected preemptor to be admitted after victim shrank to 0; conditions: %+v", gotPreemptor.Status.Conditions)
++				t.Fatalf("expected preemptor to be admitted after victim shrank to 1; conditions: %+v", gotPreemptor.Status.Conditions)
 +			}
 +			if gotPreemptor.Status.Admission == nil || len(gotPreemptor.Status.Admission.PodSetAssignments) != 1 ||
 +				gotPreemptor.Status.Admission.PodSetAssignments[0].TopologyAssignment == nil {
@@ -3846,10 +3707,10 @@ index 000000000..958759073
 +}
 diff --git a/pkg/workload/partial_preemption_extensions_test.go b/pkg/workload/partial_preemption_extensions_test.go
 new file mode 100644
-index 000000000..1e170f9ee
+index 000000000..493ec0449
 --- /dev/null
 +++ b/pkg/workload/partial_preemption_extensions_test.go
-@@ -0,0 +1,890 @@
+@@ -0,0 +1,725 @@
 +/*
 +Copyright The Kubernetes Authors.
 +
@@ -3917,6 +3778,7 @@ index 000000000..1e170f9ee
 +	}
 +
 +	cases := map[string]struct {
++		withoutElasticTAS       bool
 +		partialPreemption       bool
 +		extensions              bool
 +		ignorePreviousAdmission bool
@@ -4028,6 +3890,20 @@ index 000000000..1e170f9ee
 +				{Name: "workers-plain", Count: 4},
 +			},
 +			want: []kueue.PodSetReference{"workers-tas", "workers-plain"},
++		},
++		"gate on: TAS PodSets need ElasticJobsViaWorkloadSlicesWithTAS": {
++			partialPreemption: true,
++			extensions:        true,
++			withoutElasticTAS: true,
++			wl: makeWorkload(true,
++				makePodSet("workers-tas", 4, ptr.To[int32](0)),
++				makePodSet("workers-plain", 4, ptr.To[int32](2)),
++			),
++			requests: []PodSetResources{
++				{Name: "workers-tas", Count: 4, TopologyRequest: tasReq},
++				{Name: "workers-plain", Count: 4},
++			},
++			want: []kueue.PodSetReference{"workers-plain"},
 +		},
 +		"gate on: not opted in": {
 +			partialPreemption: true,
@@ -4150,191 +4026,11 @@ index 000000000..1e170f9ee
 +		t.Run(name, func(t *testing.T) {
 +			features.SetFeatureGateDuringTest(t, features.PartialPreemption, tc.partialPreemption)
 +			features.SetFeatureGateDuringTest(t, features.PartialPreemptionExtensions, tc.extensions)
++			features.SetFeatureGateDuringTest(t, features.ElasticJobsViaWorkloadSlicesWithTAS, tc.extensions && !tc.withoutElasticTAS)
 +			features.SetFeatureGateDuringTest(t, features.WaitForPodsReadyIgnorePreviousAdmission, tc.ignorePreviousAdmission)
 +			got := PartialPreemptionPodSets(tc.wl, tc.requests)
 +			if diff := cmp.Diff(tc.want, got); diff != "" {
 +				t.Errorf("PartialPreemptionPodSets() mismatch (-want +got):\n%s", diff)
-+			}
-+		})
-+	}
-+}
-+
-+func TestScaledQuotaTo(t *testing.T) {
-+	delayedReady := kueue.DelayedTopologyRequestStateReady
-+	makeTAS := func() *PodSetResources {
-+		return &PodSetResources{
-+			Name:     "workers",
-+			Count:    4,
-+			Requests: resources.NewRequestsFromMap(map[corev1.ResourceName]int64{corev1.ResourceCPU: 4000, corev1.ResourceMemory: 8000}),
-+			Flavors:  map[corev1.ResourceName]kueue.ResourceFlavorReference{corev1.ResourceCPU: "tas-flavor"},
-+			TopologyRequest: &TopologyRequest{
-+				Levels: []string{"kubernetes.io/hostname"},
-+				DomainRequests: []TopologyDomainRequests{
-+					{
-+						Values:            []string{"node-1"},
-+						SinglePodRequests: resources.NewRequestsFromMap(map[corev1.ResourceName]int64{corev1.ResourceCPU: 1000}),
-+						Count:             4,
-+					},
-+				},
-+			},
-+			DelayedTopologyRequest: &delayedReady,
-+		}
-+	}
-+
-+	cases := map[string]struct {
-+		extensions  bool
-+		psr         *PodSetResources
-+		n           int32
-+		wantNil     bool
-+		wantCount   int32
-+		wantCPU     int64
-+		wantMem     int64
-+		wantTAS     bool
-+		wantDelayed bool
-+		wantTASUsed bool
-+	}{
-+		"gate off: nil returns nil": {
-+			extensions: false,
-+			psr:        nil,
-+			n:          2,
-+			wantNil:    true,
-+		},
-+		"gate on: nil returns nil": {
-+			extensions: true,
-+			psr:        nil,
-+			n:          2,
-+			wantNil:    true,
-+		},
-+		"gate off: non-TAS scales quota": {
-+			extensions: false,
-+			psr: &PodSetResources{
-+				Name:     "workers",
-+				Count:    4,
-+				Requests: resources.NewRequestsFromMap(map[corev1.ResourceName]int64{corev1.ResourceCPU: 4000, corev1.ResourceMemory: 8000}),
-+				Flavors:  map[corev1.ResourceName]kueue.ResourceFlavorReference{corev1.ResourceCPU: "f1"},
-+			},
-+			n:         2,
-+			wantCount: 2,
-+			wantCPU:   2000,
-+			wantMem:   4000,
-+		},
-+		"gate off: TAS stays unscaled (delegates to ScaledTo)": {
-+			extensions:  false,
-+			psr:         makeTAS(),
-+			n:           0,
-+			wantCount:   4,
-+			wantCPU:     4000,
-+			wantMem:     8000,
-+			wantTAS:     true,
-+			wantDelayed: true,
-+			wantTASUsed: true,
-+		},
-+		"gate on: non-TAS scales quota": {
-+			extensions: true,
-+			psr: &PodSetResources{
-+				Name:     "workers",
-+				Count:    4,
-+				Requests: resources.NewRequestsFromMap(map[corev1.ResourceName]int64{corev1.ResourceCPU: 4000, corev1.ResourceMemory: 8000}),
-+				Flavors:  map[corev1.ResourceName]kueue.ResourceFlavorReference{corev1.ResourceCPU: "f1"},
-+			},
-+			n:         1,
-+			wantCount: 1,
-+			wantCPU:   1000,
-+			wantMem:   2000,
-+		},
-+		"gate on: TAS scaled above zero scales quota and keeps TAS usage": {
-+			extensions:  true,
-+			psr:         makeTAS(),
-+			n:           2,
-+			wantCount:   2,
-+			wantCPU:     2000,
-+			wantMem:     4000,
-+			wantTAS:     true,
-+			wantDelayed: true,
-+			wantTASUsed: true,
-+		},
-+		"gate on: TAS scaled to zero zeroes quota, keeps TopologyRequest, frees TAS usage": {
-+			extensions:  true,
-+			psr:         makeTAS(),
-+			n:           0,
-+			wantCount:   0,
-+			wantCPU:     0,
-+			wantMem:     0,
-+			wantTAS:     true,
-+			wantDelayed: true,
-+			wantTASUsed: false,
-+		},
-+		"gate on: TAS using PerPodRequests scales from PerPodRequests": {
-+			extensions: true,
-+			psr: func() *PodSetResources {
-+				p := makeTAS()
-+				p.PerPodRequests = resources.NewRequestsFromMap(map[corev1.ResourceName]int64{corev1.ResourceCPU: 1000, corev1.ResourceMemory: 2000})
-+				return p
-+			}(),
-+			n:           3,
-+			wantCount:   3,
-+			wantCPU:     3000,
-+			wantMem:     6000,
-+			wantTAS:     true,
-+			wantDelayed: true,
-+			wantTASUsed: true,
-+		},
-+	}
-+
-+	for name, tc := range cases {
-+		t.Run(name, func(t *testing.T) {
-+			features.SetFeatureGateDuringTest(t, features.TopologyAwareScheduling, true)
-+			features.SetFeatureGateDuringTest(t, features.ReclaimablePods, true)
-+			features.SetFeatureGateDuringTest(t, features.PartialPreemptionExtensions, tc.extensions)
-+
-+			var origCount int32
-+			var origCPU resources.Amount
-+			var origTAS *TopologyRequest
-+			if tc.psr != nil {
-+				origCount = tc.psr.Count
-+				origCPU = tc.psr.Requests.ResourceValue(corev1.ResourceCPU)
-+				origTAS = tc.psr.TopologyRequest
-+			}
-+
-+			got := ScaledQuotaTo(tc.psr, tc.n)
-+			if tc.wantNil {
-+				if got != nil {
-+					t.Fatalf("ScaledQuotaTo() = %+v, want nil", got)
-+				}
-+				return
-+			}
-+			if got == nil {
-+				t.Fatal("ScaledQuotaTo() = nil, want non-nil")
-+			}
-+
-+			// Verify original was never mutated.
-+			if tc.psr.Count != origCount || !tc.psr.Requests.ResourceValue(corev1.ResourceCPU).Equal(origCPU) || tc.psr.TopologyRequest != origTAS {
-+				t.Fatalf("original PodSetResources mutated: got count=%d cpu=%s tas=%v", tc.psr.Count, tc.psr.Requests.ResourceValue(corev1.ResourceCPU), tc.psr.TopologyRequest)
-+			}
-+
-+			if got.Count != tc.wantCount {
-+				t.Errorf("Count = %d, want %d", got.Count, tc.wantCount)
-+			}
-+			if got.Requests.ResourceValue(corev1.ResourceCPU).CmpInt64(tc.wantCPU) != 0 {
-+				t.Errorf("CPU = %s, want %d", got.Requests.ResourceValue(corev1.ResourceCPU), tc.wantCPU)
-+			}
-+			if got.Requests.ResourceValue(corev1.ResourceMemory).CmpInt64(tc.wantMem) != 0 {
-+				t.Errorf("Memory = %s, want %d", got.Requests.ResourceValue(corev1.ResourceMemory), tc.wantMem)
-+			}
-+			if (got.TopologyRequest != nil) != tc.wantTAS {
-+				t.Errorf("TopologyRequest present = %t, want %t", got.TopologyRequest != nil, tc.wantTAS)
-+			}
-+			if (got.DelayedTopologyRequest != nil) != tc.wantDelayed {
-+				t.Errorf("DelayedTopologyRequest present = %t, want %t", got.DelayedTopologyRequest != nil, tc.wantDelayed)
-+			}
-+
-+			info := &Info{TotalRequests: []PodSetResources{*got}}
-+			if info.IsUsingTAS() != tc.wantTAS {
-+				t.Errorf("Info.IsUsingTAS() = %t, want %t", info.IsUsingTAS(), tc.wantTAS)
-+			}
-+			hasTASUsage := len(info.TASUsage()) > 0
-+			if hasTASUsage != tc.wantTASUsed {
-+				t.Errorf("len(Info.TASUsage()) > 0 = %t, want %t (usage=%+v)", hasTASUsage, tc.wantTASUsed, info.TASUsage())
 +			}
 +		})
 +	}

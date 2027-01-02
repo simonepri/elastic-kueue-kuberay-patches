@@ -82,6 +82,19 @@ jobs:
             exit 1
           fi
 
+  ray-unit-tests:
+    name: Ray Unit Tests
+    needs: [validate-patches]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install Mise
+        uses: jdx/mise-action@v5
+        with:
+          cache: true
+      - name: Run Patched Ray Python Tests
+        run: mise run test:ray
+
   kueue-integration-tests-shard:
     name: Kueue Integration Tests (${{ matrix.shard }}/3)
     needs: [validate-patches]

@@ -24,11 +24,14 @@ jobs:
         include:
           - arch: x86_64
             runner: ubuntu-24.04
+            cpp-tests: '1'
           - arch: aarch64
             runner: ubuntu-24.04-arm
+            cpp-tests: '0'
     env:
       RAY_WHEEL_ARCH: ${{ matrix.arch }}
       CACHE_DIR: .ray-wheel/cache-${{ matrix.arch }}
+      RAY_CPP_TESTS: ${{ matrix.cpp-tests }}
     steps:
       - uses: actions/checkout@v7
       - name: Free Disk Space

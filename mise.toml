@@ -9,6 +9,7 @@ colima = "0.10.3"
 docker-cli = "29.10.2"
 jq = "1.8.2"
 python = "3.15.3"
+uv = "0.14.0"
 
 [env]
 _.file = ["patches/kueue/upstream.env", "patches/kuberay/upstream.env", "patches/interlink/upstream.env", "patches/ray/upstream.env"]
@@ -140,6 +141,10 @@ description = "Run patched KubeRay unit tests"
 dir = "third_party/kuberay/ray-operator"
 depends = ["patch:kuberay"]
 run = "go test -race ./controllers/ray/... -skip TestAPIs"
+
+[tasks."test:ray"]
+description = "Run the Python tests of the Ray patches"
+run = "build/ray/test-unit.sh"
 
 [tasks."test:kueue"]
 description = "Run patched Kueue unit tests"

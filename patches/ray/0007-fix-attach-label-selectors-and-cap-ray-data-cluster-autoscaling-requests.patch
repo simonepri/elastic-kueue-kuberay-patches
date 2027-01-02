@@ -6,12 +6,23 @@ Subject: [PATCH] fix: attach label selectors to Ray Data cluster autoscaling req
 Ray Data's cluster autoscaler sends its resource request without label
 selectors, so an actor pool pinned to one node label can start a node of any
 other type, and it requests one bundle more than a pool's maximum size.
+When a stage sets fallback_strategy, requests that name only the first
+selector keep counting pending capacity against an unavailable node type
+instead of asking for the next entry.
 
 The request now carries each operator's own label selector per bundle, and the
-bundle count of an actor pool never exceeds its maximum size. Requests without
-label selectors are sent exactly as before.
+bundle count of an actor pool never exceeds its maximum size. For actor pools
+with fallback_strategy, requests advance in cyclic order to the next open
+entry once unplaced pending actors stay without a node for
+request_fallback_after_s (default 600 s, retry backoff request_fallback_retry_s
+default 1200 s capped at 6x), while actors running on a node or executing
+__init__ keep their node's selector and do not trigger a switch. Requests
+without fallback_strategy or label selectors are sent unchanged with no extra
+node or GCS queries.
+
+Upstream status: related to ray-project/ray#51564 and ray-project/ray#67455.
 diff --git a/python/ray/data/_internal/cluster_autoscaler/rate_based_cluster_autoscaler.py b/python/ray/data/_internal/cluster_autoscaler/rate_based_cluster_autoscaler.py
-index 2bc2b03..8ab7d70 100644
+index 2bc2b03..7fe7fe8 100644
 --- a/python/ray/data/_internal/cluster_autoscaler/rate_based_cluster_autoscaler.py
 +++ b/python/ray/data/_internal/cluster_autoscaler/rate_based_cluster_autoscaler.py
 @@ -2,11 +2,12 @@ import logging
@@ -28,15 +39,27 @@ index 2bc2b03..8ab7d70 100644
      NodeResources,
      ResourceDict,
  )
-@@ -17,6 +18,7 @@ from .default_autoscaling_coordinator import (
+@@ -17,6 +18,11 @@ from .default_autoscaling_coordinator import (
      DefaultAutoscalingCoordinator,
      cluster_node_resources_by_subcluster,
  )
-+from .request_labels import active_selectors_for, has_non_empty_selector
++from .request_labels import (
++    active_selectors_for,
++    has_non_empty_selector,
++    selector_key,
++)
  from .resource_utilization_gauge import (
      ClusterUtil,
      ResourceUtilizationGauge,
-@@ -333,6 +335,7 @@ class RateBasedClusterAutoscaler(ClusterAutoscaler):
+@@ -327,12 +333,15 @@ class RateBasedClusterAutoscaler(ClusterAutoscaler):
+         utilization = self._utility_calculator.get()
+         self._log_cluster_utilization(utilization)
+ 
++        for op in self._ops:
++            op.update_request_fallback(now)
+         active_requests_by_op = collect_active_requests(self._ops)
+         active_requests = [
+             request
              for requests in active_requests_by_op.values()
              for request in requests
          ]
@@ -44,7 +67,7 @@ index 2bc2b03..8ab7d70 100644
  
          # A shape at its own utilization threshold triggers scaling even when
          # every standard resource looks idle.
-@@ -349,9 +352,12 @@ class RateBasedClusterAutoscaler(ClusterAutoscaler):
+@@ -349,9 +358,15 @@ class RateBasedClusterAutoscaler(ClusterAutoscaler):
  
          if self._is_cluster_utilization_low(utilization) and not over_utilized_shapes:
              logger.debug("Cluster utilization is low -- skipping cluster autoscaling. ")
@@ -52,14 +75,17 @@ index 2bc2b03..8ab7d70 100644
 -                self._scale_up_keep_alive.low_utilization_request(active_requests, now)
 +            low_util_req, low_util_sels = (
 +                self._scale_up_keep_alive.low_utilization_request(
-+                    active_requests, active_selectors, now
++                    active_requests,
++                    active_selectors,
++                    now,
++                    {selector_key(op.get_request_label_selector()) for op in self._ops},
 +                )
              )
 +            self._send_resource_request(low_util_req, label_selectors=low_util_sels)
              return self._last_resource_request
  
          # More nodes won't speed up a slow consumer.
-@@ -359,7 +365,9 @@ class RateBasedClusterAutoscaler(ClusterAutoscaler):
+@@ -359,7 +374,9 @@ class RateBasedClusterAutoscaler(ClusterAutoscaler):
              logger.debug("Blocked on a slow consumer -- skipping cluster autoscaling.")
              # Send the current demand, so the requester stays registered without
              # asking for more capacity.
@@ -70,7 +96,7 @@ index 2bc2b03..8ab7d70 100644
              return self._last_resource_request
  
          # Get the current resources allocated to the cluster. This requires an RPC
-@@ -416,19 +424,22 @@ class RateBasedClusterAutoscaler(ClusterAutoscaler):
+@@ -416,19 +433,22 @@ class RateBasedClusterAutoscaler(ClusterAutoscaler):
          # needed. The padding is scale-up demand too, so it is held with the rest.
          if self._should_pad_resource_request_for_object_store_memory(utilization):
              logger.debug("Padding resource request for object store memory")
@@ -101,7 +127,7 @@ index 2bc2b03..8ab7d70 100644
  
          return plan.request
  
-@@ -552,6 +563,10 @@ class RateBasedClusterAutoscaler(ClusterAutoscaler):
+@@ -552,6 +572,10 @@ class RateBasedClusterAutoscaler(ClusterAutoscaler):
              else:
                  bundle_count = 0
  
@@ -112,7 +138,7 @@ index 2bc2b03..8ab7d70 100644
              bundle_counts[op] = bundle_count
  
          assert set(self._non_shuffle_ops) <= set(bundle_counts.keys()), (
-@@ -695,9 +710,13 @@ class RateBasedClusterAutoscaler(ClusterAutoscaler):
+@@ -695,9 +719,13 @@ class RateBasedClusterAutoscaler(ClusterAutoscaler):
      def _send_resource_request(
          self,
          resource_request: List[ResourceDict],
@@ -126,7 +152,7 @@ index 2bc2b03..8ab7d70 100644
          self._autoscaling_coordinator.request_resources(
              resources=[r.copy() for r in resource_request],
              expire_after_s=self._autoscaling_request_expire_time_s,
-@@ -706,6 +725,7 @@ class RateBasedClusterAutoscaler(ClusterAutoscaler):
+@@ -706,6 +734,7 @@ class RateBasedClusterAutoscaler(ClusterAutoscaler):
              # ``request_remaining`` on an ongoing request, so a set that grew with
              # the first custom resource would make that request fail silently.
              request_remaining=STANDARD_RESOURCE_TYPES,
@@ -134,12 +160,160 @@ index 2bc2b03..8ab7d70 100644
          )
          self._last_request_time = now
  
+diff --git a/python/ray/data/_internal/cluster_autoscaler/request_fallback.py b/python/ray/data/_internal/cluster_autoscaler/request_fallback.py
+new file mode 100644
+index 0000000..bc5b022
+--- /dev/null
++++ b/python/ray/data/_internal/cluster_autoscaler/request_fallback.py
+@@ -0,0 +1,142 @@
++"""Picks which entry of an operator's label selector fallback list its cluster autoscaling requests name."""
++
++from typing import Any, Callable, Dict, List, Optional, Sequence
++
++LabelSelector = Dict[str, str]
++
++
++def build_options(
++    label_selector: Optional[LabelSelector],
++    fallback_strategy: Optional[List[Dict[str, Any]]],
++) -> List[LabelSelector]:
++    """Return the ordered selectors: the first choice, then each fallback entry."""
++    options = [dict(label_selector or {})]
++    for entry in fallback_strategy or []:
++        options.append(dict((entry or {}).get("label_selector") or {}))
++    return options
++
++
++def tier_of_labels(
++    options: Sequence[LabelSelector], labels: Dict[str, Any]
++) -> Optional[int]:
++    """Return the index of the first option that a node with ``labels`` satisfies."""
++    for i, option in enumerate(options):
++        if all(_matches(labels.get(k), v) for k, v in option.items()):
++            return i
++    return None
++
++
++def _matches(node_value: Any, wanted: str) -> bool:
++    # Label selector values are ``"v"``, ``"!v"``, ``"in(a,b)"`` or ``"!in(a,b)"``.
++    if isinstance(node_value, (list, tuple, set)):
++        node_value = next(iter(node_value), None)
++    negate = wanted.startswith("!")
++    body = wanted[1:] if negate else wanted
++    if body.startswith("in(") and body.endswith(")"):
++        hit = node_value in {v.strip() for v in body[3:-1].split(",")}
++    else:
++        hit = node_value == body
++    return hit != negate
++
++
++def actor_assigned_node_id(actor_id: Any) -> Optional[str]:
++    """Return the node ID if the actor already holds a worker process on a node."""
++    import ray._private.state
++    from ray._common.utils import binary_to_hex
++    from ray.core.generated import gcs_pb2
++
++    raw = ray._private.state.state.get_actor_info(actor_id)
++    if not raw:
++        return None
++    data = gcs_pb2.ActorTableData.FromString(raw)
++    if data.state == gcs_pb2.ActorTableData.ALIVE:
++        node_id = data.address.node_id
++        return binary_to_hex(node_id) if node_id else None
++    if data.state == gcs_pb2.ActorTableData.PENDING_CREATION and data.pid > 0:
++        node_id = data.address.node_id
++        return binary_to_hex(node_id) if node_id else None
++    return None
++
++
++class FallbackTierTracker:
++    """Chooses the active option for one operator and moves it when workers stay unplaced.
++
++    The tier moves in cyclic order to the next unblocked entry when the operator has
++    pending actors without a machine for ``stuck_after_s`` and no actor has started
++    during that window. Each failed try blocks that tier for ``retry_s``, doubling
++    up to ``max_retry_s``. A worker starting on a tier resets that tier's delay.
++    """
++
++    def __init__(
++        self,
++        num_tiers: int,
++        stuck_after_s: float,
++        retry_s: float,
++        max_retry_s: Optional[float] = None,
++    ):
++        self.tier = 0
++        self._stuck_after_s = stuck_after_s
++        self._retry_s = retry_s
++        self._max_retry_s = max_retry_s if max_retry_s is not None else 6 * retry_s
++        self._blocked_until = [0.0] * num_tiers
++        self._delay = [retry_s] * num_tiers
++        self._stuck_since: Optional[float] = None
++        self._last_started = 0
++
++    def update(
++        self,
++        now: float,
++        num_pending: int,
++        num_running: int,
++        num_started: int,
++        started_tiers: Sequence[int] = (),
++        count_unassigned_pending: Optional[Callable[[], int]] = None,
++    ) -> int:
++        """Advance the state machine one tick and return the active tier."""
++        for t in set(started_tiers):
++            self._blocked_until[t] = 0.0
++            self._delay[t] = self._retry_s
++        if num_started != self._last_started:
++            self._last_started = num_started
++            self._stuck_since = None
++        if num_pending == 0:
++            self._stuck_since = None
++        elif self._stuck_since is None:
++            self._stuck_since = now
++        elif now - self._stuck_since >= self._stuck_after_s:
++            unassigned = (
++                count_unassigned_pending()
++                if count_unassigned_pending is not None
++                else num_pending
++            )
++            if unassigned == 0:
++                self._stuck_since = None
++            else:
++                if self._blocked_until[self.tier] <= now:
++                    self._blocked_until[self.tier] = now + self._delay[self.tier]
++                    self._delay[self.tier] = min(
++                        2 * self._delay[self.tier], self._max_retry_s
++                    )
++                self._stuck_since = now
++                nxt = self._next_tier(now)
++                if nxt is not None:
++                    self.tier = nxt
++        if num_pending == 0 and num_running == 0:
++            first = self._first_open(now)
++            if first is not None:
++                self.tier = first
++        return self.tier
++
++    def _first_open(self, now: float) -> Optional[int]:
++        for t, until in enumerate(self._blocked_until):
++            if until <= now:
++                return t
++        return None
++
++    def _next_tier(self, now: float) -> Optional[int]:
++        n = len(self._blocked_until)
++        for offset in range(1, n):
++            t = (self.tier + offset) % n
++            if self._blocked_until[t] <= now:
++                return t
++        return None
 diff --git a/python/ray/data/_internal/cluster_autoscaler/request_labels.py b/python/ray/data/_internal/cluster_autoscaler/request_labels.py
 new file mode 100644
-index 0000000..edc0e2e
+index 0000000..b92772a
 --- /dev/null
 +++ b/python/ray/data/_internal/cluster_autoscaler/request_labels.py
-@@ -0,0 +1,76 @@
+@@ -0,0 +1,85 @@
 +"""Pairs cluster autoscaling bundles with each owning operator's label selector."""
 +
 +from collections import Counter
@@ -172,8 +346,17 @@ index 0000000..edc0e2e
 +    for op, requests in active_requests_by_op.items():
 +        if not requests:
 +            continue
-+        sel = op.get_request_label_selector()
-+        selectors.extend(dict(sel) for _ in requests)
++        per_request = [
++            sel
++            for req, sel in zip(
++                op.get_resource_requests(), op.get_request_label_selectors()
++            )
++            if req
++        ]
++        if len(per_request) != len(requests):
++            sel = op.get_request_label_selector()
++            per_request = [sel for _ in requests]
++        selectors.extend(dict(sel) for sel in per_request)
 +    return selectors
 +
 +
@@ -217,7 +400,7 @@ index 0000000..edc0e2e
 +        return dict(op.get_request_label_selector())
 +    return None if seen_owner else {}
 diff --git a/python/ray/data/_internal/cluster_autoscaler/shape_requests.py b/python/ray/data/_internal/cluster_autoscaler/shape_requests.py
-index e7f97e0..0af879d 100644
+index e7f97e0..72d526c 100644
 --- a/python/ray/data/_internal/cluster_autoscaler/shape_requests.py
 +++ b/python/ray/data/_internal/cluster_autoscaler/shape_requests.py
 @@ -11,11 +11,17 @@ copies while utilization is low.
@@ -227,7 +410,7 @@ index e7f97e0..0af879d 100644
 -from dataclasses import dataclass
 -from typing import Dict, List, Tuple
 +from dataclasses import dataclass, field
-+from typing import Dict, List, Optional, Tuple
++from typing import Dict, List, Optional, Set, Tuple
  
 -from .base_autoscaling_coordinator import NodeResources, ResourceDict
 +from .base_autoscaling_coordinator import LabelSelector, NodeResources, ResourceDict
@@ -340,7 +523,7 @@ index e7f97e0..0af879d 100644
          """Record the scale-up copies to hold while utilization is low.
  
          Earlier copies are kept alongside the current ones (a 4-GPU scale-up must
-@@ -240,29 +281,43 @@ class ScaleUpKeepAlive:
+@@ -240,29 +281,53 @@ class ScaleUpKeepAlive:
          another shape's window and churn cannot grow the set without bound.
          """
          held = {
@@ -367,12 +550,21 @@ index e7f97e0..0af879d 100644
 -            for _ in range(count)
 -        ]
 +    def bundles(
-+        self, now: float
++        self,
++        now: float,
++        live_selectors: Optional[Set[LabelSelectorKey]] = None,
 +    ) -> Tuple[List[ResourceDict], List[LabelSelector]]:
-+        """Return held scale-up copies and their parallel label selectors."""
++        """Return held scale-up copies and their parallel label selectors.
++
++        A copy whose non-empty selector no operator requests any more (its
++        ``fallback_strategy`` entry was given up) is not held, so one worker never
++        keeps a request on two cards.
++        """
 +        bundles: List[ResourceDict] = []
 +        selectors: List[LabelSelector] = []
 +        for (shape, sel_key), (count, requested_at) in self._held.items():
++            if live_selectors is not None and sel_key and sel_key not in live_selectors:
++                continue
 +            if now - requested_at < self.release_delay_s:
 +                sel = dict(sel_key)
 +                for _ in range(count):
@@ -387,6 +579,7 @@ index e7f97e0..0af879d 100644
 +        active_requests: List[ResourceDict],
 +        active_selectors: List[LabelSelector],
 +        now: float,
++        live_selectors: Optional[Set[LabelSelectorKey]] = None,
 +    ) -> Tuple[List[ResourceDict], List[LabelSelector]]:
          """Renew the request while utilization is below the scale-up threshold.
  
@@ -394,21 +587,29 @@ index e7f97e0..0af879d 100644
          a shape that first appears inside the window still reaches the coordinator.
          """
 -        return list(active_requests) + self.bundles(now)
-+        held_bundles, held_selectors = self.bundles(now)
++        held_bundles, held_selectors = self.bundles(now, live_selectors)
 +        return (
 +            list(active_requests) + held_bundles,
 +            list(active_selectors) + held_selectors,
 +        )
 diff --git a/python/ray/data/_internal/cluster_autoscaler/supports_cluster_autoscaling.py b/python/ray/data/_internal/cluster_autoscaler/supports_cluster_autoscaling.py
-index a6304f0..60ea00b 100644
+index a6304f0..606f490 100644
 --- a/python/ray/data/_internal/cluster_autoscaler/supports_cluster_autoscaling.py
 +++ b/python/ray/data/_internal/cluster_autoscaler/supports_cluster_autoscaling.py
-@@ -63,6 +63,14 @@ class SupportsClusterAutoscaling(Protocol):
+@@ -63,6 +63,22 @@ class SupportsClusterAutoscaling(Protocol):
          """
          ...
  
 +    def get_request_label_selector(self) -> Dict[str, str]:
 +        """Label selector attached to cluster autoscaling bundles for this op."""
++        ...
++
++    def get_request_label_selectors(self) -> List[Dict[str, str]]:
++        """One label selector per entry of ``get_resource_requests()``."""
++        ...
++
++    def update_request_fallback(self, now: float) -> None:
++        """Refresh which ``fallback_strategy`` entry the requests name."""
 +        ...
 +
 +    def get_max_bundle_count(self) -> Optional[int]:
@@ -419,16 +620,25 @@ index a6304f0..60ea00b 100644
          """Whether the operator has completed."""
          ...
 diff --git a/python/ray/data/_internal/execution/interfaces/physical_operator.py b/python/ray/data/_internal/execution/interfaces/physical_operator.py
-index 449953e..ecf8163 100644
+index 449953e..f256454 100644
 --- a/python/ray/data/_internal/execution/interfaces/physical_operator.py
 +++ b/python/ray/data/_internal/execution/interfaces/physical_operator.py
-@@ -1315,6 +1315,14 @@ class PhysicalOperator(Operator):
+@@ -1315,6 +1315,23 @@ class PhysicalOperator(Operator):
          """
          return self._get_base_resource_requests()
  
 +    def get_request_label_selector(self) -> Dict[str, str]:
 +        """Return the label selector attached to cluster autoscaling bundles."""
 +        return {}
++
++    def get_request_label_selectors(self) -> List[Dict[str, str]]:
++        """Return one label selector per entry of ``get_resource_requests()``."""
++        selector = self.get_request_label_selector()
++        return [dict(selector) for _ in self.get_resource_requests()]
++
++    def update_request_fallback(self, now: float) -> None:
++        """Refresh which ``fallback_strategy`` entry the requests name (default: none)."""
++        return None
 +
 +    def get_max_bundle_count(self) -> Optional[int]:
 +        """Return the maximum bundle count to request for this op, or None."""
@@ -438,7 +648,7 @@ index 449953e..ecf8163 100644
          """Returns ```True``` if this operator can be fused with other operators."""
          return False
 diff --git a/python/ray/data/_internal/execution/operators/actor_pool_map_operator.py b/python/ray/data/_internal/execution/operators/actor_pool_map_operator.py
-index 6e8a9f7..bd209b3 100644
+index 6e8a9f7..90aa7b3 100644
 --- a/python/ray/data/_internal/execution/operators/actor_pool_map_operator.py
 +++ b/python/ray/data/_internal/execution/operators/actor_pool_map_operator.py
 @@ -1,6 +1,7 @@
@@ -449,12 +659,147 @@ index 6e8a9f7..bd209b3 100644
  import time
  import uuid
  import warnings
-@@ -611,6 +612,19 @@ class ActorPoolMapOperator(MapOperator, ReportsExtraResourceUsage):
+@@ -15,6 +16,7 @@ from typing import (
+     Iterator,
+     List,
+     Optional,
++    Sequence,
+     Tuple,
+     Union,
+ )
+@@ -66,6 +68,12 @@ from ray.data._internal.execution.operators.map_operator import (
+     MapOperator,
+     _map_task,
+ )
++from ray.data._internal.cluster_autoscaler.request_fallback import (
++    FallbackTierTracker,
++    actor_assigned_node_id,
++    build_options,
++    tier_of_labels,
++)
+ from ray.data._internal.execution.operators.map_transformer import MapTransformer
+ from ray.data._internal.execution.util import locality_string, merge_label_selector
+ from ray.data._internal.remote_fn import _add_system_error_to_retry_exceptions
+@@ -226,6 +234,24 @@ class ActorPoolMapOperator(MapOperator, ReportsExtraResourceUsage):
+ 
+         self._min_rows_per_bundle = min_rows_per_bundle
+         self._ray_remote_args_fn = ray_remote_args_fn
++        self._request_options = build_options(
++            merge_label_selector(
++                self._ray_remote_args,
++                self.data_context.execution_options.label_selector,
++            ).get("label_selector"),
++            self._ray_remote_args.get("fallback_strategy"),
++        )
++        self._request_tiers: Optional[FallbackTierTracker] = (
++            FallbackTierTracker(
++                len(self._request_options),
++                self.data_context.autoscaling_config.request_fallback_after_s,
++                self.data_context.autoscaling_config.request_fallback_retry_s,
++            )
++            if len(self._request_options) > 1
++            else None
++        )
++        self._actor_tier_by_node: Dict[str, Optional[int]] = {}
++        self._pending_actor_nodes: Dict[ActorHandle, str] = {}
+         self._ray_remote_args = self._apply_default_remote_args(
+             self._ray_remote_args, self.data_context
+         )
+@@ -611,6 +637,108 @@ class ActorPoolMapOperator(MapOperator, ReportsExtraResourceUsage):
          """
          return self._actor_pool.get_resource_requests()
  
++    def update_request_fallback(self, now: float) -> None:
++        """Move the requested ``fallback_strategy`` entry when workers stay unplaced."""
++        tracker = self._request_tiers
++        if tracker is None:
++            return
++        started_nodes = self._actor_pool.consume_started_actor_nodes()
++        self._resolve_node_tiers(started_nodes)
++        started_tiers = [
++            tier
++            for node in started_nodes
++            if (tier := self._actor_tier_by_node.get(node)) is not None
++        ]
++        num_pending = self._actor_pool.num_pending_actors()
++        if num_pending == 0:
++            self._pending_actor_nodes.clear()
++        before = tracker.tier
++        tracker.update(
++            now,
++            num_pending=num_pending,
++            num_running=self._actor_pool.num_running_actors(),
++            num_started=self._actor_pool.num_started_actors(),
++            started_tiers=started_tiers,
++            count_unassigned_pending=self._count_unassigned_pending_actors,
++        )
++        if tracker.tier != before:
++            logger.info(
++                "Operator %s now requests fallback_strategy entry %d (%s) instead "
++                "of entry %d (%s).",
++                self.name,
++                tracker.tier,
++                self._request_options[tracker.tier],
++                before,
++                self._request_options[before],
++            )
++
++    def _resolve_node_tiers(self, nodes: Sequence[Optional[str]]) -> None:
++        unknown = [
++            n for n in nodes if n is not None and n not in self._actor_tier_by_node
++        ]
++        if not unknown:
++            return
++        labels = {node["NodeID"]: node.get("Labels") or {} for node in ray.nodes()}
++        for n in unknown:
++            if n in labels:
++                self._actor_tier_by_node[n] = tier_of_labels(
++                    self._request_options, labels[n]
++                )
++
++    def _count_unassigned_pending_actors(self) -> int:
++        pending = self._actor_pool.get_pending_actors()
++        if not pending:
++            self._pending_actor_nodes.clear()
++            return 0
++        if not ray.is_initialized():
++            return len(pending)
++        pending_set = set(pending)
++        for actor in list(self._pending_actor_nodes):
++            if actor not in pending_set:
++                del self._pending_actor_nodes[actor]
++        unassigned = 0
++        for actor in pending:
++            actor_id = getattr(actor, "_actor_id", None)
++            if actor_id is None:
++                unassigned += 1
++                continue
++            node_id = actor_assigned_node_id(actor_id)
++            if node_id is None:
++                self._pending_actor_nodes.pop(actor, None)
++                unassigned += 1
++            else:
++                self._pending_actor_nodes[actor] = node_id
++        return unassigned
++
++    def get_request_label_selectors(self) -> List[Dict[str, str]]:
++        """Return one selector per actor request: actors with a node keep the entry
++        their node satisfies, unplaced ones take the entry currently being requested."""
++        if self._request_tiers is None:
++            return super().get_request_label_selectors()
++        nodes = self._actor_pool.get_request_nodes(self._pending_actor_nodes)
++        self._resolve_node_tiers(nodes)
++        current = self._request_options[self._request_tiers.tier]
++        out = []
++        for node in nodes:
++            tier = self._actor_tier_by_node.get(node) if node is not None else None
++            out.append(dict(self._request_options[tier] if tier is not None else current))
++        return out
++
 +    def get_request_label_selector(self) -> Dict[str, str]:
 +        """Return the merged label selector for this operator's actors."""
++        if self._request_tiers is not None:
++            return dict(self._request_options[self._request_tiers.tier])
 +        selector = merge_label_selector(
 +            self._ray_remote_args,
 +            self.data_context.execution_options.label_selector,
@@ -469,6 +814,67 @@ index 6e8a9f7..bd209b3 100644
      def has_next(self) -> bool:
          # In case there are still enqueued bundles remaining, try to
          # dispatch tasks.
+@@ -983,6 +1111,8 @@ class _ActorPool(AutoscalingActorPool):
+         self._pending_or_restarting_usage = ExecutionResources.zero()
+         # Cached values for actor / task counts
+         self._num_restarting_actors: int = 0
++        self._num_started_actors: int = 0
++        self._started_actor_nodes: List[NodeIdStr] = []
+         self._num_active_actors: int = 0
+         self._total_num_tasks_in_flight: int = 0
+ 
+@@ -1158,6 +1288,8 @@ class _ActorPool(AutoscalingActorPool):
+             actor_location=actor_location,
+             is_restarting=False,
+         )
++        self._num_started_actors += 1
++        self._started_actor_nodes.append(actor_location)
+         # Actor is no longer pending — subtract from pending usage.
+         self._pending_or_restarting_usage = self._pending_or_restarting_usage.subtract(
+             self._actor_resource_usage[actor]
+@@ -1171,6 +1303,9 @@ class _ActorPool(AutoscalingActorPool):
+     def get_pending_actor_refs(self) -> List[ray.ObjectRef]:
+         return list(self._pending_actors.keys())
+ 
++    def get_pending_actors(self) -> List[ActorHandle]:
++        return list(self._pending_actors.values())
++
+     def record_resource_request(
+         self, actor: ActorHandle, request: Dict[str, float]
+     ) -> None:
+@@ -1185,6 +1320,32 @@ class _ActorPool(AutoscalingActorPool):
+     def get_resource_requests(self) -> List[Dict[str, float]]:
+         return list(self._actor_resource_requests.values())
+ 
++    def get_request_nodes(
++        self, pending_nodes: Optional[Dict[ActorHandle, NodeIdStr]] = None
++    ) -> List[Optional[NodeIdStr]]:
++        """Return the node of each ``get_resource_requests()`` entry (None if unplaced)."""
++        out: List[Optional[NodeIdStr]] = []
++        for actor in self._actor_resource_requests:
++            if actor in self._running_actors:
++                out.append(self._running_actors[actor].actor_location)
++            elif pending_nodes is not None:
++                out.append(pending_nodes.get(actor))
++            else:
++                out.append(None)
++        return out
++
++    def get_running_actor_nodes(self) -> List[NodeIdStr]:
++        return [state.actor_location for state in self._running_actors.values()]
++
++    def consume_started_actor_nodes(self) -> List[NodeIdStr]:
++        nodes = self._started_actor_nodes
++        self._started_actor_nodes = []
++        return nodes
++
++    def num_started_actors(self) -> int:
++        """Return how many actors have ever moved from pending to running."""
++        return self._num_started_actors
++
+     @override
+     def select_actors(
+         self,
 diff --git a/python/ray/data/_internal/execution/operators/task_pool_map_operator.py b/python/ray/data/_internal/execution/operators/task_pool_map_operator.py
 index e7bf7c4..af2fe96 100644
 --- a/python/ray/data/_internal/execution/operators/task_pool_map_operator.py
@@ -496,8 +902,59 @@ index e7bf7c4..af2fe96 100644
      def min_max_resource_requirements(
          self,
      ) -> Tuple[ExecutionResources, ExecutionResources]:
+diff --git a/python/ray/data/context.py b/python/ray/data/context.py
+index d95549d..64125d5 100644
+--- a/python/ray/data/context.py
++++ b/python/ray/data/context.py
+@@ -444,6 +444,16 @@ DEFAULT_ACTOR_POOL_MAX_UPSCALING_DELTA: Optional[int] = env_integer(
+     None,
+ )
+ 
++DEFAULT_REQUEST_FALLBACK_AFTER_S: float = env_float(
++    "RAY_DATA_REQUEST_FALLBACK_AFTER_S",
++    600.0,
++)
++
++DEFAULT_REQUEST_FALLBACK_RETRY_S: float = env_float(
++    "RAY_DATA_REQUEST_FALLBACK_RETRY_S",
++    1200.0,
++)
++
+ 
+ # Disable dynamic output queue size backpressure by default.
+ DEFAULT_ENABLE_DYNAMIC_OUTPUT_QUEUE_SIZE_BACKPRESSURE: bool = env_bool(
+@@ -588,6 +598,13 @@ class AutoscalingConfig:
+             This limits how many actors can be added at once to prevent resource contention
+             and scheduling pressure. Defaults to ``None``, leaving the delta bounded only by
+             the operator's resource budget and the pool's ``max_size``.
++        request_fallback_after_s: Seconds an actor pool with ``fallback_strategy`` may
++            have pending actors without a machine and no actor starting before its cluster
++            autoscaling requests move to the next ``fallback_strategy`` entry. Defaults to
++            600.0.
++        request_fallback_retry_s: Seconds before a ``fallback_strategy`` entry that
++            stayed pending is requested again (doubles on each repeat, capped at six
++            times this value). Defaults to 1200.0.
+     """
+ 
+     actor_pool_util_upscaling_threshold: float = (
+@@ -604,6 +621,15 @@ class AutoscalingConfig:
+         int
+     ] = DEFAULT_ACTOR_POOL_MAX_UPSCALING_DELTA
+ 
++    # Seconds an actor pool may have unplaced pending actors and no actor starting
++    # before its cluster autoscaling requests move to the next ``fallback_strategy``
++    # entry.
++    request_fallback_after_s: float = DEFAULT_REQUEST_FALLBACK_AFTER_S
++
++    # Seconds before a fallback tier that stayed pending is requested again (doubles
++    # on each repeat, capped at six times this value).
++    request_fallback_retry_s: float = DEFAULT_REQUEST_FALLBACK_RETRY_S
++
+ 
+ def _execution_options_factory() -> "ExecutionOptions":
+     # Lazily import to avoid circular dependencies.
 diff --git a/python/ray/data/tests/test_rate_based_cluster_autoscaler.py b/python/ray/data/tests/test_rate_based_cluster_autoscaler.py
-index 630a4ef..c059355 100644
+index 630a4ef..03f70d9 100644
 --- a/python/ray/data/tests/test_rate_based_cluster_autoscaler.py
 +++ b/python/ray/data/tests/test_rate_based_cluster_autoscaler.py
 @@ -98,6 +98,8 @@ def _make_fake_op(
@@ -509,18 +966,24 @@ index 630a4ef..c059355 100644
  ) -> MagicMock:
      """Create a fake that implements the ``SupportsClusterAutoscaling`` protocol."""
      op = MagicMock(spec=spec) if spec is not None else MagicMock(spec=[])
-@@ -118,6 +120,10 @@ def _make_fake_op(
+@@ -118,6 +120,16 @@ def _make_fake_op(
      op.get_resource_requests = MagicMock(
          return_value=[] if resource_requests is None else resource_requests
      )
 +    op.get_request_label_selector = MagicMock(
 +        return_value={} if label_selector is None else label_selector
 +    )
++    op.get_request_label_selectors = MagicMock(
++        side_effect=lambda: [
++            dict(op.get_request_label_selector()) for _ in op.get_resource_requests()
++        ]
++    )
++    op.update_request_fallback = MagicMock()
 +    op.get_max_bundle_count = MagicMock(return_value=max_bundle_count)
      return op
  
  
-@@ -891,6 +897,7 @@ class _RecordingCoordinator(FakeAutoscalingCoordinator):
+@@ -891,6 +903,7 @@ class _RecordingCoordinator(FakeAutoscalingCoordinator):
      def __init__(self, **kwargs):
          super().__init__(**kwargs)
          self.requests: List[List[ResourceDict]] = []
@@ -528,7 +991,7 @@ index 630a4ef..c059355 100644
  
      def request_resources(
          self,
-@@ -902,6 +909,7 @@ class _RecordingCoordinator(FakeAutoscalingCoordinator):
+@@ -902,6 +915,7 @@ class _RecordingCoordinator(FakeAutoscalingCoordinator):
          strategy: ResourceRequestStrategy = ResourceRequestStrategy.PACK,
      ) -> None:
          self.requests.append(resources)
@@ -536,7 +999,7 @@ index 630a4ef..c059355 100644
          super().request_resources(
              resources,
              expire_after_s,
-@@ -1430,7 +1438,7 @@ def test_keep_alive_copy_is_released_once_its_shape_stops_being_demanded():
+@@ -1430,7 +1444,7 @@ def test_keep_alive_copy_is_released_once_its_shape_stops_being_demanded():
      assert coordinator.requests[-1] == [{"CPU": 4}, {"CPU": 4}]
      # ...although the copy itself is still inside its window, which is what the
      # low-utilization path replays.
@@ -545,7 +1008,7 @@ index 630a4ef..c059355 100644
          {"CPU": 1},
          {"CPU": 4},
      ]
-@@ -1454,16 +1462,16 @@ def test_keep_alive_window_is_not_re_armed_by_empty_scale_up():
+@@ -1454,16 +1468,16 @@ def test_keep_alive_window_is_not_re_armed_by_empty_scale_up():
      delay = keep_alive.release_delay_s
  
      keep_alive.record([{"CPU": 1}], 10.0)
@@ -565,7 +1028,7 @@ index 630a4ef..c059355 100644
  
  
  def test_keep_alive_snapshot_does_not_grow_with_churning_shapes():
-@@ -1480,11 +1488,159 @@ def test_keep_alive_snapshot_does_not_grow_with_churning_shapes():
+@@ -1480,11 +1494,248 @@ def test_keep_alive_snapshot_does_not_grow_with_churning_shapes():
          keep_alive.record([{"CPU": 1, "memory": float(i)}], float(i))
  
      # Only the shapes still inside the window survive, not all 100.
@@ -723,6 +1186,95 @@ index 630a4ef..c059355 100644
 +    assert coordinator.label_selectors[-1] is None
 +
 +
++def test_request_carries_per_actor_selectors_and_ticks_fallback():
++    """Running actors keep their node's selector while pending ones take the active entry."""
++    op = _make_fake_op(
++        min_scheduling_resources=ExecutionResources(gpu=1),
++        per_task_resource_allocation=ExecutionResources(gpu=1),
++        resource_requests=[{"GPU": 1}, {"GPU": 1}],
++        label_selector={"card": "L4"},
++        max_bundle_count=2,
++    )
++    op.get_request_label_selectors = MagicMock(
++        return_value=[{"card": "L40S"}, {"card": "L4"}]
++    )
++    coordinator = _RecordingCoordinator(
++        initial_cluster_resources=[{"CPU": 4, "GPU": 1}]
++    )
++    now = [10.0]
++    autoscaler = RateBasedClusterAutoscaler(
++        ops=[op],
++        execution_id="per-actor-fallback",
++        utility_calculator=_MutableUtilizationGauge(_LOW_UTIL),
++        autoscaling_coordinator=coordinator,
++        min_gap_between_autoscaling_requests_s=0,
++        get_node_resources=lambda: {"node_0": {"CPU": 4, "GPU": 1}},
++        get_time=lambda: now[0],
++    )
++
++    autoscaler.try_trigger_scaling()
++
++    op.update_request_fallback.assert_called_once_with(10.0)
++    assert coordinator.requests[-1] == [{"GPU": 1}, {"GPU": 1}]
++    assert coordinator.label_selectors[-1] == [{"card": "L40S"}, {"card": "L4"}]
++
++
++def test_keep_alive_drops_abandoned_fallback_selector():
++    """Held scale-up copies for an abandoned fallback selector are dropped."""
++    from ray.data._internal.cluster_autoscaler.request_labels import selector_key
++
++    keep_alive = ScaleUpKeepAlive(release_delay_s=100.0)
++    keep_alive.record(
++        [{"GPU": 1}, {"CPU": 1}],
++        now=10.0,
++        label_selectors=[{"card": "L4"}, {}],
++    )
++
++    # Operator moved on to L40S, so L4 is no longer live; empty selector stays held.
++    req, sels = keep_alive.low_utilization_request(
++        [{"GPU": 1}],
++        [{"card": "L40S"}],
++        now=20.0,
++        live_selectors={selector_key({"card": "L40S"})},
++    )
++    assert req == [{"GPU": 1}, {"CPU": 1}]
++    assert sels == [{"card": "L40S"}, {}]
++
++
++def test_no_fallback_op_low_utilization_keeps_identical_request():
++    """Low-utilization requests without fallback_strategy match the pre-fallback path."""
++    op = _make_fake_op(
++        min_scheduling_resources=ExecutionResources(gpu=1),
++        per_task_resource_allocation=ExecutionResources(gpu=1),
++        resource_requests=[{"GPU": 1}],
++        label_selector={"card": "L4"},
++    )
++    coordinator = _RecordingCoordinator(
++        initial_cluster_resources=[{"CPU": 4, "GPU": 4}]
++    )
++    now = [0.0]
++    autoscaler = RateBasedClusterAutoscaler(
++        ops=[op],
++        execution_id="no-fallback-low-util",
++        utility_calculator=_MutableUtilizationGauge(_HIGH_UTIL),
++        autoscaling_coordinator=coordinator,
++        min_gap_between_autoscaling_requests_s=0,
++        get_node_resources=lambda: {"node_0": {"CPU": 4, "GPU": 4}},
++        get_time=lambda: now[0],
++    )
++
++    autoscaler.try_trigger_scaling()
++    high_req = coordinator.requests[-1]
++    high_sels = coordinator.label_selectors[-1]
++
++    autoscaler._utility_calculator = _MutableUtilizationGauge(_LOW_UTIL)
++    now[0] = 1.0
++    autoscaler.try_trigger_scaling()
++
++    assert coordinator.requests[-1] == high_req
++    assert coordinator.label_selectors[-1] == high_sels
++
++
  if __name__ == "__main__":
      import sys
  
@@ -852,3 +1404,881 @@ index 50ecaeb..b238db4 100644
  if __name__ == "__main__":
      import sys
  
+diff --git a/python/ray/data/tests/test_rate_based_cluster_autoscaler_fallback_e2e.py b/python/ray/data/tests/test_rate_based_cluster_autoscaler_fallback_e2e.py
+new file mode 100644
+index 0000000..813bf79
+--- /dev/null
++++ b/python/ray/data/tests/test_rate_based_cluster_autoscaler_fallback_e2e.py
+@@ -0,0 +1,537 @@
++"""E2E tests for Ray Data request fallback across fallback_strategy entries."""
++
++from collections import Counter
++import json
++import os
++import signal
++import subprocess
++import sys
++import tempfile
++import threading
++import time
++from typing import Any, Dict
++
++import pytest
++
++import ray
++from ray.autoscaler._private.fake_multi_node.node_provider import (
++    FAKE_HEAD_NODE_ID,
++    FakeMultiNodeProvider,
++)
++from ray.autoscaler.tags import (
++    NODE_KIND_WORKER,
++    STATUS_UP_TO_DATE,
++    TAG_RAY_NODE_KIND,
++    TAG_RAY_NODE_NAME,
++    TAG_RAY_NODE_STATUS,
++    TAG_RAY_USER_NODE_TYPE,
++)
++from ray.cluster_utils import Cluster
++from ray.data._internal.cluster_autoscaler import (
++    CLUSTER_AUTOSCALER_ENV_KEY,
++    RateBasedClusterAutoscaler,
++    rate_based_cluster_autoscaler,
++)
++import ray.data._internal.cluster_autoscaler.request_fallback as request_fallback
++from ray.data._internal.compute import ActorPoolStrategy
++from ray.data._internal.util import MiB
++from ray.data.context import DataContext
++
++
++class PendingNodeTypeFakeProvider(FakeMultiNodeProvider):
++    """FakeMultiNodeProvider that leaves configured node types pending forever."""
++
++    def __init__(self, provider_config: Dict[str, Any], cluster_name: str):
++        super().__init__(provider_config, cluster_name)
++        self._sold_out = set(provider_config.get("sold_out_types", []))
++        self._launch_log = provider_config.get("launch_log")
++
++    def _create_node_with_resources_and_labels(
++        self, node_config, tags, count, resources, labels
++    ):
++        node_type = tags[TAG_RAY_USER_NODE_TYPE]
++        if self._launch_log:
++            with open(self._launch_log, "a") as f:
++                f.write(f"{time.time():.3f} {node_type}\n")
++        if node_type in self._sold_out:
++            with self.lock:
++                next_id = self._next_hex_node_id()
++                all_tags = {
++                    TAG_RAY_NODE_KIND: NODE_KIND_WORKER,
++                    TAG_RAY_USER_NODE_TYPE: node_type,
++                    TAG_RAY_NODE_NAME: next_id,
++                    TAG_RAY_NODE_STATUS: STATUS_UP_TO_DATE,
++                }
++                all_tags.update(tags)
++                self._nodes[next_id] = {"tags": all_tags, "node": None}
++            return
++        super()._create_node_with_resources_and_labels(
++            node_config, tags, count, resources, labels
++        )
++
++    def _terminate_node(self, node):
++        if node["node"] is None:
++            return
++        super()._terminate_node(node)
++
++
++@pytest.fixture(scope="module", autouse=True)
++def _shutdown_preexisting_ray():
++    if ray.is_initialized():
++        ray.shutdown()
++    yield
++
++
++def _patch_fast_autoscaler(monkeypatch):
++    monkeypatch.setenv(CLUSTER_AUTOSCALER_ENV_KEY, "RATE_BASED")
++    original_gauge = rate_based_cluster_autoscaler.RollingLogicalUtilizationGauge
++
++    def _instantaneous_gauge(resource_manager, **kwargs):
++        kwargs["cluster_util_avg_window_s"] = 0.01
++        return original_gauge(resource_manager, **kwargs)
++
++    monkeypatch.setattr(
++        rate_based_cluster_autoscaler,
++        "RollingLogicalUtilizationGauge",
++        _instantaneous_gauge,
++    )
++    original_init = RateBasedClusterAutoscaler.__init__
++
++    def _unthrottled_init(self, *args, **kwargs):
++        kwargs["min_gap_between_autoscaling_requests_s"] = 0
++        original_init(self, *args, **kwargs)
++
++    monkeypatch.setattr(RateBasedClusterAutoscaler, "__init__", _unthrottled_init)
++
++
++def test_slow_actor_init_does_not_switch_fallback_tier(
++    monkeypatch, restore_data_context
++):
++    """An actor running __init__ past the threshold must not order a second card."""
++    _patch_fast_autoscaler(monkeypatch)
++    ctx = DataContext.get_current()
++    ctx.autoscaling_config.request_fallback_after_s = 1.0
++    ctx.autoscaling_config.request_fallback_retry_s = 5.0
++
++    captured = []
++    original_send = RateBasedClusterAutoscaler._send_resource_request
++
++    def _record(self, resource_request, label_selectors=None):
++        sels = (
++            [{} for _ in resource_request]
++            if label_selectors is None
++            else [dict(s) for s in label_selectors]
++        )
++        captured.append(([dict(b) for b in resource_request], sels))
++        return (
++            original_send(self, resource_request)
++            if label_selectors is None
++            else original_send(
++                self, resource_request, label_selectors=label_selectors
++            )
++        )
++
++    monkeypatch.setattr(RateBasedClusterAutoscaler, "_send_resource_request", _record)
++
++    cluster = Cluster()
++    cluster.add_node(num_cpus=2, object_store_memory=100 * MiB)
++    cluster.add_node(
++        num_cpus=2,
++        num_gpus=1,
++        labels={"gpu-class": "l4"},
++        object_store_memory=100 * MiB,
++    )
++    cluster.wait_for_nodes()
++    cluster.connect()
++    try:
++
++        class SlowInitWorker:
++            def __init__(self):
++                # Longer than request_fallback_after_s=1.0 while holding the l4 node.
++                time.sleep(3.5)
++                self.card = ray.get_runtime_context().get_node_labels().get("gpu-class")
++
++            def __call__(self, batch):
++                batch["card"] = [self.card] * len(batch["id"])
++                return batch
++
++        rows = (
++            ray.data.range(4, override_num_blocks=4)
++            .map_batches(
++                SlowInitWorker,
++                compute=ActorPoolStrategy(min_size=1, max_size=1),
++                batch_size=1,
++                num_cpus=1,
++                num_gpus=1,
++                label_selector={"gpu-class": "l4"},
++                fallback_strategy=[{"label_selector": {"gpu-class": "l40s"}}],
++            )
++            .take_all()
++        )
++        assert [r["card"] for r in rows] == ["l4"] * 4
++    finally:
++        ray.shutdown()
++        cluster.shutdown()
++
++    gpu_selectors = [
++        sel
++        for bundles, sels in captured
++        for bundle, sel in zip(bundles, sels)
++        if "GPU" in bundle
++    ]
++    assert gpu_selectors, f"Expected GPU requests, got {captured}"
++    assert all(sel == {"gpu-class": "l4"} for sel in gpu_selectors), gpu_selectors
++
++
++def test_no_fallback_makes_no_nodes_or_gcs_calls(monkeypatch, restore_data_context):
++    """Jobs without fallback_strategy send unchanged requests and skip GCS/nodes."""
++    _patch_fast_autoscaler(monkeypatch)
++    nodes_calls = [0]
++    gcs_calls = [0]
++    orig_nodes = ray.nodes
++    orig_assigned = request_fallback.actor_assigned_node_id
++
++    def _spy_nodes():
++        nodes_calls[0] += 1
++        return orig_nodes()
++
++    def _spy_assigned(actor_id):
++        gcs_calls[0] += 1
++        return orig_assigned(actor_id)
++
++    monkeypatch.setattr(ray, "nodes", _spy_nodes)
++    monkeypatch.setattr(request_fallback, "actor_assigned_node_id", _spy_assigned)
++
++    cluster = Cluster()
++    cluster.add_node(num_cpus=2, object_store_memory=100 * MiB)
++    cluster.add_node(
++        num_cpus=2,
++        num_gpus=1,
++        labels={"gpu-class": "l4"},
++        object_store_memory=100 * MiB,
++    )
++    cluster.wait_for_nodes()
++    cluster.connect()
++    try:
++
++        class Worker:
++            def __call__(self, batch):
++                time.sleep(0.1)
++                return batch
++
++        ds = ray.data.range(4, override_num_blocks=4).map_batches(
++            Worker,
++            compute=ActorPoolStrategy(min_size=1, max_size=1),
++            batch_size=1,
++            num_cpus=1,
++            num_gpus=1,
++            label_selector={"gpu-class": "l4"},
++        )
++        assert sum(1 for _ in ds.iter_rows()) == 4
++    finally:
++        ray.shutdown()
++        cluster.shutdown()
++
++    assert nodes_calls[0] == 0
++    assert gcs_calls[0] == 0
++
++
++def test_running_fallback_worker_stays_while_pending_cycles_back(
++    monkeypatch, restore_data_context
++):
++    """A stuck 2nd actor cycles back to tier 0 while a healthy tier-1 worker runs."""
++    _patch_fast_autoscaler(monkeypatch)
++    ctx = DataContext.get_current()
++    ctx.autoscaling_config.request_fallback_after_s = 1.0
++    ctx.autoscaling_config.request_fallback_retry_s = 3.0
++
++    captured = []
++    original_send = RateBasedClusterAutoscaler._send_resource_request
++    cycled_back = threading.Event()
++
++    cluster = Cluster()
++    cluster.add_node(num_cpus=2, object_store_memory=100 * MiB)
++    cluster.add_node(
++        num_cpus=2,
++        num_gpus=1,
++        labels={"gpu-class": "l40s"},
++        object_store_memory=100 * MiB,
++    )
++    cluster.wait_for_nodes()
++
++    def _record(self, resource_request, label_selectors=None):
++        sels = (
++            [{} for _ in resource_request]
++            if label_selectors is None
++            else [dict(s) for s in label_selectors]
++        )
++        gpu_sels = [s for b, s in zip(resource_request, sels) if "GPU" in b]
++        if gpu_sels:
++            captured.append(gpu_sels)
++            if {"gpu-class": "l40s"} in gpu_sels and {"gpu-class": "l4"} in gpu_sels:
++                cycled_back.set()
++        return (
++            original_send(self, resource_request)
++            if label_selectors is None
++            else original_send(
++                self, resource_request, label_selectors=label_selectors
++            )
++        )
++
++    monkeypatch.setattr(RateBasedClusterAutoscaler, "_send_resource_request", _record)
++
++    cluster.connect()
++    try:
++
++        class Worker:
++            def __init__(self):
++                self.card = ray.get_runtime_context().get_node_labels().get("gpu-class")
++
++            def __call__(self, batch):
++                time.sleep(0.6)
++                batch["card"] = [self.card] * len(batch["id"])
++                return batch
++
++        out = []
++        err = []
++
++        def _run():
++            try:
++                out.append(
++                    ray.data.range(16, override_num_blocks=16)
++                    .map_batches(
++                        Worker,
++                        compute=ActorPoolStrategy(min_size=2, max_size=2),
++                        batch_size=1,
++                        num_cpus=1,
++                        num_gpus=1,
++                        label_selector={"gpu-class": "l4"},
++                        fallback_strategy=[{"label_selector": {"gpu-class": "l40s"}}],
++                    )
++                    .take_all()
++                )
++            except BaseException as exc:
++                err.append(exc)
++
++        th = threading.Thread(target=_run, daemon=True)
++        th.start()
++        assert cycled_back.wait(30), f"Never cycled back to [l40s, l4]: {captured}"
++        cluster.add_node(
++            num_cpus=2,
++            num_gpus=1,
++            labels={"gpu-class": "l4"},
++            object_store_memory=100 * MiB,
++        )
++        th.join(60)
++        assert not err, err
++        assert out, f"Timed out waiting for dataset; captured={captured}"
++        cards = Counter(r["card"] for r in out[0])
++        assert sum(cards.values()) == 16
++        assert cards["l40s"] > 0 and cards["l4"] > 0, cards
++    finally:
++        ray.shutdown()
++        cluster.shutdown()
++
++
++def _run_fake_cluster_fallback(
++    *,
++    port: int,
++    sold_out_types,
++    l4_max: int,
++    workers: int,
++    tiers: int = 2,
++    timeout_s: int = 90,
++):
++    tag = f"ray-fb-e2e-{port}-{os.getpid()}"
++    work = tempfile.mkdtemp(prefix=f"fb_e2e_{port}_", dir="/tmp")
++    launch_log = f"{work}/launches.log"
++    open(launch_log, "w").close()
++    ip = ray._private.services.get_node_ip_address()
++
++    def _node_type(card, mx):
++        return {
++            "resources": {"CPU": 2, "GPU": 1, "object_store_memory": 10**8},
++            "labels": {"gpu-class": card},
++            "node_config": {},
++            "min_workers": 0,
++            "max_workers": mx,
++        }
++
++    cfg = {
++        "cluster_name": "fake_multinode",
++        "max_workers": 20,
++        "provider": {
++            "type": "external",
++            "module": (
++                "ray.data.tests.test_rate_based_cluster_autoscaler_fallback_e2e."
++                "PendingNodeTypeFakeProvider"
++            ),
++            "use_node_id_as_ip": True,
++            "disable_node_updaters": True,
++            "disable_launch_config_check": True,
++            "launch_multiple": True,
++            "head_node_id": FAKE_HEAD_NODE_ID,
++            "gcs_address": f"{ip}:{port}",
++            "sold_out_types": list(sold_out_types),
++            "launch_log": launch_log,
++        },
++        "available_node_types": {
++            "l4": _node_type("l4", l4_max),
++            "l40s": _node_type("l40s", 4),
++            **({"h200": _node_type("h200", 4)} if tiers == 3 else {}),
++            "ray.head.default": {
++                "resources": {"CPU": 4, "GPU": 0},
++                "node_config": {},
++                "max_workers": 0,
++            },
++        },
++        "head_node_type": "ray.head.default",
++        "upscaling_speed": 1.0,
++        "idle_timeout_minutes": 0.1,
++        "auth": {},
++        "docker": {},
++        "initialization_commands": [],
++        "setup_commands": [],
++        "head_setup_commands": [],
++        "worker_setup_commands": [],
++        "head_start_ray_commands": [],
++        "worker_start_ray_commands": [],
++        "file_mounts": {},
++        "cluster_synced_files": [],
++        "file_mounts_sync_continuously": False,
++        "rsync_exclude": [],
++        "rsync_filter": [],
++    }
++    cfg_path = f"{work}/cluster.json"
++    with open(cfg_path, "w") as f:
++        json.dump(cfg, f)
++
++    env = dict(
++        os.environ,
++        RAY_FB_SIM=tag,
++        AUTOSCALER_UPDATE_INTERVAL_S="1",
++        RAY_FAKE_CLUSTER="1",
++        RAY_enable_autoscaler_v2="1",
++        RAY_CLOUD_INSTANCE_ID=FAKE_HEAD_NODE_ID,
++        RAY_OVERRIDE_NODE_ID_FOR_TESTING=FAKE_HEAD_NODE_ID,
++        RAY_USAGE_STATS_ENABLED="0",
++        RAY_DATA_REQUEST_FALLBACK_AFTER_S="6",
++        RAY_DATA_REQUEST_FALLBACK_RETRY_S="20",
++    )
++    ray_bin = os.path.join(os.path.dirname(sys.executable), "ray")
++    if ray.is_initialized():
++        ray.shutdown()
++
++    def _kill_cluster():
++        for p in os.listdir("/proc"):
++            if not p.isdigit() or int(p) == os.getpid():
++                continue
++            try:
++                with open(f"/proc/{p}/environ", "rb") as ef:
++                    if f"RAY_FB_SIM={tag}".encode() in ef.read():
++                        os.kill(int(p), signal.SIGKILL)
++            except OSError:
++                pass
++
++    try:
++        subprocess.run(
++            [
++                ray_bin,
++                "start",
++                "--head",
++                f"--port={port}",
++                "--num-cpus=4",
++                "--num-gpus=0",
++                "--object-store-memory=200000000",
++                "--include-dashboard=false",
++                f"--ray-client-server-port={port + 1}",
++                f"--temp-dir={work}/ray",
++                f"--autoscaling-config={cfg_path}",
++                f"--min-worker-port={port + 1000}",
++                f"--max-worker-port={port + 1900}",
++            ],
++            env=env,
++            check=True,
++            stdout=subprocess.DEVNULL,
++            stderr=open(f"{work}/head.err", "w"),
++        )
++        ray.init(address=f"{ip}:{port}", log_to_driver=False, logging_level="ERROR")
++        ctx = DataContext.get_current()
++        ctx.autoscaling_config.request_fallback_after_s = 6.0
++        ctx.autoscaling_config.request_fallback_retry_s = 20.0
++
++        class Worker:
++            def __init__(self):
++                self.card = ray.get_runtime_context().get_node_labels().get("gpu-class")
++
++            def __call__(self, batch):
++                time.sleep(0.2)
++                batch["card"] = [self.card] * len(batch["id"])
++                return batch
++
++        fallback = [{"label_selector": {"gpu-class": "l40s"}}]
++        if tiers == 3:
++            fallback.append({"label_selector": {"gpu-class": "h200"}})
++
++        got = []
++
++        def _go():
++            rows = (
++                ray.data.range(12, override_num_blocks=12)
++                .map_batches(
++                    Worker,
++                    batch_size=1,
++                    num_gpus=1,
++                    num_cpus=1,
++                    label_selector={"gpu-class": "l4"},
++                    fallback_strategy=fallback,
++                    compute=ActorPoolStrategy(
++                        min_size=1, max_size=workers, initial_size=workers
++                    ),
++                )
++                .take_all()
++            )
++            got.append([r["card"] for r in rows])
++
++        th = threading.Thread(target=_go, daemon=True)
++        th.start()
++        th.join(timeout_s)
++        assert got, f"Timed out after {timeout_s}s; launches={open(launch_log).read()}"
++        return Counter(got[0]), [
++            line.split()[1] for line in open(launch_log).read().splitlines()
++        ]
++    finally:
++        if ray.is_initialized():
++            ray.shutdown()
++        _kill_cluster()
++
++
++@pytest.mark.parametrize(
++    "port,sold_out,l4_max,workers,tiers,expected_card",
++    [
++        # Case A: group > workers on sold-out l4
++        (24100, ["l4"], 4, 2, 2, "l40s"),
++        # Case G: 4 workers, l4 sold out
++        (24600, ["l4"], 4, 4, 2, "l40s"),
++        # Case K: 3 tiers, both l4 and l40s sold out -> h200
++        (25100, ["l4", "l40s"], 4, 2, 3, "h200"),
++    ],
++)
++def test_fake_cluster_sold_out_fallback_e2e(
++    restore_data_context, port, sold_out, l4_max, workers, tiers, expected_card
++):
++    rows_by_card, launches = _run_fake_cluster_fallback(
++        port=port,
++        sold_out_types=sold_out,
++        l4_max=l4_max,
++        workers=workers,
++        tiers=tiers,
++    )
++    assert rows_by_card[expected_card] == 12
++    assert expected_card in launches
++
++
++if __name__ == "__main__":
++    import sys
++
++    sys.exit(pytest.main(["-v", __file__]))
+diff --git a/python/ray/data/tests/unit/test_request_fallback.py b/python/ray/data/tests/unit/test_request_fallback.py
+new file mode 100644
+index 0000000..a904bc6
+--- /dev/null
++++ b/python/ray/data/tests/unit/test_request_fallback.py
+@@ -0,0 +1,329 @@
++"""Unit tests for fallback tier tracking and per-actor selectors."""
++
++from unittest.mock import MagicMock
++
++import pytest
++
++import ray
++from ray.data._internal.cluster_autoscaler.request_fallback import (
++    FallbackTierTracker,
++    build_options,
++    tier_of_labels,
++)
++from ray.data._internal.compute import ActorPoolStrategy
++from ray.data._internal.execution.operators.actor_pool_map_operator import (
++    ActorPoolMapOperator,
++)
++from ray.data.context import AutoscalingConfig, DataContext
++
++
++def make(n=3, after=10, retry=60):
++    return FallbackTierTracker(n, stuck_after_s=after, retry_s=retry)
++
++
++def test_autoscaling_config_defaults():
++    cfg = AutoscalingConfig()
++    assert cfg.request_fallback_after_s == 600.0
++    assert cfg.request_fallback_retry_s == 1200.0
++
++
++def test_build_options_orders_first_choice_then_fallbacks():
++    opts = build_options(
++        {"c": "l4"},
++        [{"label_selector": {"c": "l40s"}}, {"label_selector": {"c": "h200"}}],
++    )
++    assert opts == [{"c": "l4"}, {"c": "l40s"}, {"c": "h200"}]
++    assert build_options({"c": "l4"}, None) == [{"c": "l4"}]
++    assert build_options({"c": "l4"}, []) == [{"c": "l4"}]
++
++
++def test_tier_of_labels_uses_first_matching_option():
++    opts = [{"c": "l4"}, {"c": "in(l40s,h200)"}, {"c": "!a10"}]
++    assert tier_of_labels(opts, {"c": "l4"}) == 0
++    assert tier_of_labels(opts, {"c": "h200"}) == 1
++    assert tier_of_labels(opts, {"c": "t4"}) == 2
++    assert tier_of_labels(opts, {"c": "a10"}) is None
++
++
++def test_stays_on_first_tier_while_workers_start():
++    t = make()
++    for now in range(0, 100, 5):
++        assert t.update(now, num_pending=1, num_running=0, num_started=now // 5) == 0
++
++
++def test_moves_forward_after_stuck_and_never_holds_two_cards():
++    t = make()
++    assert t.update(0, 2, 0, 0) == 0
++    assert t.update(9, 2, 0, 0) == 0
++    assert t.update(10, 2, 0, 0) == 1
++    assert t.update(20, 2, 0, 0) == 2
++    assert t.update(30, 2, 0, 0) == 2
++
++
++def test_stuck_pool_cycles_back_even_while_fallback_worker_runs():
++    t = make(n=2, after=10, retry=60)
++    t.update(0, 2, 0, 0)
++    assert t.update(10, 2, 0, 0) == 1  # tier 0 blocked until 70
++    # One worker starts on tier 1; second stays pending because tier 1 sells out.
++    assert t.update(15, 1, 1, 1, started_tiers=[1]) == 1
++    assert t.update(25, 1, 1, 1) == 1  # tier 0 still blocked until 70
++    # Once tier 0's block expires, pending actor cycles back to tier 0 while
++    # the healthy tier-1 worker keeps running.
++    assert t.update(75, 1, 1, 1) == 0
++
++
++def test_running_worker_does_not_clear_tier_block_when_new_pending_fails():
++    t = make(n=3, after=10, retry=60)
++    t.update(0, 2, 0, 0)
++    assert t.update(10, 2, 0, 0) == 1  # tier 0 blocked until 70
++    assert t.update(15, 1, 1, 1, started_tiers=[1]) == 1
++    # Second actor gets stuck on tier 1; moves to tier 2 and blocks tier 1 until 86.
++    assert t.update(26, 1, 1, 1) == 2
++    # Tier 2 gets stuck at t=36: tier 0 (70) and tier 1 (86) are both still blocked.
++    assert t.update(36, 1, 1, 1) == 2
++
++
++def test_returns_to_first_tier_when_pool_is_empty_and_delay_passed():
++    t = make(n=2)
++    t.update(0, 1, 0, 0)
++    assert t.update(10, 1, 0, 0) == 1  # tier 0 blocked until 70
++    t.update(11, 0, 1, 1, started_tiers=[1])
++    assert t.update(20, 0, 1, 1) == 1
++    assert t.update(80, 0, 0, 1) == 0
++
++
++def test_no_return_before_delay_even_when_empty():
++    t = make(n=2)
++    t.update(0, 1, 0, 0)
++    t.update(10, 1, 0, 0)
++    t.update(11, 0, 1, 1, started_tiers=[1])
++    assert t.update(40, 0, 0, 1) == 1
++
++
++def test_retry_delay_doubles_and_caps_so_switches_are_bounded():
++    t = make(n=2, after=10, retry=60)
++    switches = 0
++    last = t.tier
++    for now in range(0, 20000):
++        t.update(now, num_pending=1, num_running=0, num_started=0)
++        if t.tier != last:
++            switches += 1
++            last = t.tier
++    # Both tiers stay stuck the whole time: switches are bounded by the capped
++    # retry window (2 * 20000 / 360 ~= 111, vs 2000 without backoff).
++    assert switches <= 120
++
++
++def test_success_resets_delay():
++    t = make(n=2)
++    t.update(0, 1, 0, 0)
++    t.update(10, 1, 0, 0)  # blocks tier 0, delay doubles to 120
++    t.update(20, 0, 1, 1, started_tiers=[0])
++    assert t._blocked_until[0] == 0.0 and t._delay[0] == 60
++
++
++def test_zero_pool_wakes_on_first_open_tier():
++    t = make(n=3)
++    t.update(0, 1, 0, 0)
++    t.update(10, 1, 0, 0)
++    assert t.tier == 1
++    t.update(11, 0, 1, 1, started_tiers=[1])
++    t.update(100, 0, 0, 1)
++    assert t.tier == 0
++
++
++def test_init_on_machine_not_counted_and_probe_only_after_wait():
++    probes = [0]
++
++    def probe_zero():
++        probes[0] += 1
++        return 0
++
++    t = make(n=2, after=10, retry=60)
++    for now in range(0, 10):
++        assert (
++            t.update(
++                now,
++                num_pending=1,
++                num_running=0,
++                num_started=0,
++                count_unassigned_pending=probe_zero,
++            )
++            == 0
++        )
++    assert probes[0] == 0
++
++    # Wait reached, but actor already has a node (running __init__): no switch.
++    assert (
++        t.update(
++            10,
++            num_pending=1,
++            num_running=0,
++            num_started=0,
++            count_unassigned_pending=probe_zero,
++        )
++        == 0
++    )
++    assert probes[0] == 1
++    # Next tick starts a fresh window rather than probing every tick.
++    assert (
++        t.update(
++            11,
++            num_pending=1,
++            num_running=0,
++            num_started=0,
++            count_unassigned_pending=probe_zero,
++        )
++        == 0
++    )
++    assert probes[0] == 1
++
++
++def _make_fake_pool(
++    *,
++    num_pending=0,
++    num_running=0,
++    num_started=0,
++    started_nodes=None,
++    request_nodes=None,
++    resource_requests=None,
++):
++    started = list(started_nodes or [])
++    pool = MagicMock()
++    pool.num_pending_actors.side_effect = lambda: num_pending[0] if isinstance(num_pending, list) else num_pending
++    pool.num_running_actors.side_effect = lambda: num_running[0] if isinstance(num_running, list) else num_running
++    pool.num_started_actors.side_effect = lambda: num_started[0] if isinstance(num_started, list) else num_started
++    pool.get_pending_actors.side_effect = lambda: [
++        object()
++        for _ in range(
++            num_pending[0] if isinstance(num_pending, list) else num_pending
++        )
++    ]
++    pool.get_resource_requests.side_effect = lambda: list(resource_requests or [])
++    pool.get_request_nodes.side_effect = lambda pending=None: list(request_nodes or [])
++
++    def consume():
++        out = list(started)
++        started.clear()
++        return out
++
++    pool.consume_started_actor_nodes.side_effect = consume
++    return pool, started
++
++
++def _make_operator(ctx, ray_remote_args):
++    from ray.data._internal.execution.operators.input_data_buffer import (
++        InputDataBuffer,
++    )
++    from ray.data._internal.execution.operators.map_transformer import MapTransformer
++
++    return ActorPoolMapOperator(
++        map_transformer=MagicMock(spec=MapTransformer),
++        input_op=InputDataBuffer(ctx, []),
++        data_context=ctx,
++        compute_strategy=ActorPoolStrategy(min_size=1, max_size=2),
++        ray_remote_args=ray_remote_args,
++    )
++
++
++def test_operator_fallback_nodes_caching_and_healthy_worker_preserved(monkeypatch):
++    ctx = DataContext.copy(DataContext.get_current())
++    ctx.autoscaling_config.request_fallback_after_s = 10.0
++    ctx.autoscaling_config.request_fallback_retry_s = 60.0
++
++    op = _make_operator(
++        ctx,
++        {
++            "num_gpus": 1,
++            "label_selector": {"gpu-class": "l4"},
++            "fallback_strategy": [{"label_selector": {"gpu-class": "l40s"}}],
++        },
++    )
++
++    num_pending = [2]
++    num_running = [0]
++    num_started = [0]
++    req_nodes = [None, None]
++    pool, started_nodes = _make_fake_pool(
++        num_pending=num_pending,
++        num_running=num_running,
++        num_started=num_started,
++        request_nodes=req_nodes,
++        resource_requests=[{"GPU": 1}, {"GPU": 1}],
++    )
++    op._actor_pool = pool
++
++    nodes_calls = [0]
++
++    def fake_nodes():
++        nodes_calls[0] += 1
++        return [
++            {"NodeID": "n_l40s", "Labels": {"gpu-class": "l40s"}},
++            {"NodeID": "n_l4", "Labels": {"gpu-class": "l4"}},
++        ]
++
++    monkeypatch.setattr(ray, "nodes", fake_nodes)
++
++    # Pending past threshold switches selector to tier 1 (l40s).
++    op.update_request_fallback(0.0)
++    assert op.get_request_label_selector() == {"gpu-class": "l4"}
++    op.update_request_fallback(10.0)
++    assert op.get_request_label_selector() == {"gpu-class": "l40s"}
++    assert op.get_request_label_selectors() == [
++        {"gpu-class": "l40s"},
++        {"gpu-class": "l40s"},
++    ]
++    assert nodes_calls[0] == 0
++
++    # One worker starts on l40s; second stays pending and cycles back to l4 at t=75.
++    num_pending[0] = 1
++    num_running[0] = 1
++    num_started[0] = 1
++    started_nodes.append("n_l40s")
++    req_nodes[:] = ["n_l40s", None]
++    op.update_request_fallback(15.0)
++    assert nodes_calls[0] == 1
++    # Cached node tier: repeated selector calls do not re-query ray.nodes().
++    assert op.get_request_label_selectors() == [
++        {"gpu-class": "l40s"},
++        {"gpu-class": "l40s"},
++    ]
++    assert nodes_calls[0] == 1
++
++    # Tier 0 retry window passes: pending actor cycles back to l4 while the
++    # healthy l40s worker keeps its l40s selector.
++    op.update_request_fallback(75.0)
++    assert op.get_request_label_selector() == {"gpu-class": "l4"}
++    assert op.get_request_label_selectors() == [
++        {"gpu-class": "l40s"},
++        {"gpu-class": "l4"},
++    ]
++    assert nodes_calls[0] == 1
++
++    # When pool empties after delay, wakes on tier 0.
++    num_pending[0] = 0
++    num_running[0] = 0
++    req_nodes[:] = []
++    op.update_request_fallback(200.0)
++    assert op.get_request_label_selector() == {"gpu-class": "l4"}
++
++
++def test_operator_without_fallback_makes_no_nodes_or_gcs_calls(monkeypatch):
++    ctx = DataContext.copy(DataContext.get_current())
++    op = _make_operator(ctx, {"num_gpus": 1, "label_selector": {"gpu-class": "l4"}})
++
++    monkeypatch.setattr(
++        ray,
++        "nodes",
++        lambda: pytest.fail("ray.nodes() should not be called without fallback_strategy"),
++    )
++    op.update_request_fallback(0.0)
++    op.update_request_fallback(1000.0)
++    assert op.get_request_label_selector() == {"gpu-class": "l4"}
++    assert op.get_request_label_selectors() == []
++
++
++if __name__ == "__main__":
++    import sys
++
++    sys.exit(pytest.main(["-v", __file__]))

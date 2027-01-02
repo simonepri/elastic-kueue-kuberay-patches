@@ -1,0 +1,1197 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Simone Primarosa <simone.primarosa@gmail.com>
+Date: Mon, 1 Jan 2024 00:00:00 +0000
+Subject: [PATCH] feat: let Ray Data actor pools scale to zero workers
+
+ActorPoolStrategy rejects min_size=0 and treats 0 as unset, so every actor pool
+starts with a worker and keeps it until its inputs finish, even when no data
+reaches the pool.
+
+ActorPoolStrategy(min_size=0) is now valid. Such a pool starts no worker, starts
+initial_size workers when the first block waits for it, releases all workers
+after an idle timeout (AutoscalingConfig.actor_pool_zero_idle_timeout_s), and
+requests no cluster resources while it is idle at zero. Pools with min_size of 1
+or more behave as before.
+
+Upstream status: related to ray-project/ray#66196 and the closed
+ray-project/ray#66320, which this builds on.
+diff --git a/python/ray/data/_internal/actor_autoscaler/autoscaling_actor_pool.py b/python/ray/data/_internal/actor_autoscaler/autoscaling_actor_pool.py
+index 26504de..521c8e5 100644
+--- a/python/ray/data/_internal/actor_autoscaler/autoscaling_actor_pool.py
++++ b/python/ray/data/_internal/actor_autoscaler/autoscaling_actor_pool.py
+@@ -38,9 +38,10 @@ class ActorPoolScalingRequest:
+ class AutoscalingActorConfig:
+     """per_actor_resource_usage: The resource usage per actor.
+     min_size: The minimum number of running actors to be maintained
+-        in the pool. Note, that this constraint could be violated when
+-        no new work is available for scheduling in the actor pool (ie
+-        when operator completes execution).
++        in the pool. A value of 0 allows the pool to scale to zero when idle.
++        Note, that this constraint could be violated when no new work is
++        available for scheduling in the actor pool (ie when operator
++        completes execution).
+     max_size: The maximum number of running actors to be maintained
+         in the pool.
+     initial_size: The initial number of actors to start with.
+@@ -59,7 +60,8 @@ class AutoscalingActorConfig:
+     per_actor_resource_usage: ExecutionResources
+ 
+     def __post_init__(self):
+-        assert self.min_size >= 1
++        assert self.min_size >= 0
++        assert self.max_size >= 1
+         assert self.max_size >= self.min_size
+         assert self.initial_size <= self.max_size
+         assert self.initial_size >= self.min_size
+diff --git a/python/ray/data/_internal/actor_autoscaler/default_actor_autoscaler.py b/python/ray/data/_internal/actor_autoscaler/default_actor_autoscaler.py
+index f988d01..c1efe8c 100644
+--- a/python/ray/data/_internal/actor_autoscaler/default_actor_autoscaler.py
++++ b/python/ray/data/_internal/actor_autoscaler/default_actor_autoscaler.py
+@@ -3,10 +3,12 @@ from __future__ import annotations
+ import logging
+ import math
+ import sys
+-from typing import TYPE_CHECKING, Optional
++import time
++from typing import TYPE_CHECKING, Callable, Dict, Optional
+ 
+ from .autoscaling_actor_pool import ActorPoolScalingRequest, AutoscalingActorPool
+ from .base_actor_autoscaler import ActorAutoscaler
++from .zero_scale import IdleTracker, blocks_demanding_actors, derive_zero_min_request
+ from ray.data._internal.execution.interfaces.execution_options import ExecutionResources
+ from ray.data.context import WARN_PREFIX, AutoscalingConfig
+ 
+@@ -25,6 +27,7 @@ class DefaultActorAutoscaler(ActorAutoscaler):
+         resource_manager: "ResourceManager",
+         *,
+         config: AutoscalingConfig,
++        get_time: Callable[[], float] = time.monotonic,
+     ):
+         super().__init__(topology, resource_manager)
+ 
+@@ -37,6 +40,11 @@ class DefaultActorAutoscaler(ActorAutoscaler):
+         self._actor_pool_max_upscaling_delta: Optional[
+             int
+         ] = config.actor_pool_max_upscaling_delta
++        self._actor_pool_zero_idle_timeout_s: float = (
++            config.actor_pool_zero_idle_timeout_s
++        )
++        self._get_time = get_time
++        self._idle_trackers: Dict[int, IdleTracker] = {}
+ 
+         self._validate_autoscaling_config()
+ 
+@@ -64,6 +72,17 @@ class DefaultActorAutoscaler(ActorAutoscaler):
+                 delta=-num_to_scale_down, force=True, reason="consumed all inputs"
+             )
+ 
++        zero_req = derive_zero_min_request(
++            actor_pool,
++            op,
++            op_state,
++            self._idle_trackers.setdefault(id(actor_pool), IdleTracker()),
++            self._get_time(),
++            self._actor_pool_zero_idle_timeout_s,
++        )
++        if zero_req is not None:
++            return zero_req
++
+         if actor_pool.current_size() < actor_pool.min_size():
+             # Scale up, if the actor pool is below min size.
+             return ActorPoolScalingRequest.upscale(
+@@ -76,6 +95,8 @@ class DefaultActorAutoscaler(ActorAutoscaler):
+                 reason="pool exceeding max size",
+             )
+ 
++        effective_min = 1 if actor_pool.min_size() == 0 else actor_pool.min_size()
++
+         allocation = self._resource_manager.get_allocation(op)
+         op_usage = self._resource_manager.get_op_usage(op)
+         if allocation is not None and op_usage is not None:
+@@ -83,7 +104,7 @@ class DefaultActorAutoscaler(ActorAutoscaler):
+                 actor_pool, allocation.subtract(op_usage)
+             )
+             if over_budget_scale_down > 0:
+-                max_can_release = actor_pool.current_size() - actor_pool.min_size()
++                max_can_release = actor_pool.current_size() - effective_min
+                 num_to_scale_down = min(over_budget_scale_down, max_can_release)
+                 if num_to_scale_down > 0:
+                     return ActorPoolScalingRequest.downscale(
+@@ -171,10 +192,16 @@ class DefaultActorAutoscaler(ActorAutoscaler):
+                     return ActorPoolScalingRequest.no_op(
+                         reason="no downscaling while pending actors are needed"
+                     )
+-            if actor_pool.current_size() <= actor_pool.min_size():
+-                return ActorPoolScalingRequest.no_op(reason="reached min size")
++            if actor_pool.current_size() <= effective_min:
++                reason = (
++                    "queued inputs require an actor"
++                    if effective_min > actor_pool.min_size()
++                    and blocks_demanding_actors(op, op_state) > 0
++                    else "reached min size"
++                )
++                return ActorPoolScalingRequest.no_op(reason=reason)
+ 
+-            max_can_release = actor_pool.current_size() - actor_pool.min_size()
++            max_can_release = actor_pool.current_size() - effective_min
+             num_to_scale_down = min(
+                 self._compute_downscale_delta(actor_pool), max_can_release
+             )
+@@ -236,6 +263,11 @@ class DefaultActorAutoscaler(ActorAutoscaler):
+                 f"actor_pool_util_upscaling_threshold must be positive, "
+                 f"got {self._actor_pool_scaling_up_threshold}"
+             )
++        if self._actor_pool_zero_idle_timeout_s < 0:
++            raise ValueError(
++                f"actor_pool_zero_idle_timeout_s must be >= 0, "
++                f"got {self._actor_pool_zero_idle_timeout_s}"
++            )
+ 
+         for op, state in self._topology.items():
+             for actor_pool in op.get_autoscaling_actor_pools():
+diff --git a/python/ray/data/_internal/actor_autoscaler/zero_scale.py b/python/ray/data/_internal/actor_autoscaler/zero_scale.py
+new file mode 100644
+index 0000000..f09f745
+--- /dev/null
++++ b/python/ray/data/_internal/actor_autoscaler/zero_scale.py
+@@ -0,0 +1,78 @@
++"""Derives scaling requests for actor pools whose minimum size is zero."""
++
++from typing import TYPE_CHECKING, Optional
++
++from .autoscaling_actor_pool import ActorPoolScalingRequest, AutoscalingActorPool
++
++if TYPE_CHECKING:
++    from ray.data._internal.execution.interfaces import PhysicalOperator
++    from ray.data._internal.execution.streaming_executor_state import OpState
++
++
++class IdleTracker:
++    """Tracks how long a zero-min actor pool has been completely idle."""
++
++    def __init__(self):
++        self._idle_since: Optional[float] = None
++
++    def reset(self) -> None:
++        self._idle_since = None
++
++    def is_idle_timed_out(
++        self, is_idle: bool, now: float, idle_timeout_s: float
++    ) -> bool:
++        if not is_idle:
++            self._idle_since = None
++            return False
++        if self._idle_since is None:
++            self._idle_since = now
++        return now - self._idle_since >= idle_timeout_s
++
++
++def blocks_demanding_actors(op: "PhysicalOperator", op_state: "OpState") -> int:
++    """Return the number of blocks currently waiting for actors."""
++    return op_state.total_enqueued_input_blocks()
++
++
++def derive_zero_min_request(
++    actor_pool: AutoscalingActorPool,
++    op: "PhysicalOperator",
++    op_state: "OpState",
++    idle_tracker: IdleTracker,
++    now: float,
++    idle_timeout_s: float,
++) -> Optional[ActorPoolScalingRequest]:
++    """Derive scaling requests specific to pools with ``min_size == 0``.
++
++    Returns ``None`` when ``min_size > 0`` or when an active zero-min pool
++    should follow the standard utilization scaling path.
++    """
++    if actor_pool.min_size() > 0:
++        return None
++
++    demand = blocks_demanding_actors(op, op_state)
++    current_size = actor_pool.current_size()
++
++    if current_size == 0:
++        idle_tracker.reset()
++        if demand == 0:
++            return ActorPoolScalingRequest.no_op(reason="idle at zero")
++        # Wake skips resource-budget checks so pending actors can trigger node
++        # provisioning even when the cluster currently reports zero capacity.
++        wake_size = min(max(1, actor_pool.initial_size()), actor_pool.max_size())
++        return ActorPoolScalingRequest.upscale(
++            delta=wake_size, reason="waking from zero"
++        )
++
++    is_idle = (
++        demand == 0
++        and actor_pool.num_tasks_in_flight() == 0
++        and actor_pool.num_pending_actors() == 0
++    )
++    if idle_tracker.is_idle_timed_out(is_idle, now, idle_timeout_s):
++        idle_tracker.reset()
++        return ActorPoolScalingRequest.downscale(
++            delta=-current_size, force=True, reason="idle, scaling to zero"
++        )
++
++    return None
+diff --git a/python/ray/data/_internal/cluster_autoscaler/rate_based_cluster_autoscaler.py b/python/ray/data/_internal/cluster_autoscaler/rate_based_cluster_autoscaler.py
+index 8ab7d70..f34b3ad 100644
+--- a/python/ray/data/_internal/cluster_autoscaler/rate_based_cluster_autoscaler.py
++++ b/python/ray/data/_internal/cluster_autoscaler/rate_based_cluster_autoscaler.py
+@@ -539,7 +539,10 @@ class RateBasedClusterAutoscaler(ClusterAutoscaler):
+                 op.min_scheduling_resources().copy(object_store_memory=0)
+             )
+ 
+-            if min_scheduling_resources_excl_object_store.is_zero():
++            if (
++                op.is_idle_at_zero()
++                or min_scheduling_resources_excl_object_store.is_zero()
++            ):
+                 bundle_count = 0
+ 
+             elif op in allocations:
+@@ -581,7 +584,7 @@ class RateBasedClusterAutoscaler(ClusterAutoscaler):
+     def _compute_throughput_rates(self) -> Dict[SupportsClusterAutoscaling, float]:
+         throughput_rates = {}
+         for op in self._non_shuffle_ops:
+-            if op.has_completed():
++            if op.has_completed() or op.is_idle_at_zero():
+                 continue
+ 
+             if (
+diff --git a/python/ray/data/_internal/cluster_autoscaler/supports_cluster_autoscaling.py b/python/ray/data/_internal/cluster_autoscaler/supports_cluster_autoscaling.py
+index 60ea00b..8ea40e2 100644
+--- a/python/ray/data/_internal/cluster_autoscaler/supports_cluster_autoscaling.py
++++ b/python/ray/data/_internal/cluster_autoscaler/supports_cluster_autoscaling.py
+@@ -71,6 +71,10 @@ class SupportsClusterAutoscaling(Protocol):
+         """Maximum bundle count to request for this op, or None if uncapped."""
+         ...
+ 
++    def is_idle_at_zero(self) -> bool:
++        """Whether this operator is an idle zero-min pool requesting nothing."""
++        ...
++
+     def has_completed(self) -> bool:
+         """Whether the operator has completed."""
+         ...
+diff --git a/python/ray/data/_internal/compute.py b/python/ray/data/_internal/compute.py
+index 47bc45b..94a809a 100644
+--- a/python/ray/data/_internal/compute.py
++++ b/python/ray/data/_internal/compute.py
+@@ -72,7 +72,9 @@ class ActorPoolStrategy(ComputeStrategy):
+     For a fixed-sized pool of size ``n``, use ``ActorPoolStrategy(size=n)``.
+ 
+     To autoscale from ``m`` to ``n`` actors, use
+-    ``ActorPoolStrategy(min_size=m, max_size=n)``.
++    ``ActorPoolStrategy(min_size=m, max_size=n)``. Set ``min_size=0`` to
++    allow the pool to release all actors while idle and start them again when
++    work becomes available.
+ 
+     To autoscale from ``m`` to ``n`` actors, with an initial size of ``initial``, use
+     ``ActorPoolStrategy(min_size=m, max_size=n, initial_size=initial)``.
+@@ -125,8 +127,9 @@ class ActorPoolStrategy(ComputeStrategy):
+         Args:
+             size: Specify a fixed size actor pool of this size. It is an error to
+                 specify both `size` and `min_size` or `max_size`.
+-            min_size: The minimum size of the actor pool.
+-            max_size: The maximum size of the actor pool.
++            min_size: The minimum size of the actor pool. Set to 0 to allow
++                the pool to scale to zero actors. Defaults to 1.
++            max_size: The maximum size of the actor pool. Must be at least 1.
+             initial_size: The initial number of actors to start with. If not specified,
+                 defaults to min_size. Must be between min_size and max_size.
+             max_tasks_in_flight_per_actor: The maximum number of tasks to concurrently
+@@ -157,9 +160,11 @@ class ActorPoolStrategy(ComputeStrategy):
+             min_size = size
+             max_size = size
+             initial_size = size
+-        if min_size is not None and min_size < 1:
+-            raise ValueError("min_size must be >= 1", min_size)
++        if min_size is not None and min_size < 0:
++            raise ValueError("min_size must be >= 0", min_size)
+         if max_size is not None:
++            if max_size < 1:
++                raise ValueError("max_size must be >= 1", max_size)
+             if min_size is None:
+                 min_size = 1  # Legacy default.
+             if min_size > max_size:
+@@ -181,8 +186,8 @@ class ActorPoolStrategy(ComputeStrategy):
+                 max_concurrent_calls_per_actor,
+             )
+ 
+-        self.min_size = min_size or 1
+-        self.max_size = max_size or float("inf")
++        self.min_size = 1 if min_size is None else min_size
++        self.max_size = float("inf") if max_size is None else max_size
+ 
+         # Validate and set initial_size
+         if initial_size is not None:
+@@ -195,7 +200,7 @@ class ActorPoolStrategy(ComputeStrategy):
+                     f"initial_size ({initial_size}) must be <= max_size ({self.max_size})"
+                 )
+ 
+-        self.initial_size = initial_size or self.min_size
++        self.initial_size = self.min_size if initial_size is None else initial_size
+         self.max_tasks_in_flight_per_actor = max_tasks_in_flight_per_actor
+         self.max_concurrent_calls_per_actor = max_concurrent_calls_per_actor
+         self.num_workers = 0
+diff --git a/python/ray/data/_internal/execution/interfaces/physical_operator.py b/python/ray/data/_internal/execution/interfaces/physical_operator.py
+index ecf8163..41bd496 100644
+--- a/python/ray/data/_internal/execution/interfaces/physical_operator.py
++++ b/python/ray/data/_internal/execution/interfaces/physical_operator.py
+@@ -1323,6 +1323,10 @@ class PhysicalOperator(Operator):
+         """Return the maximum bundle count to request for this op, or None."""
+         return None
+ 
++    def is_idle_at_zero(self) -> bool:
++        """Return whether this op is an idle zero-min pool requesting nothing."""
++        return False
++
+     def supports_fusion(self) -> bool:
+         """Returns ```True``` if this operator can be fused with other operators."""
+         return False
+diff --git a/python/ray/data/_internal/execution/operators/actor_pool_map_operator.py b/python/ray/data/_internal/execution/operators/actor_pool_map_operator.py
+index bd209b3..758d318 100644
+--- a/python/ray/data/_internal/execution/operators/actor_pool_map_operator.py
++++ b/python/ray/data/_internal/execution/operators/actor_pool_map_operator.py
+@@ -351,34 +351,36 @@ class ActorPoolMapOperator(MapOperator, ReportsExtraResourceUsage):
+         )
+ 
+         self._actor_cls = ray.remote(**self._ray_remote_args)(self._map_worker_cls)
+-        self._actor_pool.scale(
+-            ActorPoolScalingRequest(
+-                delta=self._actor_pool.initial_size(), reason="scaling to initial size"
++        if self._actor_pool.min_size() > 0:
++            self._actor_pool.scale(
++                ActorPoolScalingRequest(
++                    delta=self._actor_pool.initial_size(),
++                    reason="scaling to initial size",
++                )
+             )
+-        )
+-
+-        # If `wait_for_min_actors_s` is specified and is positive, then
+-        # Actor Pool will block until min number of actors is provisioned.
+-        #
+-        # Otherwise, all actors will be provisioned asynchronously.
+-        if self.data_context.wait_for_min_actors_s > 0:
+-            refs = self._actor_pool.get_pending_actor_refs()
+ 
+-            logger.debug(
+-                f"{self._name}: Waiting for {len(refs)} pool actors to start "
+-                f"(for {self.data_context.wait_for_min_actors_s}s)..."
+-            )
++            # If `wait_for_min_actors_s` is specified and is positive, then
++            # Actor Pool will block until min number of actors is provisioned.
++            #
++            # Otherwise, all actors will be provisioned asynchronously.
++            if self.data_context.wait_for_min_actors_s > 0:
++                refs = self._actor_pool.get_pending_actor_refs()
+ 
+-            try:
+-                timeout = self.data_context.wait_for_min_actors_s
+-                ray.get(refs, timeout=timeout)
+-            except ray.exceptions.GetTimeoutError:
+-                raise ray.exceptions.GetTimeoutError(
+-                    "Timed out while starting actors. "
+-                    "This may mean that the cluster does not have "
+-                    "enough resources for the requested actor pool."
++                logger.debug(
++                    f"{self._name}: Waiting for {len(refs)} pool actors to start "
++                    f"(for {self.data_context.wait_for_min_actors_s}s)..."
+                 )
+ 
++                try:
++                    timeout = self.data_context.wait_for_min_actors_s
++                    ray.get(refs, timeout=timeout)
++                except ray.exceptions.GetTimeoutError:
++                    raise ray.exceptions.GetTimeoutError(
++                        "Timed out while starting actors. "
++                        "This may mean that the cluster does not have "
++                        "enough resources for the requested actor pool."
++                    )
++
+     def can_add_input(self) -> bool:
+         """NOTE: PLEASE READ CAREFULLY
+ 
+@@ -625,6 +627,16 @@ class ActorPoolMapOperator(MapOperator, ReportsExtraResourceUsage):
+         max_size = self._actor_pool.max_size()
+         return int(max_size) if math.isfinite(max_size) else None
+ 
++    def is_idle_at_zero(self) -> bool:
++        """Return True when this zero-min pool holds no workers and has no demand."""
++        return (
++            self._actor_pool.min_size() == 0
++            and self._actor_pool.current_size() == 0
++            and self._bundle_queue.num_blocks() == 0
++            and self._block_ref_bundler.num_blocks() == 0
++            and self.num_active_tasks() == 0
++        )
++
+     def has_next(self) -> bool:
+         # In case there are still enqueued bundles remaining, try to
+         # dispatch tasks.
+diff --git a/python/ray/data/context.py b/python/ray/data/context.py
+index d95549d..6f3d483 100644
+--- a/python/ray/data/context.py
++++ b/python/ray/data/context.py
+@@ -444,6 +444,11 @@ DEFAULT_ACTOR_POOL_MAX_UPSCALING_DELTA: Optional[int] = env_integer(
+     None,
+ )
+ 
++DEFAULT_ACTOR_POOL_ZERO_IDLE_TIMEOUT_S: float = env_float(
++    "RAY_DATA_DEFAULT_ACTOR_POOL_ZERO_IDLE_TIMEOUT_S",
++    60.0,
++)
++
+ 
+ # Disable dynamic output queue size backpressure by default.
+ DEFAULT_ENABLE_DYNAMIC_OUTPUT_QUEUE_SIZE_BACKPRESSURE: bool = env_bool(
+@@ -588,6 +593,9 @@ class AutoscalingConfig:
+             This limits how many actors can be added at once to prevent resource contention
+             and scheduling pressure. Defaults to ``None``, leaving the delta bounded only by
+             the operator's resource budget and the pool's ``max_size``.
++        actor_pool_zero_idle_timeout_s: Seconds a ``min_size=0`` actor pool may stay
++            completely idle (no tasks in flight, no queued demand, no pending actors)
++            before releasing all workers. Defaults to 60.0.
+     """
+ 
+     actor_pool_util_upscaling_threshold: float = (
+@@ -604,6 +612,9 @@ class AutoscalingConfig:
+         int
+     ] = DEFAULT_ACTOR_POOL_MAX_UPSCALING_DELTA
+ 
++    # Idle timeout before a min_size=0 actor pool releases all workers
++    actor_pool_zero_idle_timeout_s: float = DEFAULT_ACTOR_POOL_ZERO_IDLE_TIMEOUT_S
++
+ 
+ def _execution_options_factory() -> "ExecutionOptions":
+     # Lazily import to avoid circular dependencies.
+diff --git a/python/ray/data/tests/test_actor_pool_zero_scale.py b/python/ray/data/tests/test_actor_pool_zero_scale.py
+new file mode 100644
+index 0000000..cb0e122
+--- /dev/null
++++ b/python/ray/data/tests/test_actor_pool_zero_scale.py
+@@ -0,0 +1,644 @@
++import threading
++import time
++from types import MethodType
++from unittest.mock import MagicMock
++
++import pytest
++
++import ray
++from ray._common.test_utils import wait_for_condition
++from ray.cluster_utils import Cluster
++from ray.data._internal.actor_autoscaler import (
++    ActorPoolScalingRequest,
++    DefaultActorAutoscaler,
++)
++from ray.data._internal.cluster_autoscaler import (
++    CLUSTER_AUTOSCALER_ENV_KEY,
++    RateBasedClusterAutoscaler,
++)
++from ray.data._internal.compute import ActorPoolStrategy
++from ray.data._internal.execution.interfaces import (
++    ExecutionOptions,
++    ExecutionResources,
++)
++from ray.data._internal.execution.operators.actor_pool_map_operator import (
++    ActorPoolMapOperator,
++    _ActorPool,
++)
++from ray.data._internal.execution.operators.base_physical_operator import (
++    InternalQueueOperatorMixin,
++)
++from ray.data._internal.execution.operators.input_data_buffer import InputDataBuffer
++from ray.data._internal.execution.operators.map_operator import MapOperator
++from ray.data._internal.execution.resource_manager import ResourceManager
++from ray.data._internal.execution.streaming_executor_state import OpState
++from ray.data.context import AutoscalingConfig, DataContext
++from ray.data.tests.conftest import noop_counter
++from ray.exceptions import RayActorError
++
++
++def _make_autoscaler_and_mocks(
++    *,
++    min_size: int = 0,
++    max_size: int = 4,
++    initial_size: int = 0,
++    current_size: int = 0,
++    num_running_actors: int = 0,
++    num_pending_actors: int = 0,
++    num_tasks_in_flight: int = 0,
++    num_inputs_received: int = 0,
++    queued_blocks: int = 0,
++    budget: ExecutionResources = None,
++    under_resource_limits: bool = True,
++    idle_timeout_s: float = None,
++    get_time=None,
++):
++    resource_manager = MagicMock(
++        spec=ResourceManager,
++        get_budget=MagicMock(return_value=budget),
++        get_allocation=MagicMock(return_value=None),
++        get_op_usage=MagicMock(return_value=None),
++    )
++    config_kwargs = dict(
++        actor_pool_util_upscaling_threshold=1.0,
++        actor_pool_util_downscaling_threshold=0.5,
++        actor_pool_max_upscaling_delta=None,
++    )
++    if idle_timeout_s is not None:
++        config_kwargs["actor_pool_zero_idle_timeout_s"] = idle_timeout_s
++    autoscaler_kwargs = {"config": AutoscalingConfig(**config_kwargs)}
++    if get_time is not None:
++        autoscaler_kwargs["get_time"] = get_time
++    autoscaler = DefaultActorAutoscaler(
++        topology=MagicMock(),
++        resource_manager=resource_manager,
++        **autoscaler_kwargs,
++    )
++    actor_pool: _ActorPool = MagicMock(
++        spec=_ActorPool,
++        min_size=MagicMock(return_value=min_size),
++        max_size=MagicMock(return_value=max_size),
++        initial_size=MagicMock(return_value=initial_size),
++        current_size=MagicMock(return_value=current_size),
++        num_active_actors=MagicMock(return_value=0),
++        num_running_actors=MagicMock(return_value=num_running_actors),
++        num_restarting_actors=MagicMock(return_value=0),
++        num_pending_actors=MagicMock(return_value=num_pending_actors),
++        num_tasks_in_flight=MagicMock(return_value=num_tasks_in_flight),
++        per_actor_resource_usage=MagicMock(return_value=ExecutionResources(gpu=1)),
++        max_tasks_in_flight_per_actor=MagicMock(return_value=2),
++        max_actor_concurrency=MagicMock(return_value=1),
++    )
++    actor_pool.get_pool_util = MagicMock(
++        side_effect=lambda: MethodType(_ActorPool.get_pool_util, actor_pool)()
++    )
++    op = MagicMock(
++        spec=InternalQueueOperatorMixin,
++        has_completed=MagicMock(return_value=False),
++        _inputs_complete=False,
++        input_dependencies=[MagicMock()],
++        internal_input_queue_num_blocks=MagicMock(return_value=0),
++        metrics=MagicMock(
++            average_num_inputs_per_task=1,
++            num_inputs_received=num_inputs_received,
++        ),
++        num_output_splits=MagicMock(return_value=1),
++    )
++    input_queue = MagicMock(
++        __len__=MagicMock(return_value=queued_blocks), num_blocks=queued_blocks
++    )
++    op_state = OpState(op, inqueues=[input_queue])
++    op_state._scheduling_status = MagicMock(
++        under_resource_limits=under_resource_limits
++    )
++    return autoscaler, actor_pool, op, op_state, input_queue, resource_manager
++
++
++def test_t1_actor_pool_strategy_allows_zero_min_size():
++    """T1: ActorPoolStrategy accepts min_size=0 and validates bounds."""
++    strategy = ActorPoolStrategy(min_size=0, max_size=4)
++    assert strategy.min_size == 0
++    assert strategy.max_size == 4
++    assert strategy.initial_size == 0
++
++    with_initial = ActorPoolStrategy(min_size=0, max_size=4, initial_size=2)
++    assert with_initial.min_size == 0
++    assert with_initial.initial_size == 2
++
++    with pytest.raises(ValueError, match="max_size must be >= 1"):
++        ActorPoolStrategy(min_size=0, max_size=0)
++
++    with pytest.raises(ValueError, match="min_size must be >= 0"):
++        ActorPoolStrategy(min_size=-1, max_size=4)
++
++    with pytest.raises(ValueError, match="actor_pool_zero_idle_timeout_s"):
++        DefaultActorAutoscaler(
++            topology={},
++            resource_manager=MagicMock(spec=ResourceManager),
++            config=AutoscalingConfig(actor_pool_zero_idle_timeout_s=-1.0),
++        )
++
++
++def test_t2_min_size_one_defaults_unchanged():
++    """T2: min_size=1 defaults remain unchanged."""
++    default_strategy = ActorPoolStrategy()
++    assert default_strategy.min_size == 1
++    assert default_strategy.initial_size == 1
++    assert default_strategy.max_size == float("inf")
++
++    strategy = ActorPoolStrategy(min_size=1, max_size=8, initial_size=4)
++    assert strategy.min_size == 1
++    assert strategy.max_size == 8
++    assert strategy.initial_size == 4
++
++
++def test_t3_operator_starts_zero_workers():
++    """T3: Operator with min_size=0 starts zero running and zero pending workers."""
++    data_context = DataContext.get_current()
++    op = MapOperator.create(
++        map_transformer=MagicMock(),
++        input_op=InputDataBuffer(data_context, input_data=MagicMock()),
++        data_context=data_context,
++        compute_strategy=ActorPoolStrategy(min_size=0, max_size=4, initial_size=2),
++        ray_remote_args={"num_cpus": 1},
++    )
++
++    op.start(ExecutionOptions(), noop_counter())
++
++    info = op._actor_pool.get_actor_info()
++    assert info.running == 0
++    assert info.pending == 0
++    assert op._actor_pool.current_size() == 0
++    min_res, max_res = op.min_max_resource_requirements()
++    assert min_res == ExecutionResources.zero()
++    assert max_res.cpu == 4
++
++
++def test_t4_zero_pool_wakes_on_queue_even_with_zero_budget():
++    """T4: Cold pool wakes on queued input even with zero budget."""
++    autoscaler, actor_pool, op, op_state, input_queue, _ = (
++        _make_autoscaler_and_mocks(
++            min_size=0,
++            max_size=4,
++            initial_size=2,
++            current_size=0,
++            num_inputs_received=0,
++            queued_blocks=0,
++            budget=ExecutionResources.zero(),
++            under_resource_limits=False,
++        )
++    )
++
++    assert autoscaler._derive_target_scaling_config(
++        actor_pool, op, op_state
++    ) == ActorPoolScalingRequest.no_op(reason="idle at zero")
++
++    input_queue.num_blocks = 3
++    assert autoscaler._derive_target_scaling_config(
++        actor_pool, op, op_state
++    ) == ActorPoolScalingRequest.upscale(delta=2, reason="waking from zero")
++
++
++@pytest.mark.parametrize(
++    "initial_size,max_size,expected_wake",
++    [
++        (5, 8, 5),
++        (0, 8, 1),
++        (4, 4, 4),
++    ],
++)
++def test_t5_wake_size(initial_size, max_size, expected_wake):
++    """T5: Wake launches max(1, initial_size) capped at max_size."""
++    autoscaler, actor_pool, op, op_state, _, _ = _make_autoscaler_and_mocks(
++        min_size=0,
++        max_size=max_size,
++        initial_size=initial_size,
++        current_size=0,
++        queued_blocks=2,
++    )
++    req = autoscaler._derive_target_scaling_config(actor_pool, op, op_state)
++    assert req == ActorPoolScalingRequest.upscale(
++        delta=expected_wake, reason="waking from zero"
++    )
++
++
++def test_t6_scale_to_zero_after_idle_timeout():
++    """T6: Idle pool releases workers on timeout and keeps 1 with demand."""
++    now = {"t": 0.0}
++    autoscaler, actor_pool, op, op_state, input_queue, _ = (
++        _make_autoscaler_and_mocks(
++            min_size=0,
++            max_size=4,
++            initial_size=2,
++            current_size=2,
++            num_running_actors=2,
++            num_pending_actors=0,
++            num_tasks_in_flight=0,
++            num_inputs_received=2,
++            queued_blocks=0,
++            idle_timeout_s=60.0,
++            get_time=lambda: now["t"],
++        )
++    )
++
++    # Before timeout: existing utilization downscale (-1 from 2).
++    assert autoscaler._derive_target_scaling_config(
++        actor_pool, op, op_state
++    ) == ActorPoolScalingRequest.downscale(
++        delta=-1, reason="utilization of 0.0 <= 0.5"
++    )
++
++    # Demand present at size 1 keeps 1 worker and resets idle timer.
++    now["t"] = 30.0
++    actor_pool.current_size.return_value = 1
++    actor_pool.num_running_actors.return_value = 1
++    input_queue.num_blocks = 1
++    assert autoscaler._derive_target_scaling_config(
++        actor_pool, op, op_state
++    ) == ActorPoolScalingRequest.no_op(reason="queued inputs require an actor")
++
++    # Idle timer starts anew when demand clears; not yet elapsed at t=50.
++    input_queue.num_blocks = 0
++    now["t"] = 50.0
++    assert autoscaler._derive_target_scaling_config(
++        actor_pool, op, op_state
++    ) == ActorPoolScalingRequest.no_op(reason="reached min size")
++
++    # Timer elapsed at t=110 with 2 idle actors: force-release all.
++    actor_pool.current_size.return_value = 2
++    actor_pool.num_running_actors.return_value = 2
++    now["t"] = 110.0
++    assert autoscaler._derive_target_scaling_config(
++        actor_pool, op, op_state
++    ) == ActorPoolScalingRequest.downscale(
++        delta=-2, force=True, reason="idle, scaling to zero"
++    )
++
++
++@pytest.mark.parametrize(
++    "current_size,num_running,num_tasks,num_inputs,budget,expected",
++    [
++        # Below min size -> scale up to min.
++        (
++            2,
++            2,
++            0,
++            1,
++            None,
++            ActorPoolScalingRequest.upscale(delta=1, reason="pool below min size"),
++        ),
++        # Exceeding max size -> scale down.
++        (
++            7,
++            7,
++            0,
++            1,
++            None,
++            ActorPoolScalingRequest.downscale(
++                delta=-1, reason="pool exceeding max size"
++            ),
++        ),
++        # No inputs received -> no_op.
++        (
++            3,
++            3,
++            0,
++            0,
++            None,
++            ActorPoolScalingRequest.no_op(reason="no inputs received"),
++        ),
++        # High utilization -> scale up.
++        (
++            3,
++            3,
++            6,
++            1,
++            None,
++            ActorPoolScalingRequest.upscale(
++                delta=3, reason="utilization of 2.0 >= 1.0"
++            ),
++        ),
++        # Low utilization above min -> scale down by 1.
++        (
++            4,
++            4,
++            1,
++            1,
++            None,
++            ActorPoolScalingRequest.downscale(
++                delta=-1, reason="utilization of 0.25 <= 0.5"
++            ),
++        ),
++        # Low utilization at min -> reached min size.
++        (
++            3,
++            3,
++            1,
++            1,
++            None,
++            ActorPoolScalingRequest.no_op(reason="reached min size"),
++        ),
++        # High utilization with zero budget -> exceeded resource limits.
++        (
++            3,
++            3,
++            6,
++            1,
++            ExecutionResources.zero(),
++            ActorPoolScalingRequest.no_op(reason="exceeded resource limits"),
++        ),
++    ],
++)
++def test_t7_min_size_one_or_more_decisions_unchanged(
++    current_size, num_running, num_tasks, num_inputs, budget, expected
++):
++    """T7: Pools with min_size >= 1 keep identical scaling decisions."""
++    autoscaler, actor_pool, op, op_state, _, _ = _make_autoscaler_and_mocks(
++        min_size=3,
++        max_size=6,
++        initial_size=3,
++        current_size=current_size,
++        num_running_actors=num_running,
++        num_tasks_in_flight=num_tasks,
++        num_inputs_received=num_inputs,
++        queued_blocks=2,
++        budget=budget,
++    )
++    actual = autoscaler._derive_target_scaling_config(actor_pool, op, op_state)
++    assert actual == expected
++
++
++def test_t11_queued_blocks_keep_one_worker_through_downscale_tick():
++    """T11: Queued blocks keep at least one worker when utilization is zero."""
++    autoscaler, actor_pool, op, op_state, input_queue, _ = (
++        _make_autoscaler_and_mocks(
++            min_size=0,
++            max_size=4,
++            initial_size=1,
++            current_size=1,
++            num_running_actors=1,
++            num_tasks_in_flight=0,
++            num_inputs_received=1,
++            queued_blocks=4,
++            idle_timeout_s=0.0,
++        )
++    )
++    assert autoscaler._derive_target_scaling_config(
++        actor_pool, op, op_state
++    ) == ActorPoolScalingRequest.no_op(reason="queued inputs require an actor")
++
++    input_queue.num_blocks = 0
++    assert autoscaler._derive_target_scaling_config(
++        actor_pool, op, op_state
++    ) == ActorPoolScalingRequest.downscale(
++        delta=-1, force=True, reason="idle, scaling to zero"
++    )
++
++
++def test_t8_real_executor_cold_start_and_empty_cold_tier(
++    monkeypatch, restore_data_context
++):
++    """T8: Zero-min pool starts at 0 and empty second tier finishes."""
++    if ray.is_initialized():
++        ray.shutdown()
++
++    monkeypatch.setenv(CLUSTER_AUTOSCALER_ENV_KEY, "RATE_BASED")
++    ray.init(num_cpus=3)
++    try:
++        start_running_counts = []
++        original_start = ActorPoolMapOperator.start
++
++        def _spy_start(self, *args, **kwargs):
++            res = original_start(self, *args, **kwargs)
++            start_running_counts.append(
++                (self._actor_pool.num_running_actors(), self._actor_pool.current_size())
++            )
++            return res
++
++        monkeypatch.setattr(ActorPoolMapOperator, "start", _spy_start)
++
++        class IdentityWorker:
++            def __call__(self, batch):
++                return batch
++
++        out = (
++            ray.data.range(64, override_num_blocks=8)
++            .map_batches(
++                IdentityWorker,
++                compute=ActorPoolStrategy(min_size=0, max_size=2, initial_size=2),
++                num_cpus=1,
++            )
++            .take_all()
++        )
++        assert len(out) == 64
++        assert start_running_counts == [(0, 0)]
++
++        # Two-stage run: stage 2 requires an unavailable custom resource,
++        # starts at min_size=0, and receives no blocks via limit(0).
++        class Stage1:
++            def __call__(self, batch):
++                return batch
++
++        class UnavailableTier2:
++            def __call__(self, batch):
++                return batch
++
++        empty_out = (
++            ray.data.range(16, override_num_blocks=4)
++            .map_batches(
++                Stage1,
++                compute=ActorPoolStrategy(min_size=1, max_size=1),
++                num_cpus=1,
++            )
++            .limit(0)
++            .map_batches(
++                UnavailableTier2,
++                compute=ActorPoolStrategy(min_size=0, max_size=1),
++                num_cpus=0,
++                resources={"tier2": 1},
++            )
++            .take_all()
++        )
++        assert empty_out == []
++    finally:
++        ray.shutdown()
++
++
++def test_t9_wake_bypasses_zero_gpu_budget_and_completes(
++    monkeypatch, restore_data_context
++):
++    """T9: On a 0-GPU cluster, queued demand still wakes pending GPU workers."""
++    if ray.is_initialized():
++        ray.shutdown()
++
++    cluster = Cluster()
++    cluster.add_node(num_cpus=2, num_gpus=0)
++    cluster.wait_for_nodes()
++    cluster.connect()
++    try:
++        recorded_pools = []
++        original_start = ActorPoolMapOperator.start
++
++        def _capture_pool(self, *args, **kwargs):
++            recorded_pools.append(self._actor_pool)
++            return original_start(self, *args, **kwargs)
++
++        monkeypatch.setattr(ActorPoolMapOperator, "start", _capture_pool)
++
++        class GpuWorker:
++            def __call__(self, batch):
++                return batch
++
++        results = []
++        errors = []
++
++        def _run():
++            try:
++                ds = ray.data.range(4, override_num_blocks=2).map_batches(
++                    GpuWorker,
++                    compute=ActorPoolStrategy(
++                        min_size=0, max_size=2, initial_size=2
++                    ),
++                    batch_size=2,
++                    num_cpus=0,
++                    num_gpus=1,
++                )
++                results.extend(ds.take_all())
++            except Exception as e:
++                errors.append(e)
++
++        t = threading.Thread(target=_run, daemon=True)
++        t.start()
++
++        def _check_woke():
++            if errors:
++                raise errors[0]
++            return recorded_pools and recorded_pools[0].num_pending_actors() == 2
++
++        wait_for_condition(_check_woke, timeout=20, raise_exceptions=True)
++        assert not errors
++
++        # Add a GPU node so the pending actors can start and finish the job.
++        cluster.add_node(num_cpus=1, num_gpus=2)
++        t.join(timeout=30)
++        assert not t.is_alive()
++        assert not errors
++        assert len(results) == 4
++    finally:
++        ray.shutdown()
++        cluster.shutdown()
++
++
++def test_t12_init_death_replaces_worker_and_respects_budget(restore_data_context):
++    """T12: Init death returns to 0, relaunches, and honors death budget."""
++    if ray.is_initialized():
++        ray.shutdown()
++    ray.init(num_cpus=2)
++    try:
++        restore_data_context.max_consecutive_actor_init_deaths = 1
++        op = MapOperator.create(
++            map_transformer=MagicMock(),
++            input_op=InputDataBuffer(
++                restore_data_context, input_data=MagicMock()
++            ),
++            data_context=restore_data_context,
++            compute_strategy=ActorPoolStrategy(
++                min_size=0, max_size=2, initial_size=1
++            ),
++            ray_remote_args={"num_cpus": 1},
++        )
++        op.start(ExecutionOptions(), noop_counter())
++        pool = op._actor_pool
++
++        autoscaler = DefaultActorAutoscaler(
++            topology=MagicMock(),
++            resource_manager=MagicMock(
++                spec=ResourceManager,
++                get_budget=MagicMock(return_value=ExecutionResources.zero()),
++                get_allocation=MagicMock(return_value=None),
++                get_op_usage=MagicMock(return_value=None),
++            ),
++            config=AutoscalingConfig(),
++        )
++        op_state = OpState(
++            op, inqueues=[MagicMock(__len__=MagicMock(return_value=1), num_blocks=1)]
++        )
++        op_state._scheduling_status = MagicMock(under_resource_limits=True)
++
++        # Wake launches 1 pending actor.
++        pool.scale(autoscaler._derive_target_scaling_config(pool, op, op_state))
++        assert pool.current_size() == 1
++
++        # Simulate actor init death within budget (budget=1): pool drops to 0.
++        err = RayActorError("init failed")
++        op._on_actor_init_death(err)
++        pool.scale(ActorPoolScalingRequest.downscale(delta=-1, force=True))
++        assert pool.current_size() == 0
++
++        # Next tick relaunches a replacement despite zero budget.
++        pool.scale(autoscaler._derive_target_scaling_config(pool, op, op_state))
++        assert pool.current_size() == 1
++
++        # Second consecutive init death exceeds budget=1 and raises.
++        with pytest.raises(RayActorError):
++            op._on_actor_init_death(err)
++    finally:
++        ray.shutdown()
++
++
++def test_t13_real_executor_wakes_scales_to_zero_and_rewakes(
++    monkeypatch, restore_data_context
++):
++    """Pool wakes, scales to zero during an idle gap, and wakes again."""
++    if ray.is_initialized():
++        ray.shutdown()
++    ray.init(num_cpus=3)
++    try:
++        restore_data_context.autoscaling_config.actor_pool_zero_idle_timeout_s = 0.2
++        scale_events = []
++        orig_scale = _ActorPool.scale
++
++        def _spy_scale(self, req):
++            res = orig_scale(self, req)
++            if req.delta != 0:
++                scale_events.append((req.reason, self.current_size(), res))
++            return res
++
++        monkeypatch.setattr(_ActorPool, "scale", _spy_scale)
++
++        def _slow_second_block(batch):
++            if batch["id"][0] >= 2:
++                time.sleep(2.0)
++            return batch
++
++        class PassWorker:
++            def __call__(self, batch):
++                return {"id": [x * 10 for x in batch["id"]]}
++
++        out = (
++            ray.data.range(4, override_num_blocks=2)
++            .map_batches(_slow_second_block, concurrency=1, num_cpus=1)
++            .limit(4)
++            .map_batches(
++                PassWorker,
++                compute=ActorPoolStrategy(min_size=0, max_size=1, initial_size=1),
++                num_cpus=1,
++            )
++            .take_all()
++        )
++        assert sorted(r["id"] for r in out) == [0, 10, 20, 30]
++        reasons = [reason for reason, _, _ in scale_events]
++        assert reasons.count("waking from zero") >= 2, scale_events
++        assert "idle, scaling to zero" in reasons, scale_events
++        assert any(
++            reason == "idle, scaling to zero" and size == 0
++            for reason, size, _ in scale_events
++        ), scale_events
++    finally:
++        ray.shutdown()
++
++
++if __name__ == "__main__":
++    import sys
++
++    sys.exit(pytest.main(["-v", __file__]))
+diff --git a/python/ray/data/tests/test_rate_based_cluster_autoscaler.py b/python/ray/data/tests/test_rate_based_cluster_autoscaler.py
+index c059355..6d7091f 100644
+--- a/python/ray/data/tests/test_rate_based_cluster_autoscaler.py
++++ b/python/ray/data/tests/test_rate_based_cluster_autoscaler.py
+@@ -100,6 +100,7 @@ def _make_fake_op(
+     resource_requests: Optional[List[ResourceDict]] = None,
+     label_selector: Optional[Dict[str, str]] = None,
+     max_bundle_count: Optional[int] = None,
++    idle_at_zero: bool = False,
+ ) -> MagicMock:
+     """Create a fake that implements the ``SupportsClusterAutoscaling`` protocol."""
+     op = MagicMock(spec=spec) if spec is not None else MagicMock(spec=[])
+@@ -124,6 +125,7 @@ def _make_fake_op(
+         return_value={} if label_selector is None else label_selector
+     )
+     op.get_max_bundle_count = MagicMock(return_value=max_bundle_count)
++    op.is_idle_at_zero = MagicMock(return_value=idle_at_zero)
+     return op
+ 
+ 
+@@ -1641,6 +1643,58 @@ def test_request_without_selectors_calls_coordinator_unchanged():
+     assert coordinator.label_selectors[-1] is None
+ 
+ 
++def test_idle_zero_min_op_contributes_no_bundles():
++    """An idle zero-min op with a prior throughput rate requests nothing."""
++    op = _make_fake_op(
++        min_scheduling_resources=ExecutionResources(gpu=1),
++        per_task_resource_allocation=ExecutionResources(gpu=1),
++        metrics=StubClusterAutoscalingMetrics(
++            num_output_blocks_per_task_s=1.0,
++            average_num_inputs_per_task=1,
++            average_num_outputs_per_task=1,
++        ),
++        idle_at_zero=True,
++    )
++    coordinator = _RecordingCoordinator(
++        initial_cluster_resources=[{"CPU": 4, "GPU": 1}]
++    )
++    autoscaler = RateBasedClusterAutoscaler(
++        ops=[op],
++        execution_id="idle-zero-min",
++        utility_calculator=_MutableUtilizationGauge(_HIGH_UTIL),
++        autoscaling_coordinator=coordinator,
++        min_gap_between_autoscaling_requests_s=0,
++        get_node_resources=lambda: {"node_0": {"CPU": 4, "GPU": 1}},
++    )
++
++    assert autoscaler.try_trigger_scaling() == []
++    assert coordinator.requests[-1] == []
++
++    # Also excluded when another operator has a rate (bypasses liveness fallback).
++    upstream = _make_fake_op(
++        min_scheduling_resources=ExecutionResources(cpu=1),
++        per_task_resource_allocation=ExecutionResources(cpu=1),
++        output_dependencies=[op],
++    )
++    autoscaler_two = RateBasedClusterAutoscaler(
++        ops=[upstream, op],
++        execution_id="idle-zero-min-two-ops",
++        utility_calculator=_MutableUtilizationGauge(_HIGH_UTIL),
++        autoscaling_coordinator=coordinator,
++        min_gap_between_autoscaling_requests_s=0,
++        get_node_resources=lambda: {"node_0": {"CPU": 4, "GPU": 1}},
++    )
++    result = autoscaler_two.try_trigger_scaling()
++    assert result
++    assert all("GPU" not in bundle for bundle in result), result
++
++    # Once the zero-min op wakes with demand, it contributes its workers.
++    op.is_idle_at_zero.return_value = False
++    op.get_resource_requests.return_value = [{"GPU": 1}]
++    result_with_demand = autoscaler.try_trigger_scaling()
++    assert {"GPU": 1} in result_with_demand
++
++
+ if __name__ == "__main__":
+     import sys
+ 

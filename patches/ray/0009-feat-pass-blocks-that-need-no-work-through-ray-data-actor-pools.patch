@@ -1,0 +1,1066 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Simone Primarosa <simone.primarosa@gmail.com>
+Date: Mon, 1 Jan 2024 00:00:00 +0000
+Subject: [PATCH] feat: pass Ray Data blocks that need no work through an actor pool without a worker
+
+A block that needs no work in an actor pool still has to reach a worker, so a
+pool that could otherwise sit at zero workers starts them for nothing.
+
+map_batches accepts pass_through_fn, a predicate on each block. While the pool
+has no running worker, the operator evaluates it in a small task and forwards
+blocks for which it returns true to the next operator without a worker. Other
+blocks wait for workers as before. The option needs ActorPoolStrategy, disables
+fusion for the operator and is rejected with preserve_order.
+diff --git a/python/ray/data/_internal/actor_autoscaler/zero_scale.py b/python/ray/data/_internal/actor_autoscaler/zero_scale.py
+index f09f745..2071286 100644
+--- a/python/ray/data/_internal/actor_autoscaler/zero_scale.py
++++ b/python/ray/data/_internal/actor_autoscaler/zero_scale.py
+@@ -31,6 +31,9 @@ class IdleTracker:
+ 
+ def blocks_demanding_actors(op: "PhysicalOperator", op_state: "OpState") -> int:
+     """Return the number of blocks currently waiting for actors."""
++    queued = op.num_blocks_queued_for_actors()
++    if queued is not None:
++        return queued
+     return op_state.total_enqueued_input_blocks()
+ 
+ 
+diff --git a/python/ray/data/_internal/execution/interfaces/physical_operator.py b/python/ray/data/_internal/execution/interfaces/physical_operator.py
+index 41bd496..e43eb16 100644
+--- a/python/ray/data/_internal/execution/interfaces/physical_operator.py
++++ b/python/ray/data/_internal/execution/interfaces/physical_operator.py
+@@ -1327,6 +1327,10 @@ class PhysicalOperator(Operator):
+         """Return whether this op is an idle zero-min pool requesting nothing."""
+         return False
+ 
++    def num_blocks_queued_for_actors(self) -> Optional[int]:
++        """Return blocks waiting for actors when pass-through is active."""
++        return None
++
+     def supports_fusion(self) -> bool:
+         """Returns ```True``` if this operator can be fused with other operators."""
+         return False
+diff --git a/python/ray/data/_internal/execution/operators/actor_pool_map_operator.py b/python/ray/data/_internal/execution/operators/actor_pool_map_operator.py
+index 758d318..f4e5c74 100644
+--- a/python/ray/data/_internal/execution/operators/actor_pool_map_operator.py
++++ b/python/ray/data/_internal/execution/operators/actor_pool_map_operator.py
+@@ -63,6 +63,9 @@ from ray.data._internal.execution.node_trackers.actor_location import (
+     ActorLocationTracker,
+     get_or_create_actor_location_tracker,
+ )
++from ray.data._internal.execution.operators.actor_pool_pass_through import (
++    PassThroughRouter,
++)
+ from ray.data._internal.execution.operators.map_operator import (
+     MapOperator,
+     _map_task,
+@@ -207,6 +210,9 @@ class ActorPoolMapOperator(MapOperator, ReportsExtraResourceUsage):
+             is_read_op: Whether this op reads from a datasource.
+         """
+         ray_remote_args = dict(ray_remote_args or {})
++        pass_through_fn = ray_remote_args.pop("pass_through_fn", None)
++        if pass_through_fn is not None:
++            supports_fusion = False
+         actor_task_remote_args = _pop_actor_task_remote_args(ray_remote_args)
+ 
+         super().__init__(
+@@ -255,6 +261,11 @@ class ActorPoolMapOperator(MapOperator, ReportsExtraResourceUsage):
+         self._actor_pool = self._create_actor_pool(compute_strategy)
+         # A queue of bundles awaiting dispatch to actors.
+         self._bundle_queue = create_bundle_queue()
++        self._pass_through_router = (
++            PassThroughRouter(self, pass_through_fn, self._enqueue_for_actors)
++            if pass_through_fn is not None
++            else None
++        )
+         # Cached actor class.
+         self._actor_cls = None
+         self._actor_locality_enabled: Optional[bool] = None
+@@ -271,7 +282,10 @@ class ActorPoolMapOperator(MapOperator, ReportsExtraResourceUsage):
+     @property
+     @override
+     def _input_queues(self) -> List["BaseBundleQueue"]:
+-        return [self._bundle_queue, self._block_ref_bundler]
++        queues = [self._bundle_queue, self._block_ref_bundler]
++        if self._pass_through_router is not None:
++            queues.append(self._pass_through_router.pending_queue)
++        return queues
+ 
+     @property
+     @override
+@@ -345,6 +359,10 @@ class ActorPoolMapOperator(MapOperator, ReportsExtraResourceUsage):
+         lineage_tracker: Optional["LineageTracker"] = None,
+         resource_bank: Optional["ResourceBankBase"] = None,
+     ):
++        if self._pass_through_router is not None and options.preserve_order:
++            raise ValueError(
++                "pass_through_fn cannot be used with preserve_order=True."
++            )
+         self._actor_locality_enabled = options.actor_locality_enabled
+         super().start(
+             options, block_ref_counter, lineage_tracker, resource_bank=resource_bank
+@@ -381,6 +399,14 @@ class ActorPoolMapOperator(MapOperator, ReportsExtraResourceUsage):
+                         "enough resources for the requested actor pool."
+                     )
+ 
++    def _is_cold_routed(self) -> bool:
++        return (
++            self._pass_through_router is not None
++            and self._actor_pool.num_running_actors()
++            - self._actor_pool.num_restarting_actors()
++            == 0
++        )
++
+     def can_add_input(self) -> bool:
+         """NOTE: PLEASE READ CAREFULLY
+ 
+@@ -392,6 +418,12 @@ class ActorPoolMapOperator(MapOperator, ReportsExtraResourceUsage):
+             should be able to launch a task.
+ 
+         """
++        if self._is_cold_routed():
++            return (
++                self._pass_through_router.in_flight_blocks
++                + self._bundle_queue.num_blocks()
++                < self.data_context.actor_pool_pass_through_max_blocks
++            )
+         return self._actor_pool.can_schedule_task()
+ 
+     def _start_actor(
+@@ -445,6 +477,8 @@ class ActorPoolMapOperator(MapOperator, ReportsExtraResourceUsage):
+                 # Actor has already been killed.
+                 return
+             self._consecutive_actor_init_deaths = 0
++            # Drain any bundles queued while the pool was waking.
++            self._try_schedule_tasks_internal()
+ 
+         self._submit_metadata_task(
+             res_ref,
+@@ -487,9 +521,19 @@ class ActorPoolMapOperator(MapOperator, ReportsExtraResourceUsage):
+             exc_info=error,
+         )
+ 
++    def _enqueue_for_actors(self, bundle: RefBundle) -> None:
++        self._bundle_queue.add(bundle)
++        self._metrics.on_input_queued(bundle, input_index=0)
++        self._try_schedule_tasks_internal()
++
+     def _try_schedule_task(self, bundle: RefBundle, strict: bool):
+         # Notify first input for deferred initialization (e.g., Iceberg schema evolution).
+         self._notify_first_input(bundle)
++        if self._is_cold_routed():
++            if strict:
++                assert self.can_add_input(), f"Operator {self} can not handle input!"
++            self._pass_through_router.submit(bundle)
++            return
+         # Enqueue input bundle
+         self._bundle_queue.add(bundle)
+         self._metrics.on_input_queued(bundle, input_index=0)
+@@ -627,23 +671,40 @@ class ActorPoolMapOperator(MapOperator, ReportsExtraResourceUsage):
+         max_size = self._actor_pool.max_size()
+         return int(max_size) if math.isfinite(max_size) else None
+ 
++    def num_blocks_queued_for_actors(self) -> Optional[int]:
++        """Return blocks waiting for actors when pass-through routing is active."""
++        if self._pass_through_router is None:
++            return None
++        return self._bundle_queue.num_blocks()
++
+     def is_idle_at_zero(self) -> bool:
+         """Return True when this zero-min pool holds no workers and has no demand."""
++        if (
++            self._actor_pool.min_size() != 0
++            or self._actor_pool.current_size() != 0
++            or self._bundle_queue.num_blocks() != 0
++        ):
++            return False
++        if self._pass_through_router is not None:
++            return True
+         return (
+-            self._actor_pool.min_size() == 0
+-            and self._actor_pool.current_size() == 0
+-            and self._bundle_queue.num_blocks() == 0
+-            and self._block_ref_bundler.num_blocks() == 0
++            self._block_ref_bundler.num_blocks() == 0
+             and self.num_active_tasks() == 0
+         )
+ 
+     def has_next(self) -> bool:
+         # In case there are still enqueued bundles remaining, try to
+         # dispatch tasks.
+-        if self._inputs_complete and self._bundle_queue.num_blocks() > 0:
++        if (
++            self._inputs_complete or self._pass_through_router is not None
++        ) and self._bundle_queue.num_blocks() > 0:
+             # NOTE: That no more than 1 bundle is expected to be in the queue
+             #       upon inputs completion (the one that was pending in the bundler)
+-            if self._bundle_queue.num_bundles() > 1:
++            if (
++                self._inputs_complete
++                and self._pass_through_router is None
++                and self._bundle_queue.num_bundles() > 1
++            ):
+                 logger.warning(
+                     f"Expected 1 bundle to remain in the input queue of {self} "
+                     f"(found {self._bundle_queue.num_bundles()} bundles, with {self._bundle_queue.num_blocks()} blocks)"
+@@ -833,6 +894,11 @@ class ActorPoolMapOperator(MapOperator, ReportsExtraResourceUsage):
+ 
+         # Trigger Actor Pool's state refresh
+         self._actor_pool.refresh_actor_state()
++        if (
++            self._pass_through_router is not None
++            and self._bundle_queue.num_blocks() > 0
++        ):
++            self._try_schedule_tasks_internal()
+ 
+     def get_actor_info(self) -> ActorPoolInfo:
+         """Returns Actor counts for Alive, Restarting and Pending Actors."""
+diff --git a/python/ray/data/_internal/execution/operators/actor_pool_pass_through.py b/python/ray/data/_internal/execution/operators/actor_pool_pass_through.py
+new file mode 100644
+index 0000000..f30b215
+--- /dev/null
++++ b/python/ray/data/_internal/execution/operators/actor_pool_pass_through.py
+@@ -0,0 +1,144 @@
++"""Classifies actor pool input blocks and forwards pass-throughs without workers."""
++
++from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional
++
++import ray
++from ray.data._internal.execution.bundle_queue import (
++    BaseBundleQueue,
++    create_bundle_queue,
++)
++from ray.data._internal.execution.interfaces import BlockSlice, RefBundle, TaskContext
++from ray.data._internal.execution.interfaces.ref_bundle import _iter_sliced_blocks
++from ray.data._internal.execution.interfaces.task_context import RerunPolicy
++from ray.data._internal.execution.operators.map_operator import _map_task
++from ray.data._internal.execution.operators.map_transformer import (
++    BlockMapTransformFn,
++    MapTransformer,
++)
++from ray.data._internal.remote_fn import cached_remote_fn
++from ray.data.block import Block, BlockAccessor
++
++if TYPE_CHECKING:
++    from ray.data._internal.execution.operators.actor_pool_map_operator import (
++        ActorPoolMapOperator,
++    )
++
++
++def _classify(
++    pass_through_fn: Callable[[Any], bool],
++    *blocks: Block,
++    slices: Optional[List[BlockSlice]] = None,
++) -> bool:
++    """Return True if every block in the bundle can pass through unchanged."""
++    blocks_iter = _iter_sliced_blocks(blocks, slices) if slices else iter(blocks)
++    for block in blocks_iter:
++        table = BlockAccessor.for_block(block).to_arrow()
++        if not pass_through_fn(table):
++            return False
++    return True
++
++
++class PassThroughRouter:
++    """Routes bundles through a classifier while an actor pool has no alive worker."""
++
++    def __init__(
++        self,
++        op: "ActorPoolMapOperator",
++        pass_through_fn: Callable[[Any], bool],
++        on_needs_work: Callable[[RefBundle], None],
++    ):
++        max_blocks = op.data_context.actor_pool_pass_through_max_blocks
++        if max_blocks < 1:
++            raise ValueError(
++                f"actor_pool_pass_through_max_blocks must be >= 1, got {max_blocks}"
++            )
++        self._op = op
++        self._pass_through_fn = pass_through_fn
++        self._on_needs_work = on_needs_work
++        # Pending classifications stay in an internal queue so
++        # has_execution_finished() stays False until every bundle resolves.
++        self._pending_queue = create_bundle_queue()
++        self._identity_transformer_ref_cached: Optional[
++            ray.ObjectRef[MapTransformer]
++        ] = None
++
++    @property
++    def pending_queue(self) -> BaseBundleQueue:
++        return self._pending_queue
++
++    @property
++    def in_flight_blocks(self) -> int:
++        return self._pending_queue.num_blocks()
++
++    @property
++    def _identity_transformer_ref(self) -> ray.ObjectRef[MapTransformer]:
++        if self._identity_transformer_ref_cached is None:
++            identity_fn = BlockMapTransformFn(lambda blocks, ctx: blocks)
++            self._identity_transformer_ref_cached = ray.put(
++                MapTransformer([identity_fn])
++            )
++        return self._identity_transformer_ref_cached
++
++    def submit(self, bundle: RefBundle) -> None:
++        """Classify ``bundle`` asynchronously and forward or enqueue on completion."""
++        self._pending_queue.add(bundle)
++        self._op._metrics.on_input_queued(bundle, input_index=0)
++
++        classify_options: Dict[str, Any] = {
++            "scheduling_strategy": "DEFAULT",
++            "_labels": {self._op._OPERATOR_ID_LABEL_KEY: self._op.id},
++        }
++        ctx_label_selector = (
++            self._op.data_context.execution_options.label_selector
++        )
++        if ctx_label_selector:
++            classify_options["label_selector"] = ctx_label_selector
++
++        classify_fn = cached_remote_fn(_classify, num_cpus=0)
++        ref = classify_fn.options(**classify_options).remote(
++            self._pass_through_fn,
++            *bundle.block_refs,
++            slices=bundle.slices,
++        )
++        self._op._submit_metadata_task(
++            ref, lambda: self._on_classified(bundle, ref)
++        )
++
++    def _on_classified(self, bundle: RefBundle, ref: ray.ObjectRef) -> None:
++        self._pending_queue.remove(bundle)
++        self._op._metrics.on_input_dequeued(bundle, input_index=0)
++        if ray.get(ref):
++            self._submit_identity_task(bundle)
++        else:
++            self._on_needs_work(bundle)
++
++    def _submit_identity_task(self, bundle: RefBundle) -> None:
++        identity_options: Dict[str, Any] = {
++            "num_cpus": 0,
++            "scheduling_strategy": "DEFAULT",
++            "name": self._op.name,
++            "_labels": {self._op._OPERATOR_ID_LABEL_KEY: self._op.id},
++        }
++        ctx_label_selector = (
++            self._op.data_context.execution_options.label_selector
++        )
++        if ctx_label_selector:
++            identity_options["label_selector"] = ctx_label_selector
++
++        ctx = TaskContext(
++            task_idx=self._op._next_data_task_idx,
++            op_name=self._op.name,
++            target_max_block_size_override=self._op.target_max_block_size_override,
++            rerun_policy=RerunPolicy.from_retry_exceptions(
++                [ray.exceptions.RaySystemError]
++            ),
++        )
++        map_fn = cached_remote_fn(_map_task, num_returns="streaming")
++        gen = map_fn.options(**identity_options).remote(
++            self._identity_transformer_ref,
++            self._op._data_context_ref,
++            ctx,
++            *bundle.block_refs,
++            slices=bundle.slices,
++        )
++        self._op._submit_data_task(gen, bundle)
+diff --git a/python/ray/data/_internal/execution/operators/map_operator.py b/python/ray/data/_internal/execution/operators/map_operator.py
+index c6c3702..a658159 100644
+--- a/python/ray/data/_internal/execution/operators/map_operator.py
++++ b/python/ray/data/_internal/execution/operators/map_operator.py
+@@ -449,6 +449,12 @@ class MapOperator(LineageReconstructionMixin, PhysicalOperator, ABC):
+         if compute_strategy is None:
+             compute_strategy = TaskPoolStrategy()
+ 
++        has_pass_through = bool(
++            ray_remote_args and ray_remote_args.get("pass_through_fn") is not None
++        )
++        if has_pass_through:
++            supports_fusion = False
++
+         # The actor-only backend transparently promotes ``TaskPoolStrategy`` to
+         # ``ActorPoolStrategy`` here; this is a no-op otherwise. The decision is
+         # self-gated inside the helper so this factory stays backend-agnostic.
+@@ -460,6 +466,10 @@ class MapOperator(LineageReconstructionMixin, PhysicalOperator, ABC):
+                 map_transformer, per_block_limit
+             )
+         if isinstance(compute_strategy, TaskPoolStrategy):
++            if has_pass_through:
++                raise ValueError(
++                    "pass_through_fn is only supported with ActorPoolStrategy."
++                )
+             from ray.data._internal.execution.operators import (
+                 get_task_pool_map_operator_cls,
+             )
+diff --git a/python/ray/data/context.py b/python/ray/data/context.py
+index 6f3d483..667c89a 100644
+--- a/python/ray/data/context.py
++++ b/python/ray/data/context.py
+@@ -449,6 +449,11 @@ DEFAULT_ACTOR_POOL_ZERO_IDLE_TIMEOUT_S: float = env_float(
+     60.0,
+ )
+ 
++DEFAULT_ACTOR_POOL_PASS_THROUGH_MAX_BLOCKS: int = env_integer(
++    "RAY_DATA_DEFAULT_ACTOR_POOL_PASS_THROUGH_MAX_BLOCKS",
++    64,
++)
++
+ 
+ # Disable dynamic output queue size backpressure by default.
+ DEFAULT_ENABLE_DYNAMIC_OUTPUT_QUEUE_SIZE_BACKPRESSURE: bool = env_bool(
+@@ -1028,6 +1033,9 @@ class DataContext:
+             This parameter should only be set using the job config. Explicitly setting
+             data reconstruction for context will not propagate the configuration to the
+             ray cluster.
++        actor_pool_pass_through_max_blocks: Maximum number of blocks an actor pool
++            using ``pass_through_fn`` may hold across in-flight classifications and
++            queued actor work while no running worker is alive. Defaults to 64.
+     """
+ 
+     # `None` means the block size is infinite.
+@@ -1264,6 +1272,10 @@ class DataContext:
+         float
+     ] = DEFAULT_OBJECT_STORE_MEMORY_PRESSURE_FRACTION
+ 
++    actor_pool_pass_through_max_blocks: int = (
++        DEFAULT_ACTOR_POOL_PASS_THROUGH_MAX_BLOCKS
++    )
++
+     def __post_init__(self):
+         # The additonal ray remote args that should be added to
+         # the task-pool-based data tasks.
+diff --git a/python/ray/data/dataset.py b/python/ray/data/dataset.py
+index 1e0cf1a..ee649a0 100644
+--- a/python/ray/data/dataset.py
++++ b/python/ray/data/dataset.py
+@@ -30,7 +30,11 @@ import ray.cloudpickle as pickle
+ from ray._common.usage import usage_lib
+ from ray._private.internal_api import get_memory_info_reply, get_state_from_address
+ from ray._private.thirdparty.tabulate.tabulate import tabulate
+-from ray.data._internal.compute import ComputeStrategy, TaskPoolStrategy
++from ray.data._internal.compute import (
++    ActorPoolStrategy,
++    ComputeStrategy,
++    TaskPoolStrategy,
++)
+ from ray.data._internal.dataset_id import generate_dataset_ulid
+ from ray.data._internal.dataset_repr import (
+     build_dataset_ascii_repr,
+@@ -253,6 +257,7 @@ def _merge_named_ray_remote_args(
+     resources: Optional[Dict[str, float]],
+     accelerator_type: Optional[str],
+     runtime_env: Optional[Dict[str, Any]],
++    pass_through_fn: Optional[Callable[..., bool]] = None,
+ ) -> Dict[str, Any]:
+     """Merge named remote parameters into a copy of ``ray_remote_args``."""
+     ray_remote_args = ray_remote_args.copy()
+@@ -263,6 +268,7 @@ def _merge_named_ray_remote_args(
+         "resources": resources,
+         "accelerator_type": accelerator_type,
+         "runtime_env": runtime_env,
++        "pass_through_fn": pass_through_fn,
+     }
+     ray_remote_args.update(
+         {name: value for name, value in named_args.items() if value is not None}
+@@ -682,6 +688,7 @@ class Dataset:
+         # Advanced Ray ``remote`` parameters
+         label_selector: Optional[Dict[str, str]] = None,
+         fallback_strategy: Optional[List[Dict[str, Any]]] = None,
++        pass_through_fn: Optional[Callable[["pyarrow.Table"], bool]] = None,
+         max_calls: Optional[int] = None,
+         resources: Optional[Dict[str, float]] = None,
+         accelerator_type: Optional[str] = None,
+@@ -857,6 +864,11 @@ class Dataset:
+             label_selector: Labels required on the node where each worker runs.
+             fallback_strategy: Alternative label requirements that Ray tries in order
+                 when ``label_selector`` can't be satisfied.
++            pass_through_fn: Optional predicate ``(block: pyarrow.Table) -> bool``.
++                While an actor pool has no running worker, blocks for which it returns
++                ``True`` bypass the pool unchanged without starting a worker. Must be
++                pure, cheap, picklable, agree with ``fn``, and requires
++                ``ActorPoolStrategy`` with ``preserve_order=False``.
+             max_calls: The maximum number of calls a task worker handles before exiting.
+                 This option only applies to task workers.
+             resources: Custom resources to reserve for each worker, expressed as a
+@@ -940,6 +952,7 @@ class Dataset:
+             memory=memory,
+             label_selector=label_selector,
+             fallback_strategy=fallback_strategy,
++            pass_through_fn=pass_through_fn,
+             max_calls=max_calls,
+             resources=resources,
+             accelerator_type=accelerator_type,
+@@ -971,6 +984,7 @@ class Dataset:
+         # Advanced Ray ``remote`` parameters
+         label_selector: Optional[Dict[str, str]] = None,
+         fallback_strategy: Optional[List[Dict[str, Any]]] = None,
++        pass_through_fn: Optional[Callable[["pyarrow.Table"], bool]] = None,
+         max_calls: Optional[int] = None,
+         resources: Optional[Dict[str, float]] = None,
+         accelerator_type: Optional[str] = None,
+@@ -996,6 +1010,11 @@ class Dataset:
+             concurrency=concurrency,
+         )
+ 
++        if pass_through_fn is not None and not isinstance(compute, ActorPoolStrategy):
++            raise ValueError(
++                "pass_through_fn requires ActorPoolStrategy (callable class UDF)."
++            )
++
+         if num_cpus is not None:
+             ray_remote_args["num_cpus"] = num_cpus
+ 
+@@ -1013,6 +1032,7 @@ class Dataset:
+             resources=resources,
+             accelerator_type=accelerator_type,
+             runtime_env=runtime_env,
++            pass_through_fn=pass_through_fn,
+         )
+ 
+         batch_format = _apply_batch_format(batch_format)
+diff --git a/python/ray/data/tests/test_actor_pool_pass_through.py b/python/ray/data/tests/test_actor_pool_pass_through.py
+new file mode 100644
+index 0000000..44f94bb
+--- /dev/null
++++ b/python/ray/data/tests/test_actor_pool_pass_through.py
+@@ -0,0 +1,527 @@
++from typing import Dict
++from unittest.mock import MagicMock
++
++import pytest
++
++import ray
++from ray.cluster_utils import Cluster
++from ray.data._internal.cluster_autoscaler import (
++    CLUSTER_AUTOSCALER_ENV_KEY,
++    RateBasedClusterAutoscaler,
++)
++from ray.data._internal.compute import ActorPoolStrategy, TaskPoolStrategy
++from ray.data._internal.execution.interfaces import ExecutionOptions
++from ray.data._internal.execution.interfaces.physical_operator import DataOpTask
++from ray.data._internal.execution.operators.actor_pool_map_operator import (
++    _ACTOR_STATE_ALIVE,
++    _ACTOR_STATE_RESTARTING,
++    ActorPoolMapOperator,
++)
++from ray.data._internal.execution.operators.input_data_buffer import InputDataBuffer
++from ray.data._internal.execution.operators.map_operator import MapOperator
++from ray.data._internal.execution.util import make_ref_bundles
++from ray.data.context import DataContext
++from ray.data.tests.conftest import noop_counter
++from ray.data.tests.util import create_map_transformer_from_block_fn, run_one_op_task
++from ray.exceptions import ObjectLostError, RayTaskError
++from ray.job_config import JobConfig
++from ray.tests.client_test_utils import create_remote_signal_actor
++
++
++def _is_all_below(threshold: int):
++    def _pred(table) -> bool:
++        return all(x < threshold for x in table["id"].to_pylist())
++
++    return _pred
++
++
++def test_p1_all_blocks_pass_no_workers_created(monkeypatch, restore_data_context):
++    """P1: When all blocks pass, zero workers start and output equals input."""
++    if ray.is_initialized():
++        ray.shutdown()
++    ray.init(num_cpus=2)
++    try:
++        starts = []
++        orig_start_actor = ActorPoolMapOperator._start_actor
++
++        def _spy_start_actor(self, *args, **kwargs):
++            starts.append(self.name)
++            return orig_start_actor(self, *args, **kwargs)
++
++        monkeypatch.setattr(ActorPoolMapOperator, "_start_actor", _spy_start_actor)
++
++        class NeverCalledWorker:
++            def __call__(self, batch):
++                raise AssertionError("worker should not be called")
++
++        ds = ray.data.range(16, override_num_blocks=4).map_batches(
++            NeverCalledWorker,
++            compute=ActorPoolStrategy(min_size=0, max_size=2, initial_size=1),
++            batch_size=4,
++            num_cpus=0,
++            num_gpus=1,
++            pass_through_fn=lambda _: True,
++        )
++        rows = sorted(r["id"] for r in ds.take_all())
++        assert rows == list(range(16))
++        assert starts == []
++    finally:
++        ray.shutdown()
++
++
++def test_p2_mixed_dataset_routes_only_needed_blocks_to_workers(
++    monkeypatch, restore_data_context
++):
++    """P2: Passing blocks skip workers; needed and mixed blocks go to workers."""
++    if ray.is_initialized():
++        ray.shutdown()
++    ray.init(num_cpus=3)
++    try:
++        class DoubleIdWorker:
++            def __call__(self, batch):
++                return {
++                    "id": [x * 2 for x in batch["id"]],
++                    "worked": [True for _ in batch["id"]],
++                }
++
++        ds = ray.data.from_items(
++            [{"id": i, "worked": False} for i in range(16)], override_num_blocks=4
++        ).map_batches(
++            DoubleIdWorker,
++            compute=ActorPoolStrategy(min_size=0, max_size=2, initial_size=1),
++            num_cpus=1,
++            pass_through_fn=_is_all_below(7),
++        )
++        rows = sorted(ds.take_all(), key=lambda r: r["id"])
++        # Block 0 ([0..3]) passes without touching a worker; block 1 ([4..7])
++        # has 7 >= 7 so the whole block goes to a worker; blocks 2..3 go to workers.
++        expected_ids = [0, 1, 2, 3] + [x * 2 for x in range(4, 16)]
++        assert [r["id"] for r in rows] == sorted(expected_ids)
++        assert [r["worked"] for r in rows if r["id"] < 4] == [False] * 4
++        assert all(r["worked"] for r in rows if r["id"] >= 8)
++    finally:
++        ray.shutdown()
++
++
++def test_p3_cap_and_backpressure(restore_data_context):
++    """P3: Cold classifier enforces actor_pool_pass_through_max_blocks cap."""
++    if ray.is_initialized():
++        ray.shutdown()
++    ray.init(num_cpus=2)
++    try:
++        restore_data_context.actor_pool_pass_through_max_blocks = 3
++        SignalActor = create_remote_signal_actor(ray)
++        signal = SignalActor.remote()
++
++        def slow_pass(table):
++            ray.get(signal.wait.remote())
++            return True
++
++        op = MapOperator.create(
++            map_transformer=create_map_transformer_from_block_fn(lambda bs, ctx: bs),
++            input_op=InputDataBuffer(
++                restore_data_context,
++                input_data=make_ref_bundles([[i] for i in range(5)]),
++            ),
++            data_context=restore_data_context,
++            compute_strategy=ActorPoolStrategy(min_size=0, max_size=2),
++            ray_remote_args={"num_cpus": 1, "pass_through_fn": slow_pass},
++        )
++        op.start(ExecutionOptions(preserve_order=False), noop_counter())
++
++        bundles = make_ref_bundles([[i] for i in range(5)])
++        for i in range(3):
++            assert op.can_add_input()
++            op.add_input(bundles[i], 0)
++
++        assert op._pass_through_router.in_flight_blocks == 3
++        assert op.internal_input_queue_num_blocks() == 3
++        assert not op.can_add_input()
++
++        # Unblock classifications and pump tasks until all 3 leave the classifier.
++        ray.get(signal.send.remote())
++        while op._pass_through_router.in_flight_blocks > 0:
++            run_one_op_task(op)
++        assert op.can_add_input()
++
++        for i in range(3, 5):
++            assert op.can_add_input()
++            op.add_input(bundles[i], 0)
++        op.all_inputs_done()
++        while not op.has_execution_finished():
++            run_one_op_task(op)
++        outputs = []
++        while op.has_next():
++            b = op.get_next()
++            outputs.extend(ray.get(b.block_refs[0])["id"].tolist())
++        assert sorted(outputs) == [0, 1, 2, 3, 4]
++    finally:
++        ray.shutdown()
++
++
++def test_p4_early_completion_guard_while_classification_pending(restore_data_context):
++    """P4: Operator must not report finished while a classification task is pending."""
++    if ray.is_initialized():
++        ray.shutdown()
++    ray.init(num_cpus=2)
++    try:
++        SignalActor = create_remote_signal_actor(ray)
++        signal = SignalActor.remote()
++
++        def gated_pass(table):
++            ray.get(signal.wait.remote())
++            return True
++
++        op = MapOperator.create(
++            map_transformer=create_map_transformer_from_block_fn(lambda bs, ctx: bs),
++            input_op=InputDataBuffer(
++                restore_data_context, input_data=make_ref_bundles([[10], [20]])
++            ),
++            data_context=restore_data_context,
++            compute_strategy=ActorPoolStrategy(min_size=0, max_size=2),
++            ray_remote_args={"num_cpus": 1, "pass_through_fn": gated_pass},
++        )
++        op.start(ExecutionOptions(preserve_order=False), noop_counter())
++
++        for b in make_ref_bundles([[10], [20]]):
++            op.add_input(b, 0)
++        op.all_inputs_done()
++
++        # Both classifications are still pending; operator must not be finished.
++        assert op.num_active_tasks() == 0
++        assert op._pass_through_router.in_flight_blocks == 2
++        assert not op.has_execution_finished()
++        assert not op.has_completed()
++
++        ray.get(signal.send.remote())
++        while not op.has_execution_finished():
++            run_one_op_task(op)
++
++        outputs = []
++        while op.has_next():
++            b = op.get_next()
++            outputs.extend(ray.get(b.block_refs[0])["id"].tolist())
++        assert sorted(outputs) == [10, 20]
++    finally:
++        ray.shutdown()
++
++
++def test_p5_validation_and_fusion_disabled(restore_data_context):
++    """P5: preserve_order raises, fusion is disabled, and non-actor compute raises."""
++    if ray.is_initialized():
++        ray.shutdown()
++    ray.init(num_cpus=2)
++    try:
++        class Worker:
++            def __call__(self, batch):
++                return batch
++
++        # Non-actor compute (function UDF and explicit TaskPoolStrategy) raises.
++        with pytest.raises(ValueError, match="ActorPoolStrategy"):
++            ray.data.range(4).map_batches(
++                lambda b: b, pass_through_fn=lambda _: True
++            )
++
++        with pytest.raises(ValueError, match="ActorPoolStrategy"):
++            ray.data.range(4).map_batches(
++                Worker,
++                compute=TaskPoolStrategy(),
++                pass_through_fn=lambda _: True,
++            )
++
++        with pytest.raises(ValueError, match="ActorPoolStrategy"):
++            MapOperator.create(
++                map_transformer=MagicMock(),
++                input_op=InputDataBuffer(restore_data_context, input_data=MagicMock()),
++                data_context=restore_data_context,
++                compute_strategy=TaskPoolStrategy(),
++                ray_remote_args={"pass_through_fn": lambda _: True},
++            )
++
++        # Operator has supports_fusion() == False and rejects preserve_order=True.
++        op = MapOperator.create(
++            map_transformer=MagicMock(),
++            input_op=InputDataBuffer(restore_data_context, input_data=MagicMock()),
++            data_context=restore_data_context,
++            compute_strategy=ActorPoolStrategy(min_size=0, max_size=2),
++            supports_fusion=True,
++            ray_remote_args={"pass_through_fn": lambda _: True},
++        )
++        assert not op.supports_fusion()
++
++        with pytest.raises(ValueError, match="preserve_order"):
++            op.start(ExecutionOptions(preserve_order=True), noop_counter())
++
++        restore_data_context.execution_options.preserve_order = True
++        with pytest.raises(ValueError, match="preserve_order"):
++            ray.data.range(4).map_batches(
++                Worker,
++                compute=ActorPoolStrategy(min_size=0, max_size=2),
++                pass_through_fn=lambda _: True,
++            ).take_all()
++    finally:
++        ray.shutdown()
++
++
++def test_p6_predicate_exception_fails_execution(restore_data_context):
++    """P6: Exceptions raised in pass_through_fn fail execution with the user's error."""
++    if ray.is_initialized():
++        ray.shutdown()
++    ray.init(num_cpus=2)
++    try:
++        class Worker:
++            def __call__(self, batch):
++                return batch
++
++        def broken_predicate(table):
++            raise ValueError("predicate exploded")
++
++        ds = ray.data.range(4, override_num_blocks=2).map_batches(
++            Worker,
++            compute=ActorPoolStrategy(min_size=0, max_size=2),
++            pass_through_fn=broken_predicate,
++        )
++        with pytest.raises(RayTaskError, match="predicate exploded"):
++            ds.take_all()
++    finally:
++        ray.shutdown()
++
++
++def test_p7_lineage_reconstruction_of_identity_output(
++    monkeypatch, restore_data_context
++):
++    """P7: Lost identity-task output reconstructs cleanly without starting an actor."""
++    if ray.is_initialized():
++        ray.shutdown()
++    ray.init(
++        num_cpus=2,
++        job_config=JobConfig(_disable_job_level_lineage_reconstruction=True),
++    )
++    try:
++        class PassThroughWorker:
++            def __call__(self, batch):
++                return batch
++
++        fired = []
++        pending = {0}
++        original_on_data_ready = DataOpTask.on_data_ready
++
++        def _flaky_on_data_ready(self, max_bytes_to_read, metadata_fetcher):
++            if (
++                "PassThroughWorker" in self.operator_name
++                and self.task_index() in pending
++            ):
++                pending.discard(self.task_index())
++                fired.append(self.task_index())
++                raise ObjectLostError(
++                    ray.ObjectRef.nil().hex(), None, "injected loss"
++                )
++            return original_on_data_ready(self, max_bytes_to_read, metadata_fetcher)
++
++        monkeypatch.setattr(DataOpTask, "on_data_ready", _flaky_on_data_ready)
++
++        starts = []
++        orig_start_actor = ActorPoolMapOperator._start_actor
++
++        def _spy_start_actor(self, *args, **kwargs):
++            starts.append(self.name)
++            return orig_start_actor(self, *args, **kwargs)
++
++        monkeypatch.setattr(ActorPoolMapOperator, "_start_actor", _spy_start_actor)
++
++        ds = ray.data.range(8, override_num_blocks=4).map_batches(
++            PassThroughWorker,
++            compute=ActorPoolStrategy(min_size=0, max_size=2),
++            pass_through_fn=lambda _: True,
++        )
++        rows = sorted(r["id"] for r in ds.take_all())
++        assert fired == [0]
++        assert rows == list(range(8))
++        assert starts == []
++    finally:
++        ray.shutdown()
++
++
++def test_p8_default_path_unchanged(restore_data_context):
++    """P8: Without pass_through_fn, operator keeps default routerless behavior."""
++    op = MapOperator.create(
++        map_transformer=MagicMock(),
++        input_op=InputDataBuffer(restore_data_context, input_data=MagicMock()),
++        data_context=restore_data_context,
++        compute_strategy=ActorPoolStrategy(min_size=0, max_size=2),
++        supports_fusion=True,
++    )
++    assert getattr(op, "_pass_through_router", None) is None
++    assert op.supports_fusion()
++    assert not op.can_add_input()
++    assert op.num_blocks_queued_for_actors() is None
++
++
++def test_multinode_labeled_cold_tier_pass_through(
++    monkeypatch, restore_data_context
++):
++    """Multi-node: two labeled tiers, node B absent, pass-through finishes."""
++    if ray.is_initialized():
++        ray.shutdown()
++
++    monkeypatch.setenv(CLUSTER_AUTOSCALER_ENV_KEY, "RATE_BASED")
++    original_init = RateBasedClusterAutoscaler.__init__
++
++    def _unthrottled_init(self, *args, **kwargs):
++        kwargs["min_gap_between_autoscaling_requests_s"] = 0
++        original_init(self, *args, **kwargs)
++
++    monkeypatch.setattr(RateBasedClusterAutoscaler, "__init__", _unthrottled_init)
++
++    captured_requests = []
++    original_send = RateBasedClusterAutoscaler._send_resource_request
++
++    def _spy_send(self, resource_request, label_selectors=None):
++        sels = (
++            [{} for _ in resource_request]
++            if label_selectors is None
++            else [dict(s) for s in label_selectors]
++        )
++        captured_requests.append(([dict(b) for b in resource_request], sels))
++        return (
++            original_send(self, resource_request)
++            if label_selectors is None
++            else original_send(
++                self, resource_request, label_selectors=label_selectors
++            )
++        )
++
++    monkeypatch.setattr(RateBasedClusterAutoscaler, "_send_resource_request", _spy_send)
++
++    cluster = Cluster()
++    cluster.add_node(num_cpus=1)
++    cluster.add_node(num_cpus=2, num_gpus=1, labels={"card": "A"})
++    cluster.wait_for_nodes()
++    cluster.connect()
++    try:
++        class StageA:
++            def __call__(self, batch):
++                return {"id": [x + 1 for x in batch["id"]]}
++
++        class StageB:
++            def __call__(self, batch):
++                raise AssertionError("node B never joined; StageB must not run")
++
++        ds = (
++            ray.data.range(8, override_num_blocks=4)
++            .map_batches(
++                StageA,
++                compute=ActorPoolStrategy(min_size=1, max_size=1),
++                batch_size=2,
++                num_cpus=0,
++                num_gpus=1,
++                label_selector={"card": "A"},
++            )
++            .map_batches(
++                StageB,
++                compute=ActorPoolStrategy(min_size=0, max_size=1, initial_size=1),
++                batch_size=2,
++                num_cpus=0,
++                num_gpus=1,
++                label_selector={"card": "B"},
++                pass_through_fn=lambda _: True,
++            )
++        )
++        rows = sorted(r["id"] for r in ds.take_all())
++        assert rows == [i + 1 for i in range(8)]
++        assert all(
++            {"card": "B"} not in sels for _, sels in captured_requests
++        ), captured_requests
++    finally:
++        ray.shutdown()
++        cluster.shutdown()
++
++
++@pytest.mark.parametrize("bad_max_blocks", [0, -1])
++def test_invalid_pass_through_max_blocks_raises(restore_data_context, bad_max_blocks):
++    """actor_pool_pass_through_max_blocks < 1 raises ValueError."""
++    restore_data_context.actor_pool_pass_through_max_blocks = bad_max_blocks
++    with pytest.raises(ValueError, match="actor_pool_pass_through_max_blocks"):
++        MapOperator.create(
++            map_transformer=MagicMock(),
++            input_op=InputDataBuffer(restore_data_context, input_data=MagicMock()),
++            data_context=restore_data_context,
++            compute_strategy=ActorPoolStrategy(min_size=0, max_size=2),
++            ray_remote_args={"pass_through_fn": lambda _: True},
++        )
++
++
++def test_restarting_only_actor_routes_pass_through_and_drains_on_recovery(
++    restore_data_context,
++):
++    """Restarting-only pool routes passing blocks and drains queued ones on recovery."""
++    import pandas as pd
++
++    if ray.is_initialized():
++        ray.shutdown()
++    ray.init(num_cpus=2)
++    try:
++        op = MapOperator.create(
++            map_transformer=create_map_transformer_from_block_fn(
++                lambda bs, ctx: [
++                    pd.DataFrame({"id": [x * 10 for x in b["id"]]}) for b in bs
++                ]
++            ),
++            input_op=InputDataBuffer(
++                restore_data_context, input_data=make_ref_bundles([[1], [20]])
++            ),
++            data_context=restore_data_context,
++            compute_strategy=ActorPoolStrategy(min_size=0, max_size=1),
++            ray_remote_args={
++                "num_cpus": 1,
++                "pass_through_fn": _is_all_below(10),
++            },
++        )
++        op.start(ExecutionOptions(preserve_order=False), noop_counter())
++        # Launch 1 actor and wait for it to become running.
++        op._actor_pool.scale(
++            ray.data._internal.actor_autoscaler.ActorPoolScalingRequest.upscale(
++                delta=1, reason="test"
++            )
++        )
++        while op._actor_pool.num_alive_actors() == 0:
++            run_one_op_task(op)
++
++        actor = next(iter(op._actor_pool._running_actors))
++        state = {"local": _ACTOR_STATE_RESTARTING}
++        actor._get_local_state = lambda: state["local"]
++        op.refresh_state()
++
++        assert op._actor_pool.num_running_actors() == 1
++        assert op._actor_pool.num_restarting_actors() == 1
++        assert op.can_add_input()
++
++        # Block [1] passes without waiting for the restarting actor.
++        pass_bundle, work_bundle = make_ref_bundles([[1], [20]])
++        op.add_input(pass_bundle, 0)
++        while not op.has_next():
++            run_one_op_task(op)
++        assert ray.get(op.get_next().block_refs[0])["id"].tolist() == [1]
++
++        # Block [20] needs work and queues in _bundle_queue while restarting.
++        op.add_input(work_bundle, 0)
++        while op._pass_through_router.in_flight_blocks > 0:
++            run_one_op_task(op)
++        assert op._bundle_queue.num_blocks() == 1
++
++        # Once the restarted actor becomes alive again, refresh_state drains it.
++        state["local"] = _ACTOR_STATE_ALIVE
++        op.refresh_state()
++        assert op._bundle_queue.num_blocks() == 0
++        op.all_inputs_done()
++        while not op.has_execution_finished():
++            run_one_op_task(op)
++        assert ray.get(op.get_next().block_refs[0])["id"].tolist() == [200]
++    finally:
++        ray.shutdown()
++
++
++if __name__ == "__main__":
++    import sys
++
++    sys.exit(pytest.main(["-v", __file__]))
+diff --git a/python/ray/data/tests/test_actor_pool_zero_scale.py b/python/ray/data/tests/test_actor_pool_zero_scale.py
+index cb0e122..0ffcc47 100644
+--- a/python/ray/data/tests/test_actor_pool_zero_scale.py
++++ b/python/ray/data/tests/test_actor_pool_zero_scale.py
+@@ -98,6 +98,7 @@ def _make_autoscaler_and_mocks(
+         _inputs_complete=False,
+         input_dependencies=[MagicMock()],
+         internal_input_queue_num_blocks=MagicMock(return_value=0),
++        num_blocks_queued_for_actors=MagicMock(return_value=None),
+         metrics=MagicMock(
+             average_num_inputs_per_task=1,
+             num_inputs_received=num_inputs_received,

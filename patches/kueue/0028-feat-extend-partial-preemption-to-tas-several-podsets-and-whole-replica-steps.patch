@@ -40,6 +40,22 @@ index 000000000..55e040edd
 +	// partial-preemption target was set or last lowered.
 +	PartialPreemptionRequestedAtAnnotation = "kueue.x-k8s.io/partial-preemption-requested-at"
 +)
+diff --git a/pkg/controller/elasticjobs/elastic_job_ungater.go b/pkg/controller/elasticjobs/elastic_job_ungater.go
+index ec2738dc1..100fadf58 100644
+--- a/pkg/controller/elasticjobs/elastic_job_ungater.go
++++ b/pkg/controller/elasticjobs/elastic_job_ungater.go
+@@ -423,9 +423,9 @@ func (r *elasticJobUngater) releaseReclaimedQuota(ctx context.Context, wl *kueue
+ 		for i := range wl.Status.Admission.PodSetAssignments {
+ 			psa := &wl.Status.Admission.PodSetAssignments[i]
+ 			// The topology ungater releases a PodSet with a topology assignment together with
+-			// the domains of the Pods that left.
++			// the domains of the Pods that left, but it waits for the recovery of unhealthy Nodes.
+ 			if psa.PartialPreemption == nil || psa.PartialPreemption.RetainedCount == nil ||
+-				(psa.TopologyAssignment != nil && features.Enabled(features.ElasticJobsViaWorkloadSlicesWithTAS)) {
++				(psa.TopologyAssignment != nil && features.Enabled(features.ElasticJobsViaWorkloadSlicesWithTAS) && !workload.HasUnhealthyNodes(wl)) {
+ 				continue
+ 			}
+ 			target := *psa.PartialPreemption.RetainedCount
 diff --git a/pkg/controller/tas/topology_ungater.go b/pkg/controller/tas/topology_ungater.go
 index e0cbde306..7c86fa5df 100644
 --- a/pkg/controller/tas/topology_ungater.go
@@ -1368,6 +1384,51 @@ index 000000000..b979afb6b
 +	}
 +	return false
 +}
+diff --git a/pkg/workload/workload.go b/pkg/workload/workload.go
+index 7625609ac..9cb74f845 100644
+--- a/pkg/workload/workload.go
++++ b/pkg/workload/workload.go
+@@ -293,6 +293,8 @@ func (p *PodSetResources) ScaledTo(newCount int32) *PodSetResources {
+ 		Count:           p.Count,
+ 		Flavors:         maps.Clone(p.Flavors),
+ 		TopologyRequest: p.TopologyRequest.keepFirst(newCount),
++
++		DelayedTopologyRequest: p.DelayedTopologyRequest,
+ 	}
+ 	if p.PerPodRequests != nil {
+ 		ret.PerPodRequests = p.PerPodRequests.Clone()
+diff --git a/pkg/controller/elasticjobs/elastic_job_ungater_test.go b/pkg/controller/elasticjobs/elastic_job_ungater_test.go
+index c0b25c353..2f9948da6 100644
+--- a/pkg/controller/elasticjobs/elastic_job_ungater_test.go
++++ b/pkg/controller/elasticjobs/elastic_job_ungater_test.go
+@@ -1896,6 +1896,7 @@ func TestUngaterReleasesReclaimedQuota(t *testing.T) {
+ 		ungatedPods       int
+ 		topology          bool
+ 		elasticTAS        bool
++		unhealthyNode     bool
+ 		wantAdmittedCount int32
+ 	}{
+ 		"live pods exceed the admitted count":          {target: 2, ungatedPods: 6, wantAdmittedCount: 5},
+@@ -1907,6 +1908,9 @@ func TestUngaterReleasesReclaimedQuota(t *testing.T) {
+ 		"leaves a PodSet with a topology assignment to the topology ungater": {
+ 			target: 2, ungatedPods: 2, topology: true, elasticTAS: true, wantAdmittedCount: 5,
+ 		},
++		"releases a PodSet with a topology assignment while the topology ungater waits for an unhealthy Node": {
++			target: 2, ungatedPods: 2, topology: true, elasticTAS: true, unhealthyNode: true, wantAdmittedCount: 2,
++		},
+ 		"releases a PodSet with a topology assignment without ElasticJobsViaWorkloadSlicesWithTAS": {
+ 			target: 2, ungatedPods: 2, topology: true, wantAdmittedCount: 2,
+ 		},
+@@ -1921,6 +1925,9 @@ func TestUngaterReleasesReclaimedQuota(t *testing.T) {
+ 				wl.Status.Admission.PodSetAssignments[0].TopologyAssignment = utiltestingapi.MakeTopologyAssignment([]string{corev1.LabelHostname}).
+ 					Domains(utiltestingapi.MakeTopologyDomainAssignment([]string{"node"}, specCount).Obj()).Obj()
+ 			}
++			if tc.unhealthyNode {
++				wl.Status.UnhealthyNodes = []kueue.UnhealthyNode{{Name: "node"}}
++			}
+ 			pods := makeUngatedPods(tc.ungatedPods)
+ 
+ 			clientBuilder := utiltesting.NewClientBuilder().
 diff --git a/pkg/controller/tas/topology_ungater_test.go b/pkg/controller/tas/topology_ungater_test.go
 index 4d8f12bef..bfbcf16ee 100644
 --- a/pkg/controller/tas/topology_ungater_test.go
@@ -4436,6 +4497,32 @@ index 000000000..493ec0449
 +		})
 +	}
 +}
+diff --git a/pkg/workload/workload_test.go b/pkg/workload/workload_test.go
+index 58e6fa5b1..bdcfe130b 100644
+--- a/pkg/workload/workload_test.go
++++ b/pkg/workload/workload_test.go
+@@ -1804,6 +1804,21 @@ func TestPodSetResourcesScaledTo(t *testing.T) {
+ 				Count:          1,
+ 			},
+ 		},
++		"PodSet keeps its delayed topology request": {
++			podSet: PodSetResources{
++				Name:                   kueue.DefaultPodSetName,
++				Requests:               resources.NewRequestsFromMap(map[corev1.ResourceName]int64{gpu: 6}),
++				Count:                  3,
++				DelayedTopologyRequest: new(kueue.DelayedTopologyRequestStatePending),
++			},
++			newCount: 2,
++			want: PodSetResources{
++				Name:                   kueue.DefaultPodSetName,
++				Requests:               resources.NewRequestsFromMap(map[corev1.ResourceName]int64{gpu: 4}),
++				Count:                  2,
++				DelayedTopologyRequest: new(kueue.DelayedTopologyRequestStatePending),
++			},
++		},
+ 		"pending PodSet is scaled up from the per-Pod request": {
+ 			podSet: PodSetResources{
+ 				Name:           kueue.DefaultPodSetName,
 diff --git a/test/integration/singlecluster/scheduler/partial_preemption_extensions_test.go b/test/integration/singlecluster/scheduler/partial_preemption_extensions_test.go
 new file mode 100644
 index 000000000..5a319ad17

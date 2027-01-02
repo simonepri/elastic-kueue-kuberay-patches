@@ -205,10 +205,10 @@ index 000000000..f678d98be
 +)
 diff --git a/pkg/controller/admissionchecks/karpenter/controller.go b/pkg/controller/admissionchecks/karpenter/controller.go
 new file mode 100644
-index 000000000..e918bb12e
+index 000000000..7bfd5f833
 --- /dev/null
 +++ b/pkg/controller/admissionchecks/karpenter/controller.go
-@@ -0,0 +1,1351 @@
+@@ -0,0 +1,1372 @@
 +// Package karpenter implements an AdmissionCheck that provisions Karpenter NodeClaims sized for the admitted pods
 +// in the flavor's NodePool, waits for Karpenter to launch them, and steers the Workload to another flavor when it cannot.
 +package karpenter
@@ -549,7 +549,7 @@ index 000000000..e918bb12e
 +
 +// deleteNodeClaims deletes the NodeClaims that the Workload with the given identity bought and that were not handed over.
 +func (c *Controller) deleteNodeClaims(ctx context.Context, namespace, identity string, remove func(context.Context, *unstructured.Unstructured) error) error {
-+	claims, err := c.listNodeClaims(ctx, namespace, identity)
++	claims, err := c.listNodeClaims(ctx, c.Client, namespace, identity)
 +	if err != nil {
 +		if apimeta.IsNoMatchError(err) {
 +			return nil
@@ -664,7 +664,7 @@ index 000000000..e918bb12e
 +	}
 +
 +	workloadID := workloadClaimLabel(wl.Namespace, wl.Name, wl.UID)
-+	claims, err := c.listNodeClaims(ctx, wl.Namespace, workloadID)
++	claims, err := c.listNodeClaims(ctx, c.Client, wl.Namespace, workloadID)
 +	if err != nil {
 +		return ctrl.Result{}, err
 +	}
@@ -699,6 +699,12 @@ index 000000000..e918bb12e
 +		}
 +	}
 +	if len(current) < want {
++		// The cache can show the Workload's annotations before the NodeClaims that were created with them.
++		if live, err := c.listNodeClaims(ctx, c.APIReader, wl.Namespace, workloadID); err != nil {
++			return ctrl.Result{}, err
++		} else if countAttempt(live, attempt) >= want {
++			return ctrl.Result{RequeueAfter: time.Second}, nil
++		}
 +		failure = fmt.Sprintf("%d of %d NodeClaims were deleted before they became %s", want-len(current), want, cfg.waitFor)
 +	}
 +	if failure == "" {
@@ -725,6 +731,17 @@ index 000000000..e918bb12e
 +		return ctrl.Result{}, err
 +	}
 +	return ctrl.Result{RequeueAfter: min(pollInterval, cfg.launchTimeout-elapsed)}, nil
++}
++
++// countAttempt returns how many of the NodeClaims belong to the attempt.
++func countAttempt(claims []unstructured.Unstructured, attempt string) int {
++	count := 0
++	for i := range claims {
++		if claims[i].GetLabels()[AttemptLabelKey] == attempt {
++			count++
++		}
++	}
++	return count
 +}
 +
 +// buy creates NodeClaims for the pods that neither the admitted slice that this one replaces nor the attempt's
@@ -772,7 +789,8 @@ index 000000000..e918bb12e
 +}
 +
 +// fail releases the attempt's NodeClaims, excludes the flavors the check guards, and sets the check to Retry
-+// so that Kueue evicts the Workload and assigns it a flavor that is still allowed. The slice that a growing
++// so that Kueue evicts the Workload and assigns it a flavor that is still allowed. When it excludes none, Kueue would
++// assign the same flavors at once, so the next attempt waits for the cooldown instead. The slice that a growing
 +// Workload replaces keeps its own NodeClaims.
 +func (c *Controller) fail(ctx context.Context, wl *kueue.Workload, checkName kueue.AdmissionCheckReference, cfg config, claims map[string]*unstructured.Unstructured, reason string) error {
 +	for _, claim := range claims {
@@ -780,6 +798,7 @@ index 000000000..e918bb12e
 +			return err
 +		}
 +	}
++	retryAfter := new(int32(cfg.flavorCooldown.Seconds()))
 +	_, owned := wl.Annotations[ExcludedFlavorsAnnotation]
 +	if _, foreign := wl.Annotations[controllerconstants.WorkloadAllowedResourceFlavorAnnotation]; foreign && !owned {
 +		log.FromContext(ctx).V(3).Info("Not excluding flavors because another controller set the allowed flavors", "admissionCheck", checkName)
@@ -811,10 +830,13 @@ index 000000000..e918bb12e
 +			}
 +		}
 +		if len(flavors) > 0 {
++			retryAfter = nil
 +			reason = fmt.Sprintf("%s; excluded flavors %s until %s", reason, strings.Join(flavors, ","), expiry.UTC().Format(time.RFC3339))
 +		}
 +	}
-+	return c.setCheck(ctx, wl, checkName, kueue.CheckStateRetry, reason)
++	return c.setCheckState(ctx, wl, kueue.AdmissionCheckState{
++		Name: checkName, State: kueue.CheckStateRetry, Message: reason, RequeueAfterSeconds: retryAfter,
++	})
 +}
 +
 +// guardedFlavors returns the flavors of the Workload's admission that the ClusterQueue runs the check for.
@@ -875,22 +897,21 @@ index 000000000..e918bb12e
 +}
 +
 +func (c *Controller) setCheck(ctx context.Context, wl *kueue.Workload, checkName kueue.AdmissionCheckReference, state kueue.CheckState, message string, updates ...kueue.PodSetUpdate) error {
++	return c.setCheckState(ctx, wl, kueue.AdmissionCheckState{Name: checkName, State: state, Message: message, PodSetUpdates: updates})
++}
++
++func (c *Controller) setCheckState(ctx context.Context, wl *kueue.Workload, check kueue.AdmissionCheckState) error {
 +	// Eviction resets the checks. Never resurrect Retry or Ready from a stale
 +	// reservation; strict status patches below also reject concurrent eviction.
 +	if !holdsReservation(wl) {
 +		return nil
 +	}
-+	if current := admissioncheck.FindAdmissionCheck(wl.Status.AdmissionChecks, checkName); current != nil &&
-+		current.State == state && current.Message == message && equality.Semantic.DeepEqual(current.PodSetUpdates, updates) {
++	if current := admissioncheck.FindAdmissionCheck(wl.Status.AdmissionChecks, check.Name); current != nil &&
++		current.State == check.State && current.Message == check.Message && equality.Semantic.DeepEqual(current.PodSetUpdates, check.PodSetUpdates) {
 +		return nil
 +	}
 +	return workloadpatching.PatchAdmissionStatus(ctx, c.Client, wl, c.Clock, func(wl *kueue.Workload) (bool, error) {
-+		return workloadpatching.SetAdmissionCheckState(&wl.Status.AdmissionChecks, kueue.AdmissionCheckState{
-+			Name:          checkName,
-+			State:         state,
-+			Message:       message,
-+			PodSetUpdates: updates,
-+		}, c.Clock), nil
++		return workloadpatching.SetAdmissionCheckState(&wl.Status.AdmissionChecks, check, c.Clock), nil
 +	})
 +}
 +
@@ -1282,7 +1303,7 @@ index 000000000..e918bb12e
 +	if attempt == "" || wl.Annotations[HandedOverAnnotation] == attempt {
 +		return ctrl.Result{}, nil
 +	}
-+	claims, err := c.listNodeClaims(ctx, wl.Namespace, workloadClaimLabel(wl.Namespace, wl.Name, wl.UID))
++	claims, err := c.listNodeClaims(ctx, c.Client, wl.Namespace, workloadClaimLabel(wl.Namespace, wl.Name, wl.UID))
 +	if err != nil {
 +		return ctrl.Result{}, err
 +	}
@@ -1380,11 +1401,11 @@ index 000000000..e918bb12e
 +	return bound, nil
 +}
 +
-+func (c *Controller) listNodeClaims(ctx context.Context, namespace, identity string) ([]unstructured.Unstructured, error) {
++func (c *Controller) listNodeClaims(ctx context.Context, reader client.Reader, namespace, identity string) ([]unstructured.Unstructured, error) {
 +	if len(validation.IsValidLabelValue(identity)) == 0 {
 +		list := &unstructured.UnstructuredList{}
 +		list.SetGroupVersionKind(nodeClaimGVK.GroupVersion().WithKind("NodeClaimList"))
-+		if err := c.List(ctx, list, client.MatchingLabels{WorkloadLabelKey: identity, WorkloadNamespaceLabelKey: namespace}); err != nil {
++		if err := reader.List(ctx, list, client.MatchingLabels{WorkloadLabelKey: identity, WorkloadNamespaceLabelKey: namespace}); err != nil {
 +			return nil, err
 +		}
 +		if len(list.Items) > 0 {
@@ -1393,7 +1414,7 @@ index 000000000..e918bb12e
 +	}
 +	all := &unstructured.UnstructuredList{}
 +	all.SetGroupVersionKind(nodeClaimGVK.GroupVersion().WithKind("NodeClaimList"))
-+	if err := c.List(ctx, all, client.MatchingLabels{WorkloadNamespaceLabelKey: namespace}); err != nil {
++	if err := reader.List(ctx, all, client.MatchingLabels{WorkloadNamespaceLabelKey: namespace}); err != nil {
 +		return nil, err
 +	}
 +	bounded := boundedClaimIdentity(identity, fmt.Sprintf("%s/%s", namespace, identity))
@@ -3419,10 +3440,10 @@ index 000000000..50d43d5d9
 +}
 diff --git a/pkg/controller/admissionchecks/karpenter/growth_test.go b/pkg/controller/admissionchecks/karpenter/growth_test.go
 new file mode 100644
-index 000000000..7c11d06ca
+index 000000000..ef456349f
 --- /dev/null
 +++ b/pkg/controller/admissionchecks/karpenter/growth_test.go
-@@ -0,0 +1,370 @@
+@@ -0,0 +1,421 @@
 +/*
 +Copyright The Kubernetes Authors.
 +
@@ -3443,6 +3464,7 @@ index 000000000..7c11d06ca
 +package karpenter
 +
 +import (
++	"context"
 +	"fmt"
 +	"testing"
 +	"time"
@@ -3791,6 +3813,56 @@ index 000000000..7c11d06ca
 +				t.Errorf("got %d NodeClaims, want %d", got, tc.want)
 +			}
 +		})
++	}
++}
++
++// A failed growth keeps its flavor, so the next attempt waits instead of buying on the same flavor at once.
++func TestFailedGrowthWaitsBeforeTheNextAttempt(t *testing.T) {
++	for name, tc := range map[string]struct {
++		oldCount  int32
++		wantDelay *int32
++	}{
++		"the flavor stays allowed": {oldCount: 1, wantDelay: new(int32(DefaultFlavorCooldown.Seconds()))},
++		"the flavor cools down":    {oldCount: 0},
++	} {
++		t.Run(name, func(t *testing.T) {
++			f := growingFixture(t, tc.oldCount, 3, false)
++			f.setPoolField(map[string]any{"cpu": "1"}, "spec", "limits")
++			f.reconcile()
++			check := f.check()
++			if check.State != kueue.CheckStateRetry || ptr.Deref(check.RequeueAfterSeconds, 0) != ptr.Deref(tc.wantDelay, 0) {
++				t.Errorf("check = %s, requeue after %v seconds, want Retry after %v", check.State, check.RequeueAfterSeconds, tc.wantDelay)
++			}
++			if _, excluded := f.workload().Annotations[ExcludedFlavorsAnnotation]; excluded == (tc.wantDelay != nil) {
++				t.Errorf("flavor excluded = %t, want %t", excluded, tc.wantDelay == nil)
++			}
++		})
++	}
++}
++
++// staleClaims is a client whose cache does not show any NodeClaim yet.
++type staleClaims struct{ client.Client }
++
++func (c staleClaims) List(ctx context.Context, list client.ObjectList, opts ...client.ListOption) error {
++	if u, ok := list.(*unstructured.UnstructuredList); ok && u.GetKind() == "NodeClaimList" {
++		return nil
++	}
++	return c.Client.List(ctx, list, opts...)
++}
++
++// A cache that shows the purchase's annotations before its NodeClaims must not fail the purchase.
++func TestNewNodeClaimsMissingFromTheCacheAreNotAFailure(t *testing.T) {
++	f := growingFixture(t, 1, 3, false)
++	f.reconcile()
++	f.ctrl.Client = staleClaims{f.c}
++	if result := f.reconcile(); result.RequeueAfter == 0 {
++		t.Error("no requeue while the cache is behind")
++	}
++	if got := f.check().State; got != kueue.CheckStatePending {
++		t.Errorf("check state = %s, want Pending", got)
++	}
++	if got := len(f.claimsOf("uid-second")); got != 2 {
++		t.Errorf("%d NodeClaims left, want 2", got)
 +	}
 +}
 diff --git a/pkg/controller/admissionchecks/karpenter/overhead_test.go b/pkg/controller/admissionchecks/karpenter/overhead_test.go

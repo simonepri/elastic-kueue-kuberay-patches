@@ -132,8 +132,9 @@ Enable `ElasticJobsViaWorkloadSlices` for minimum synchronization and Ray restam
 - Remove `topologyName` from every ResourceFlavor whose machines the Karpenter check buys. The check no longer waits for nodes to register before topology placement, so such a flavor cannot admit onto new machines.
 - Enable `ElasticJobsViaWorkloadSlicesWithTAS` and `ElasticJobsViaWorkloadSlicesReplaceAtAdmission`. The first rejects elastic jobs that require or prefer a topology, including updates to running ones, so change those jobs first.
 - State `karpenter.k8s.aws/instance-gpu-count`, `instance-cpu` and `instance-memory` in the NodePool requirements, and `instance-local-nvme` when pods request ephemeral storage. Without them the check buys one machine per pod.
+- Upgrade while no NodeClaim with the label `kueue.x-k8s.io/managed-by=kueue` exists, or while no elastic job that runs on such NodeClaims grows. Version 3 moved the NodeClaims of a running slice to its growth, so a growth that is pending during the upgrade and then fails would delete machines that run pods.
 - NodeClaims only know hard requirements. The check ignores preferred node affinity and every pod affinity: they neither block nor steer a purchase, and the kube-scheduler applies them among the machines that exist.
-- Before going back to an older version, or turning `ElasticJobsViaWorkloadSlicesReplaceAtAdmission` off, make sure no growth is pending: no unfinished Workload with the `kueue.x-k8s.io/workload-slice-replacement-for` annotation may lack the `Admitted` condition. Then remove the Karpenter check from the ClusterQueues.
+- Before going back to an older version, or turning `ElasticJobsViaWorkloadSlicesReplaceAtAdmission` off, make sure no growth is pending: no unfinished Workload with the `kueue.x-k8s.io/workload-slice-replacement-for` annotation may lack the `Admitted` condition. Then remove the Karpenter check from the ClusterQueues. Do both at least 15 minutes after the last growth: version 3 does not hand over machines that an earlier slice bought, so Karpenter would keep them until that Workload is deleted.
 
 ### Migrating Kueue from v0.20.8 to v0.21.0
 

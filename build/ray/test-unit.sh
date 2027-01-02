@@ -37,6 +37,9 @@ cp -R "$src/python/ray/." "$site/ray/"
 # pytest.ini turns on asyncio mode; without it pytest skips the async tests, which the warning filter makes an error.
 cp "$src/pytest.ini" "$site/"
 export PYTEST_ADDOPTS="-W error::pytest.PytestUnhandledCoroutineWarning"
+# Ray authenticates by default and reads ~/.ray/auth_token, so give the tests a token of their own.
+RAY_AUTH_TOKEN="$(python3 -c 'import secrets; print(secrets.token_hex(32))')"
+export RAY_AUTH_TOKEN
 
 status=0
 for test in "${tests[@]}"; do
